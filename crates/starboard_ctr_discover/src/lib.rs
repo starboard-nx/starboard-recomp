@@ -722,4 +722,49 @@ mod tests {
         assert_eq!(ctor.origin, "address_taken");
         assert!(prog.blocks.iter().any(|b| b.pc == 0x0010_0028));
     }
+
+    /// An ADR-referenced inline ASCII string placed in a function's `.text` literal pool
+    /// immediately after an unconditional noreturn `BL` tail must be classified as literal
+    /// data so CFG recovery stops at the call and keeps `closed_static_cfg == true`.
+    #[test]
+    fn adr_inline_string_after_noreturn_bl_keeps_closed_cfg() {
+        // Multi-word inline string ("hello\0\0\0") + 1-word inline string ("%d\0\0"),
+        // each placed immediately after an unconditional cold `BL` tail.
+        let prog = discover_words(&[
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xE28F_1014, // 0x04: add r1, pc, #20 -> 0x100020 ("hello\0\0\0")
+            0xE59F_0018, // 0x08: ldr r0, [pc, #24] -> 0x100028 (0x12345678)
+            0xE350_0000, // 0x0C: cmp r0, #0
+            0x1A00_0001, // 0x10: bne 0x10001C (cold noreturn tail)
+            0xEB00_0007, // 0x14: bl 0x100038 (helper with 1-word "%d\0\0")
+            0xE8BD_8010, // 0x18: pop {r4, pc}
+            0xEB00_0003, // 0x1C: bl 0x100030 (immediately followed by "hello\0\0\0")
+            0x6C6C_6568, // 0x20: "hell"
+            0x0000_006F, // 0x24: "o\0\0\0"
+            0x1234_5678, // 0x28: ldr literal word
+            0xE1A0_0000, // 0x2C: nop
+            0xEF00_003C, // 0x30: svc #0x3c
+            0xE12F_FF1E, // 0x34: bx lr
+            0xE92D_4010, // 0x38: helper: push {r4, lr}
+            0xE28F_100C, // 0x3C: add r1, pc, #12 -> 0x100050 ("%d\0\0")
+            0xE59F_000C, // 0x40: ldr r0, [pc, #12] -> 0x100054
+            0xE350_0000, // 0x44: cmp r0, #0
+            0x08BD_8010, // 0x48: popeq {r4, pc}
+            0xEBFF_FFF7, // 0x4C: bl 0x100030 (immediately followed by "%d\0\0")
+            0x0000_6425, // 0x50: "%d\0\0" (1-word inline string)
+            0x8765_4321, // 0x54: ldr literal word
+        ]);
+        for addr in [0x0010_0000u32, 0x0010_0038u32] {
+            let f = prog.functions.iter().find(|f| f.entry == addr).unwrap();
+            assert!(
+                f.closed_static_cfg && f.unresolved_static_edges.is_empty(),
+                "fn {addr:#x} must keep closed_static_cfg=true, unresolved={:?}",
+                f.unresolved_static_edges
+            );
+        }
+        assert!(
+            !prog.blocks.iter().any(|b| (b.pc >= 0x0010_0020 && b.pc < 0x0010_0028) || b.pc == 0x0010_0050),
+            "inline ASCII string words must not become executable blocks"
+        );
+    }
 }

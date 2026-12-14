@@ -779,6 +779,39 @@ pub fn constant_pc_targets(img: &CodeImage, reachable: &[bool], valid_domain: &[
     out
 }
 
+fn ascii_cstr_literal_words(img: &CodeImage, target: u32) -> Option<usize> {
+    let slot = img.pc_to_slot(target)?;
+    let start = slot * 4;
+    let max_end = (start + 512).min(img.num_slots * 4);
+    let slice = &img.bytes[start..max_end];
+    let mut printable = 0usize;
+    let mut nul_idx = None;
+    for (i, &b) in slice.iter().enumerate() {
+        if b == 0 {
+            nul_idx = Some(i);
+            break;
+        }
+        if (0x20..=0x7E).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r' {
+            printable += 1;
+        } else {
+            return None;
+        }
+    }
+    let nul = nul_idx?;
+    if printable == 0 {
+        return None;
+    }
+    let aligned_end = (nul + 4) & !3;
+    if aligned_end > slice.len() {
+        return None;
+    }
+    // Trailing padding bytes up to the 4-byte word boundary must be NUL.
+    if slice[nul..aligned_end].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(aligned_end / 4)
+}
+
 fn literal_targets(
     img: &CodeImage,
     emb: &EmbeddedPrecomp,
@@ -835,6 +868,46 @@ fn literal_targets(
                 add_lit(target, pc, &mut targets, &mut sources);
                 if width == 8 {
                     add_lit(target.wrapping_add(4), pc, &mut targets, &mut sources);
+                }
+            }
+            continue;
+        }
+
+        // ADR/ADRL (`ADD`/`SUB Rd, pc, #imm`; Rd != lr/pc): inline NUL-terminated ASCII
+        // string literals in a `.text` literal pool (e.g. immediately following a noreturn
+        // `BL` tail) are marked as literal data so CFG recovery does not fall through into
+        // ASCII bytes and leave the enclosing function with an open CFG.
+        if (raw >> 28) != 0xF
+            && ((raw & 0x0FFF_0000) == 0x028F_0000 || (raw & 0x0FFF_0000) == 0x024F_0000)
+        {
+            let rd = (raw >> 12) & 0xF;
+            if rd != 14 && rd != 15 {
+                let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+                let target = if (raw & (1 << 23)) != 0 {
+                    pc.wrapping_add(8).wrapping_add(imm)
+                } else {
+                    pc.wrapping_add(8).wrapping_sub(imm)
+                };
+                let mut candidates = [Some(target), None];
+                if slot + 1 < n {
+                    let next = img.words[slot + 1];
+                    let add2 = (next & 0x0FFF_0000) == (0x0280_0000 | (rd << 16));
+                    let sub2 = (next & 0x0FFF_0000) == (0x0240_0000 | (rd << 16));
+                    if (next >> 28) != 0xF && (add2 || sub2) && ((next >> 12) & 0xF) == rd {
+                        let imm2 = (next & 0xFF).rotate_right(((next >> 8) & 0xF) * 2);
+                        candidates[1] = Some(if add2 {
+                            target.wrapping_add(imm2)
+                        } else {
+                            target.wrapping_sub(imm2)
+                        });
+                    }
+                }
+                for cand in candidates.into_iter().flatten() {
+                    if let Some(words) = ascii_cstr_literal_words(img, cand) {
+                        for w in 0..words {
+                            add_lit(cand.wrapping_add((w as u32) * 4), pc, &mut targets, &mut sources);
+                        }
+                    }
                 }
             }
             continue;
