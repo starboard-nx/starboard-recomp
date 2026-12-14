@@ -2293,7 +2293,9 @@ fn is_loop_cache_safe_top3(raw: u32, vfp_mode: u8) -> bool {
         let ternary = raw & 0x0FB0_0F50;
         return matches!(
             unary,
-            0x0EB1_0B40
+            0x0EB0_0BC0
+                | 0x0EB1_0B40
+                | 0x0EB8_0B40
                 | 0x0EB8_0BC0
                 | 0x0EBD_0BC0
                 | 0x0EBC_0BC0
@@ -2306,7 +2308,10 @@ fn is_loop_cache_safe_top3(raw: u32, vfp_mode: u8) -> bool {
             ternary,
             0x0E00_0B00
                 | 0x0E00_0B40
+                | 0x0E10_0B00
+                | 0x0E10_0B40
                 | 0x0E20_0B00
+                | 0x0E20_0B40
                 | 0x0E30_0B00
                 | 0x0E30_0B40
                 | 0x0E80_0B00

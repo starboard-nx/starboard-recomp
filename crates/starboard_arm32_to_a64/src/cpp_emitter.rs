@@ -131,15 +131,16 @@ fn vfp_binary64_supported(raw: u32) -> bool {
     let ternary = raw & 0x0FB0_0F50;
     if matches!(
         ternary,
-        0x0E00_0B00 | 0x0E00_0B40 | 0x0E20_0B00 | 0x0E30_0B00 | 0x0E30_0B40 | 0x0E80_0B00
+        0x0E00_0B00 | 0x0E00_0B40 | 0x0E10_0B00 | 0x0E10_0B40
+        | 0x0E20_0B00 | 0x0E20_0B40 | 0x0E30_0B00 | 0x0E30_0B40 | 0x0E80_0B00
     ) {
         return (raw & ((1 << 22) | (1 << 7) | (1 << 5))) == 0;
     }
     let unary = raw & 0x0FBF_0FD0;
-    if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
+    if matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
         return (raw & ((1 << 22) | (1 << 5))) == 0;
     }
-    if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+    if matches!(unary, 0x0EB8_0B40 | 0x0EB8_0BC0 | 0x0EB7_0AC0) {
         return (raw & (1 << 22)) == 0;
     }
     if matches!(unary, 0x0EBD_0BC0 | 0x0EBC_0BC0 | 0x0EB7_0BC0) {

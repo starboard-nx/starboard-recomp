@@ -695,4 +695,31 @@ mod tests {
         assert!(!prog.blocks.iter().any(|b| b.pc <= 0x0010_0008 && 0x0010_0008 < b.end_pc), "the argument word became code");
         assert!(prog.functions.iter().all(|f| f.unresolved_static_edges.is_empty()));
     }
+
+    /// An indirect callback target reached by epilogue fallthrough (`POP {..., lr}; NOP`)
+    /// from an operator-new wrapper still becomes a standalone function entry.
+    #[test]
+    fn literal_pool_pointer_after_epilogue_fallthrough_becomes_entry() {
+        let prog = discover_words(&[
+            0xE92D_4010, // 0x00: ctr_entry: push {r4, lr}
+            0xEB00_0003, // 0x04: bl 0x100018 (wrapper)
+            0xE59F_1004, // 0x08: ldr r1, [pc, #4] (0x100014 -> 0x100028)
+            0xE12F_FF31, // 0x0C: blx r1
+            0xE8BD_8010, // 0x10: pop {r4, pc}
+            0x0010_0028, // 0x14: literal pool pointer to ctor at 0x100028
+            0xE92D_4010, // 0x18: wrapper: push {r4, lr}
+            0xE3A0_0001, // 0x1C: mov r0, #1
+            0xE8BD_4010, // 0x20: pop {r4, lr}
+            0xE1A0_0000, // 0x24: mov r0, r0 (alignment NOP)
+            0xE3A0_3000, // 0x28: ctor: mov r3, #0 (entered by fallthrough AND indirect call!)
+            0xE12F_FF1E, // 0x2C: bx lr
+        ]);
+        let ctor = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_0028)
+            .expect("ctor after POP {r4, lr}; NOP must be discovered as a function entry");
+        assert_eq!(ctor.origin, "address_taken");
+        assert!(prog.blocks.iter().any(|b| b.pc == 0x0010_0028));
+    }
 }

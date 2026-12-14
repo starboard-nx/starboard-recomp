@@ -60,7 +60,9 @@ pub fn vfp_coalesce_kind(raw: u32) -> u8 {
         let unary = raw & 0x0FBF_0FD0;
         if matches!(
             unary,
-            0x0EB1_0B40 // VNEG.F64
+            0x0EB0_0BC0 // VABS.F64
+                | 0x0EB1_0B40 // VNEG.F64
+                | 0x0EB8_0B40 // VCVT.F64.U32
                 | 0x0EB8_0BC0 // VCVT.F64.S32
                 | 0x0EBD_0BC0 // VCVT.S32.F64
                 | 0x0EBC_0BC0 // VCVT.U32.F64
@@ -1178,8 +1180,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let left_off = (OFF_GUEST_VFP + (d_left as u32) * 8) as i32;
             let right_off = (OFF_GUEST_VFP + (d_right as u32) * 8) as i32;
 
-            // VNEG.F64 Dd, Dm (pure sign-bit flip, exact in all vfp_modes)
-            if unary == 0x0EB1_0B40 {
+            // VABS.F64 / VNEG.F64 Dd, Dm (pure sign-bit ops, exact in all vfp_modes)
+            if matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40) {
                 debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
                 debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
                 let slow_done = if !self.skip_vfp_fpscr_guard {
@@ -1192,7 +1194,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     None
                 };
                 self.hot().ldur_x(9, 23, right_off);
-                self.hot().eor_x_imm(9, 9, 0x8000_0000_0000_0000);
+                if unary == 0x0EB0_0BC0 {
+                    self.hot().and_x_imm(9, 9, 0x7FFF_FFFF_FFFF_FFFF);
+                } else {
+                    self.hot().eor_x_imm(9, 9, 0x8000_0000_0000_0000);
+                }
                 self.hot().stur_x(9, 23, dst_off);
                 if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                     self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
@@ -1201,8 +1207,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
 
             if self.ctx.cfg.vfp_mode != 0 {
-                // VCVT.F64.S32 Dd, Sm (exact for all 2^32 signed ints, 0 flags)
-                if unary == 0x0EB8_0BC0 {
+                // VCVT.F64.{S32,U32} Dd, Sm (exact for all 2^32 ints, 0 flags)
+                if matches!(unary, 0x0EB8_0B40 | 0x0EB8_0BC0) {
                     debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
                     let right_s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
                     let slow_done = if !self.skip_vfp_fpscr_guard {
@@ -1219,7 +1225,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
                     }
-                    self.hot().scvtf_d_w(0, 9);
+                    if unary == 0x0EB8_0B40 {
+                        self.hot().ucvtf_d_w(0, 9);
+                    } else {
+                        self.hot().scvtf_d_w(0, 9);
+                    }
                     self.hot().stur_d(0, 23, dst_off);
                     if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                         self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
@@ -1368,7 +1378,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         ternary,
                         0x0E00_0B00
                             | 0x0E00_0B40
+                            | 0x0E10_0B00
+                            | 0x0E10_0B40
                             | 0x0E20_0B00
+                            | 0x0E20_0B40
                             | 0x0E30_0B00
                             | 0x0E30_0B40
                             | 0x0E80_0B00
@@ -1395,17 +1408,31 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             0x0E30_0B00 => self.hot().fadd_d(2, 0, rhs_d),
                             0x0E30_0B40 => self.hot().fsub_d(2, 0, rhs_d),
                             0x0E20_0B00 => self.hot().fmul_d(2, 0, rhs_d),
+                            0x0E20_0B40 => self.hot().fnmul_d(2, 0, rhs_d),
                             0x0E80_0B00 => self.hot().fdiv_d(2, 0, rhs_d),
                             0x0E00_0B00 => {
                                 self.hot().fmul_d(3, 0, rhs_d);
                                 self.hot().ldur_d(2, 23, dst_off);
                                 self.hot().fadd_d(2, 2, 3);
                             }
-                            _ => {
-                                // 0x0E00_0B40 VMLS.F64
+                            0x0E00_0B40 => {
+                                // VMLS.F64: Dd = Dd - Dn * Dm
                                 self.hot().fmul_d(3, 0, rhs_d);
                                 self.hot().ldur_d(2, 23, dst_off);
                                 self.hot().fsub_d(2, 2, 3);
+                            }
+                            0x0E10_0B40 => {
+                                // VNMLA.F64: Dd = -Dd - Dn * Dm
+                                self.hot().fmul_d(3, 0, rhs_d);
+                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().fneg_d(2, 2);
+                                self.hot().fsub_d(2, 2, 3);
+                            }
+                            _ => {
+                                // 0x0E10_0B00 VNMLS.F64: Dd = -Dd + Dn * Dm
+                                self.hot().fmul_d(3, 0, rhs_d);
+                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().fsub_d(2, 3, 2);
                             }
                         }
                     }

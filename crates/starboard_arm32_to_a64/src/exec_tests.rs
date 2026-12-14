@@ -2407,7 +2407,7 @@ fn random_vfp64(rng: &mut Rng, c: u32) -> Vec<u32> {
     match rng.below(12) {
         0 => vec![c | 0x0EB7_0AC0 | dd | sm(s)], // vcvt.f64.f32 dD, sM
         1 => vec![c | 0x0EB7_0BC0 | sd(s) | dm], // vcvt.f32.f64 sD, dM
-        2 => vec![c | 0x0EB8_0BC0 | dd | sm(s)], // vcvt.f64.s32 dD, sM
+        2 => vec![c | [0x0EB8_0B40, 0x0EB8_0BC0][rng.below(2) as usize] | dd | sm(s)], // vcvt.f64.{u32,s32} dD, sM
         3 => vec![c | [0x0EBD_0BC0, 0x0EBC_0BC0][rng.below(2) as usize] | sd(s) | dm], // vcvt.s32 / .u32.f64
         4 => vec![c | [0x0D90_0B00, 0x0D80_0B00][rng.below(2) as usize] | dd | (9 << 16) | rng.below(255)], // vldr / vstr.64 [r9]
         5 => vec![c | [0x0EB4_0B40, 0x0EB4_0BC0][rng.below(2) as usize] | dd | dm, c | 0x0EF1_FA10], // vcmp(e).f64; vmrs
@@ -2422,7 +2422,7 @@ fn random_vfp64(rng: &mut Rng, c: u32) -> Vec<u32> {
                 vec![c | 0x0C50_0B10 | (dst[y] << 16) | (dst[x] << 12) | dm]
             }
         }
-        7 => vec![c | [0x0EB1_0B40, 0x0EB1_0BC0][rng.below(2) as usize] | dd | dm], // vneg / vsqrt
+        7 => vec![c | [0x0EB0_0BC0, 0x0EB1_0B40, 0x0EB1_0BC0][rng.below(3) as usize] | dd | dm], // vabs / vneg / vsqrt
         8 => {
             // vldm / vstm of 1-2 of d0-d15: IA on r9, or IA, IA! or DB! on r11.
             let count = 1 + rng.below(2.min(16 - d));
@@ -2434,8 +2434,11 @@ fn random_vfp64(rng: &mut Rng, c: u32) -> Vec<u32> {
             vec![c | 0x0C00_0B00 | (p << 24) | (u << 23) | (w << 21) | (rng.below(2) << 20) | (base << 16) | dd | (2 * count)]
         }
         _ => {
-            // vmla, vmls, vmul, vadd, vsub, vdiv
-            let op = [0x0E00_0B00u32, 0x0E00_0B40, 0x0E20_0B00, 0x0E30_0B00, 0x0E30_0B40, 0x0E80_0B00][rng.below(6) as usize];
+            // vmla, vmls, vnmls, vnmla, vmul, vnmul, vadd, vsub, vdiv
+            let op = [
+                0x0E00_0B00u32, 0x0E00_0B40, 0x0E10_0B00, 0x0E10_0B40,
+                0x0E20_0B00, 0x0E20_0B40, 0x0E30_0B00, 0x0E30_0B40, 0x0E80_0B00,
+            ][rng.below(9) as usize];
             vec![c | op | dd | dn | dm]
         }
     }
@@ -2642,12 +2645,14 @@ fn vfp64_step(raw: u32, r: &mut [u32; 16], mem: &mut Guest, v: &mut Vfp) -> Opti
     let (a, b, acc) = (rf64(get(v, dn)), rf64(get(v, dm)), rf64(get(v, dd)));
     let neg = raw & (1 << 6) != 0;
     let res = match raw & 0x00B0_0000 {
-        // vmla / vmls: the product rounded (and flushed), then the sum
+        // vmla / vmls / vnmls / vnmla: the product rounded (and flushed), then the sum
         0x0000_0000 => res64(a * b).and_then(|p| res64(acc + if neg { -p } else { p })),
-        0x0020_0000 if !neg => res64(a * b),
+        0x0010_0000 => res64(a * b).and_then(|p| res64(-acc + if neg { -p } else { p })),
+        0x0020_0000 => res64(if neg { -(a * b) } else { a * b }),
         0x0030_0000 => res64(if neg { a - b } else { a + b }),
         0x0080_0000 if !neg => res64(a / b),
         0x00B0_0000 => match ((raw >> 16) & 0xF, (raw >> 6) & 3) {
+            (0x0, 3) => Some(f64::from_bits(get(v, dm).to_bits() & 0x7FFF_FFFF_FFFF_FFFF)), // vabs: no flush
             (0x1, 1) => Some(-get(v, dm)), // vneg: no flush
             (0x1, 3) => res64(b.sqrt()),
             (0x4, _) => {
@@ -2662,6 +2667,12 @@ fn vfp64_step(raw: u32, r: &mut [u32; 16], mem: &mut Guest, v: &mut Vfp) -> Opti
                 let x = b as f32;
                 let tiny = b != 0.0 && b.abs() < f32::MIN_POSITIVE as f64;
                 v.s[sd] = if tiny || x.is_subnormal() { 0 } else { x.to_bits() };
+                return Some(Some(()));
+            }
+            (0x8, 1) => {
+                // vcvt.f64.u32 dD, sM
+                let sm = ((raw & 0xF) << 1 | ((raw >> 5) & 1)) as usize;
+                put(v, dd, v.s[sm] as f64);
                 return Some(Some(()));
             }
             (0x8, 3) => {

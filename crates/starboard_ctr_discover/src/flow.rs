@@ -1129,6 +1129,21 @@ fn follows_this_adjust_thunk(img: &CodeImage, ts: usize) -> bool {
         && matches!(img.words[ts - 2] & 0xFFFF_F000, 0xE280_0000 | 0xE240_0000)
 }
 
+/// RVCT/ARMCC emits tail-fallthrough wrappers that restore `lr` (`LDMIA sp!, {..., lr}`
+/// or `LDR lr, [sp], #imm`, optionally followed by an alignment `NOP` / `MOV r0, r0`) and
+/// fall straight into a separate function (such as a C++ constructor). When that target's
+/// address is also referenced as a callback pointer (for example via `__aeabi_vec_ctor`),
+/// it still needs its own function entry even though the wrapper already reached it.
+fn follows_epilogue_fallthrough(img: &CodeImage, ts: usize) -> bool {
+    let is_pop_lr_no_pc = |w: u32| {
+        (w & 0xFFFF_C000) == 0xE8BD_4000 || (w & 0xFFFF_F000) == 0xE49D_E000
+    };
+    (ts >= 1 && is_pop_lr_no_pc(img.words[ts - 1]))
+        || (ts >= 2
+            && matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000)
+            && is_pop_lr_no_pc(img.words[ts - 2]))
+}
+
 fn pointer_entry_roots(
     img: &CodeImage,
     flow: &WalkResult,
@@ -1177,7 +1192,10 @@ fn pointer_entry_roots(
                     || !flow.reachable[ts - 1]
                     || img.decoded[ts - 1].ends_block()
                     || matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000));
-            if !is_clean_boundary && !follows_this_adjust_thunk(img, ts) {
+            if !is_clean_boundary
+                && !follows_this_adjust_thunk(img, ts)
+                && !follows_epilogue_fallthrough(img, ts)
+            {
                 continue;
             }
         }
@@ -1226,9 +1244,10 @@ pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutpu
         Some(true),
     );
     if !text_ptr_roots.is_empty() {
-        let need_rewalk = text_ptr_roots
-            .iter()
-            .any(|&t| img.pc_to_slot(t).map_or(false, |s| !flow.reachable[s]));
+        let need_rewalk = text_ptr_roots.iter().any(|&t| {
+            img.pc_to_slot(t)
+                .map_or(false, |s| !flow.reachable[s] || !flow.block_starts[s])
+        });
         ptr_roots.extend(text_ptr_roots.iter().copied());
         if need_rewalk {
             all_entries.extend(text_ptr_roots.iter().copied());

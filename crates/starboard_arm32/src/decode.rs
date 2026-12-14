@@ -873,12 +873,12 @@ fn decode_top3(raw: u32, cond: u8) -> DecodedArm {
             let unary = raw & 0x0FBF_0FD0;
             let ok = (matches!(
                 ternary,
-                0x0E00_0B00 | 0x0E00_0B40 | 0x0E20_0B00
-                | 0x0E30_0B00 | 0x0E30_0B40 | 0x0E80_0B00
+                0x0E00_0B00 | 0x0E00_0B40 | 0x0E10_0B00 | 0x0E10_0B40
+                | 0x0E20_0B00 | 0x0E20_0B40 | 0x0E30_0B00 | 0x0E30_0B40 | 0x0E80_0B00
             ) && (raw & ((1 << 22) | (1 << 7) | (1 << 5))) == 0)
-                || (matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0)
+                || (matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0)
                     && (raw & ((1 << 22) | (1 << 5))) == 0)
-                || (unary == 0x0EB8_0BC0 && (raw & (1 << 22)) == 0)
+                || (matches!(unary, 0x0EB8_0B40 | 0x0EB8_0BC0) && (raw & (1 << 22)) == 0)
                 || (matches!(unary, 0x0EBC_0BC0 | 0x0EBD_0BC0 | 0x0EB7_0BC0) && (raw & (1 << 5)) == 0);
             let sem = if ok { SemanticCat::VfpScalar } else { SemanticCat::DecodedVfpSimd };
             return base_insn(raw, cond, InsnKind::VfpSimd, sem);

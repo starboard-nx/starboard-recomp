@@ -133,7 +133,7 @@ pub const fn vfp_insn_rw_masks(raw: u32) -> (u32, u32) {
         let unary = raw & 0x0FBF_0FD0;
         let dl = ((raw >> 12) & 0xF) * 2;
         let rl = (raw & 0xF) * 2;
-        if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+        if matches!(unary, 0x0EB8_0B40 | 0x0EB8_0BC0 | 0x0EB7_0AC0) {
             let right_s = ((raw & 0xF) * 2) + ((raw >> 5) & 1);
             return (1u32 << right_s, 3u32 << dl);
         }
@@ -144,12 +144,12 @@ pub const fn vfp_insn_rw_masks(raw: u32) -> (u32, u32) {
         if matches!(unary, 0x0EB4_0B40 | 0x0EB4_0BC0) {
             return ((3u32 << dl) | (3u32 << rl), 0);
         }
-        if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0) {
+        if matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40 | 0x0EB1_0BC0) {
             return (3u32 << rl, 3u32 << dl);
         }
         let ll = ((raw >> 16) & 0xF) * 2;
         let ternary = raw & 0x0FB0_0F50;
-        if matches!(ternary, 0x0E00_0B00 | 0x0E00_0B40) {
+        if matches!(ternary, 0x0E00_0B00 | 0x0E00_0B40 | 0x0E10_0B00 | 0x0E10_0B40) {
             return ((3u32 << dl) | (3u32 << ll) | (3u32 << rl), 3u32 << dl);
         }
         return ((3u32 << ll) | (3u32 << rl), 3u32 << dl);

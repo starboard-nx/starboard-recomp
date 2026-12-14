@@ -741,8 +741,8 @@ pub fn plan_function_resources_ex(
                         let unary = raw & 0x0FBF_0FD0;
                         let dl = (((raw >> 12) & 0xF) * 2) as usize;
                         let rl = ((raw & 0xF) * 2) as usize;
-                        if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
-                            // Double dst, single right (VCVT.F64.S32, VCVT.F64.F32)
+                        if matches!(unary, 0x0EB8_0B40 | 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+                            // Double dst, single right (VCVT.F64.{U32,S32,F32})
                             vfp_aliased[dl] = true;
                             vfp_aliased[dl + 1] = true;
                             let right_s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
@@ -753,8 +753,8 @@ pub fn plan_function_resources_ex(
                             vfp_counts[dst_s] += vw;
                             vfp_aliased[rl] = true;
                             vfp_aliased[rl + 1] = true;
-                        } else if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
-                            // Double dst & double right (VNEG/VSQRT/VCMP/VCMPE.F64)
+                        } else if matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
+                            // Double dst & double right (VABS/VNEG/VSQRT/VCMP/VCMPE.F64)
                             vfp_aliased[dl] = true;
                             vfp_aliased[dl + 1] = true;
                             vfp_aliased[rl] = true;

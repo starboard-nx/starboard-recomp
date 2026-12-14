@@ -259,7 +259,10 @@ pub const fn is_vfp_binary64_supported(raw: u32) -> bool {
         ternary,
         0x0E00_0B00
             | 0x0E00_0B40
+            | 0x0E10_0B00
+            | 0x0E10_0B40
             | 0x0E20_0B00
+            | 0x0E20_0B40
             | 0x0E30_0B00
             | 0x0E30_0B40
             | 0x0E80_0B00
@@ -267,10 +270,10 @@ pub const fn is_vfp_binary64_supported(raw: u32) -> bool {
         return (raw & ((1 << 22) | (1 << 7) | (1 << 5))) == 0;
     }
     let unary = raw & 0x0FBF_0FD0;
-    if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
+    if matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
         return (raw & ((1 << 22) | (1 << 5))) == 0;
     }
-    if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+    if matches!(unary, 0x0EB8_0B40 | 0x0EB8_0BC0 | 0x0EB7_0AC0) {
         return (raw & (1 << 22)) == 0;
     }
     if matches!(unary, 0x0EBD_0BC0 | 0x0EBC_0BC0 | 0x0EB7_0BC0) {
@@ -289,8 +292,8 @@ pub const fn is_guarded_vfp_op(raw: u32, vfp_mode: u8) -> bool {
     if unary == 0x0EB0_0AC0 || unary == 0x0EB1_0A40 {
         return true;
     }
-    if unary == 0x0EB1_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
-        return true; // VNEG.F64
+    if matches!(unary, 0x0EB0_0BC0 | 0x0EB1_0B40) && (raw & ((1 << 22) | (1 << 5))) == 0 {
+        return true; // VABS.F64 / VNEG.F64
     }
     if vfp_mode == 0 {
         return false;
