@@ -2573,6 +2573,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && rd != 15
             && rd != rn
             && self.in_cond_depth == 0
+            && self.cur_is_sw_block
             && self.stream_write_insns.contains(&pc)
             && self.plan.wcache_fp_reg.is_some()
             && self.plan.wcache_ptr_reg.is_some()

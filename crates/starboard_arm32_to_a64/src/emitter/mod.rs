@@ -4372,6 +4372,7 @@ pub struct FnEmitter<'a, 'b> {
     /// CK-3: Deferred write-generation hoisting for pure `stream_write` natural loops.
     pub sw_deferred_blk_to_hdr: HashMap<u32, u32>,
     pub sw_exit_thunks: BTreeMap<(u32, u32), LabelId>,
+    pub cur_is_sw_block: bool,
     pub cur_sw_deferred_hdr: Option<u32>,
     pub skip_cold_sw_flush: bool,
     /// CK-2: Join blocks whose sole preds are a fused `sign_mul_asr` diamond's deferred arms.
@@ -6265,6 +6266,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             x3_gen_valid: false,
             sw_deferred_blk_to_hdr: HashMap::new(),
             sw_exit_thunks: BTreeMap::new(),
+            cur_is_sw_block: false,
             cur_sw_deferred_hdr: None,
             skip_cold_sw_flush: false,
             sign_diamond_fused_joins: HashSet::new(),
@@ -11571,7 +11573,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let bpc = block.pc;
             self.cur_block_pc = bpc;
             self.next_block_pc = emit_order.get(emit_pos + 1).map(|&ni| blocks[ni].pc);
-            self.cur_sw_deferred_hdr = self.sw_deferred_blk_to_hdr.get(&bpc).copied();
+            self.cur_is_sw_block = false;
+            self.cur_sw_deferred_hdr = None;
             self.known_u5_regs = known_u5_in.get(&bpc).copied().unwrap_or(0);
             let mut rc_locked = false;
             let mut rc_needs_fwd_poison = false;
@@ -11585,7 +11588,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let preds_match = needs_fwd_poison
                         || (!lh.fwd_preds.is_empty()
                             && lh.fwd_preds.iter().all(|p| out_rcache.get(p) == Some(&expected)));
-                    let no_conflict = lh.body.iter().all(|x| !active_rc_locked.contains_key(x));
+                    let no_conflict = lh.body.iter().all(|x| {
+                        !active_rc_locked.contains_key(x)
+                            && !self.stream_copy_blocks.contains_key(x)
+                            && !self.pipelined_copy_blocks.contains_key(x)
+                    });
                     if preds_match && no_conflict {
                         for &x in &lh.body {
                             active_rc_locked.insert(x, expected);
@@ -11625,7 +11632,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let preds_match = needs_fwd_poison
                         || (!lh.fwd_preds.is_empty()
                             && lh.fwd_preds.iter().all(|p| out_wcache.get(p) == Some(&expected)));
-                    let no_conflict = lh.body.iter().all(|x| !active_wc_locked.contains_key(x));
+                    let no_conflict = lh.body.iter().all(|x| {
+                        !active_wc_locked.contains_key(x)
+                            && !self.stream_copy_blocks.contains_key(x)
+                            && !self.pipelined_copy_blocks.contains_key(x)
+                    });
                     if preds_match && no_conflict {
                         for &x in &lh.body {
                             active_wc_locked.insert(x, expected);
@@ -11761,6 +11772,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.dirty_in.get(&bpc).copied().unwrap_or(true)
             };
             let is_sw_block = !wc_locked && self.stream_write_body_blocks.contains(&bpc);
+            self.cur_is_sw_block = is_sw_block;
+            self.cur_sw_deferred_hdr = if is_sw_block {
+                self.sw_deferred_blk_to_hdr.get(&bpc).copied()
+            } else {
+                None
+            };
             if is_sw_block {
                 self.wcache = None;
                 self.wcache_gen_stamped = false;

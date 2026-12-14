@@ -5625,3 +5625,115 @@ fn translated_da7_indirect_probe_streq_and_pred_mem_nzcv() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
 }
+
+#[test]
+fn test_nested_wcache_outer_loop_with_inner_stream_write_loop() {
+    // Regression test: an outer loop holding a loop-carried `wcache` on `sp` encloses an inner
+    // natural loop whose sole store is a post-increment `STR rt, [r2], #4` matching
+    // `stream_write_headers`. The inner store must NOT emit the streaming-write path using the
+    // outer loop's `wcache` registers (which would overwrite `[sp]` instead of `[r2]`).
+    let b0 = PROGRAM_BASE;
+    let b1 = b0 + 0x0C;
+    let b2 = b1 + 0x10;
+    let b3 = b2 + 0x10;
+    let b4 = b3 + 0x10;
+    let func = IrFunction {
+        entry: b0,
+        name: "nested_wcache_sw".into(),
+        symbol: "nested_wcache_sw".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![b0],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: b0,
+                end_pc: b1,
+                insns: vec![
+                    IrInsn { pc: b0 + 0x00, raw: 0xE24D_D008 }, // sub sp, sp, #8
+                    IrInsn { pc: b0 + 0x04, raw: 0xE58D_0000 }, // str r0, [sp, #0]
+                    IrInsn { pc: b0 + 0x08, raw: 0xE58D_3004 }, // str r3, [sp, #4]
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: b0 + 0x08, target: Some(b1), has_cond: false }],
+            },
+            IrBlock {
+                pc: b1,
+                end_pc: b2,
+                insns: vec![
+                    IrInsn { pc: b1 + 0x00, raw: 0xE59D_1000 }, // ldr r1, [sp, #0]
+                    IrInsn { pc: b1 + 0x04, raw: 0xE491_5004 }, // ldr r5, [r1], #4
+                    IrInsn { pc: b1 + 0x08, raw: 0xE58D_1000 }, // str r1, [sp, #0]
+                    IrInsn { pc: b1 + 0x0C, raw: 0xE3A0_6002 }, // mov r6, #2
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: b1 + 0x0C, target: Some(b2), has_cond: false }],
+            },
+            IrBlock {
+                pc: b2,
+                end_pc: b3,
+                insns: vec![
+                    IrInsn { pc: b2 + 0x00, raw: 0xE085_7006 }, // add r7, r5, r6
+                    IrInsn { pc: b2 + 0x04, raw: 0xE482_7004 }, // str r7, [r2], #4
+                    IrInsn { pc: b2 + 0x08, raw: 0xE256_6001 }, // subs r6, r6, #1
+                    IrInsn { pc: b2 + 0x0C, raw: 0x1AFF_FFFB }, // bne b2
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: b2 + 0x0C, target: Some(b2), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: b2 + 0x0C, target: Some(b3), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: b3,
+                end_pc: b4,
+                insns: vec![
+                    IrInsn { pc: b3 + 0x00, raw: 0xE59D_3004 }, // ldr r3, [sp, #4]
+                    IrInsn { pc: b3 + 0x04, raw: 0xE253_3001 }, // subs r3, r3, #1
+                    IrInsn { pc: b3 + 0x08, raw: 0xE58D_3004 }, // str r3, [sp, #4]
+                    IrInsn { pc: b3 + 0x0C, raw: 0x1AFF_FFF3 }, // bne b1
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: b3 + 0x0C, target: Some(b1), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: b3 + 0x0C, target: Some(b4), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: b4,
+                end_pc: b4 + 0x0C,
+                insns: vec![
+                    IrInsn { pc: b4 + 0x00, raw: 0xE59D_0000 }, // ldr r0, [sp, #0]
+                    IrInsn { pc: b4 + 0x04, raw: 0xE28D_D008 }, // add sp, sp, #8
+                    IrInsn { pc: b4 + 0x08, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: b4 + 0x08, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    let Some(mut m) = Machine::new_with_code(&[func], true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+
+    let in_off = 0x0100usize;
+    let out_off = 0x1200usize;
+    let inputs = [0x1000u32, 0x2000u32, 0x3000u32];
+    for (i, &w) in inputs.iter().enumerate() {
+        host[in_off + i * 4..in_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let mut start = [0u32; 16];
+    start[0] = FUZZ_GUEST + in_off as u32;
+    start[2] = FUZZ_GUEST + out_off as u32;
+    start[3] = inputs.len() as u32;
+    start[13] = FUZZ_GUEST + 0x7F00;
+    start[14] = RETURN_PC;
+    m.set_start(&start, [false; 4], &[0u32; 32]);
+    assert!(m.run(b0, FZ), "nested_wcache_sw: left native");
+    let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+    assert_eq!(got[0], FUZZ_GUEST + (in_off + inputs.len() * 4) as u32, "final [sp,#0] pointer corrupted");
+    assert_eq!(got[2], FUZZ_GUEST + (out_off + inputs.len() * 8) as u32, "final r2 output pointer mismatch");
+    let expected = [0x1002u32, 0x1001, 0x2002, 0x2001, 0x3002, 0x3001];
+    for (i, &want) in expected.iter().enumerate() {
+        let actual = u32::from_le_bytes(host[out_off + i * 4..out_off + i * 4 + 4].try_into().unwrap());
+        assert_eq!(actual, want, "output word {i} mismatch");
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+}
