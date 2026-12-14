@@ -390,21 +390,42 @@ pub fn inside_archive_temp_dir(dir: &Path) -> bool {
     })
 }
 
-/// The error when no dump was named and none was found.
-pub fn no_dump_found_message(exe_dir: Option<&Path>) -> String {
+/// Derive the end-user PC setup executable name from a title slug (e.g. `"sm3dl"` -> `"sm3dl-switch-setup"`).
+pub fn setup_tool_name(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() {
+        "sm3dl-switch-setup".to_string()
+    } else {
+        format!("{trimmed}-switch-setup")
+    }
+}
+
+/// The error when no dump was named and none was found, naming `tool_name`.
+pub fn no_dump_found_message_for_tool(exe_dir: Option<&Path>, tool_name: &str) -> String {
+    let tool = if tool_name.trim().is_empty() {
+        "sm3dl-switch-setup"
+    } else {
+        tool_name.trim()
+    };
     if let Some(dir) = exe_dir.filter(|d| inside_archive_temp_dir(d)) {
         return format!(
             "this program was started from inside the downloaded archive, so only the\n\
              program itself was unpacked (to {}).\n\
              Extract the whole archive first (on Windows: right-click it, then Extract All),\n\
-             put your decrypted dump in the extracted folder and run sm3dl-switch-setup there.",
+             put your decrypted dump in the extracted folder and run {tool} there.",
             dir.display()
         );
     }
-    "no game dump supplied or found in the current folder.\n\
-     Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
-     \x20 sm3dl-switch-setup <path-to-your-dump.3ds>"
-        .to_string()
+    format!(
+        "no game dump supplied or found in the current folder.\n\
+         Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
+         \x20 {tool} <path-to-your-dump.3ds>"
+    )
+}
+
+/// The error when no dump was named and none was found.
+pub fn no_dump_found_message(exe_dir: Option<&Path>) -> String {
+    no_dump_found_message_for_tool(exe_dir, "sm3dl-switch-setup")
 }
 
 /// Resolve `<nro_name>` from an explicit path or next to the executable / cwd.
@@ -811,6 +832,20 @@ mod tests {
             assert!(message.starts_with("no game dump supplied"), "{message}");
         }
         assert!(no_dump_found_message(None).starts_with("no game dump supplied"));
+        assert_eq!(setup_tool_name("sm3dl"), "sm3dl-switch-setup");
+        assert_eq!(setup_tool_name("demo"), "demo-switch-setup");
+        assert_eq!(setup_tool_name(" "), "sm3dl-switch-setup");
+
+        let custom_missing = no_dump_found_message_for_tool(None, "demo-switch-setup");
+        assert!(custom_missing.contains("demo-switch-setup <path-to-your-dump.3ds>"), "{custom_missing}");
+        assert!(!custom_missing.contains("sm3dl-switch-setup"), "{custom_missing}");
+
+        let custom_zip = no_dump_found_message_for_tool(
+            Some(&temp.join("Temp1_demo-switch-0.1.0-windows-x64.zip")),
+            "demo-switch-setup",
+        );
+        assert!(custom_zip.contains("run demo-switch-setup there."), "{custom_zip}");
+        assert!(!custom_zip.contains("sm3dl-switch-setup"), "{custom_zip}");
     }
 
     #[test]

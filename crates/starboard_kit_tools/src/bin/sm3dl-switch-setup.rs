@@ -13,16 +13,41 @@ use std::path::PathBuf;
 use std::process;
 
 use starboard_kit_tools::switch_setup::{
-    default_out_sd_root, find_default_nro_named, locate_dump, no_dump_found_message,
-    resolve_game_config, run_switch_setup, wait_before_console_closes, SwitchSetupOptions,
+    default_out_sd_root, find_default_nro_named, locate_dump, no_dump_found_message_for_tool,
+    resolve_game_config, run_switch_setup, setup_tool_name, wait_before_console_closes,
+    SwitchSetupOptions,
 };
 use starboard_kit_tools::ui::{format_count, init_terminal, Theme};
 
-fn print_usage() {
+fn resolve_tool_identity(game_config_path: Option<&PathBuf>) -> (String, String, String) {
+    match resolve_game_config(game_config_path.map(|p| p.as_path())) {
+        Ok(cfg) => (
+            cfg.display_name,
+            setup_tool_name(&cfg.slug),
+            cfg.nro_name,
+        ),
+        Err(_) => (
+            "Nintendo Switch Port".to_string(),
+            "sm3dl-switch-setup".to_string(),
+            "<nro_name>".to_string(),
+        ),
+    }
+}
+
+fn game_config_arg(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == "--game-config" {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn print_usage(game_config_path: Option<&PathBuf>) {
     let theme = Theme::for_stderr();
-    let title = resolve_game_config(None)
-        .map(|c| c.display_name)
-        .unwrap_or_else(|_| "Nintendo Switch Port".to_string());
+    let (title, tool_name, nro_name) = resolve_tool_identity(game_config_path);
     eprint!(
         "{}",
         theme.format_banner(
@@ -32,12 +57,12 @@ fn print_usage() {
     );
     eprintln!(
         "\nUsage:\n\
-         \x20 sm3dl-switch-setup [DUMP] [--nro PATH] [--out DIR] [options]\n\n\
+         \x20 {tool_name} [DUMP] [--nro PATH] [--out DIR] [options]\n\n\
          Arguments:\n\
          \x20 DUMP                 Path to your decrypted .3ds, .cci, .cia, .cxi, or extracted folder\n\
          \x20                      (auto-detected if a single dump sits next to this tool)\n\n\
          Options:\n\
-         \x20 --nro PATH           Path to dump-free runtime NRO (default: ./<nro_name> next to tool)\n\
+         \x20 --nro PATH           Path to dump-free runtime NRO (default: ./{nro_name} next to tool)\n\
          \x20 --out DIR            Output SD card root directory (default: ./sd, or sd next to\n\
          \x20                      this tool when started from Explorer or when the dump\n\
          \x20                      was found next to this tool)\n\
@@ -56,7 +81,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     // a dump path is kept as the OS gave it.
     let args: Vec<String> = raw_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        print_usage();
+        print_usage(game_config_arg(&args).as_ref());
         return Ok(());
     }
 
@@ -112,10 +137,11 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         i += 1;
     }
 
+    let (_, tool_name, _) = resolve_tool_identity(game_config_path.as_ref());
     let (dump_path, dump_next_to_tool) = match dump_path {
         Some(p) => (p, false),
         None => locate_dump(&cwd, exe_dir.as_deref())?
-            .ok_or_else(|| no_dump_found_message(exe_dir.as_deref()))?,
+            .ok_or_else(|| no_dump_found_message_for_tool(exe_dir.as_deref(), &tool_name))?,
     };
 
     if nro_path.is_none() {
@@ -220,9 +246,11 @@ fn main() {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     let console_processes = console_process_count();
     let wait = cfg!(windows) && wait_before_console_closes(console_processes, raw_args.is_empty());
+    let args_lossy: Vec<String> = raw_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let (_, tool_name, _) = resolve_tool_identity(game_config_arg(&args_lossy).as_ref());
     let result = run(raw_args, console_processes == 1);
     if let Err(e) = &result {
-        Theme::for_stderr().eprint_err("sm3dl-switch-setup error", e);
+        Theme::for_stderr().eprint_err(&format!("{tool_name} error"), e);
     }
     if wait {
         wait_for_enter();

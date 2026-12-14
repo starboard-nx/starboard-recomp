@@ -24,7 +24,7 @@ fn print_usage() {
         "Usage: starboard-kit-tools <subcommand> [args...]\n\
          Subcommands:\n\
          \x20 setup-switch [DUMP] [--nro N] [--out DIR]          Zero-dep Switch SD card setup (~0.6s)\n\
-         \x20 pack-switch-release-manifest --nro N ...           Emit/verify sm3dl-switch-release.json\n\
+         \x20 pack-switch-release-manifest --nro N ...           Emit/verify <slug>-switch-release.json\n\
          \x20 check-elf <ELF>                                    Verify 0 FEAT_GCS unwind insns\n\
          \x20 patch-unwind [--self-test | --compiler/--libgcc]   Strip FEAT_GCS from unwind-dw2.o\n\
          \x20 runtime-fingerprint [REPO_DIR]                     Compute Switch runtime SHA-256\n\
@@ -299,7 +299,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let dump_path = match dump_path {
         Some(p) => p,
         None => switch_setup::find_single_dump_in_dir(&cwd)?
-            .ok_or("usage: starboard-kit-tools setup-switch <DUMP> [--nro sm3dl.nro] [--out DIR]")?,
+            .ok_or("usage: starboard-kit-tools setup-switch <DUMP> [--nro <nro>] [--out DIR]")?,
     };
     if nro_path.is_none() {
         let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
