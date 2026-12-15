@@ -3154,26 +3154,31 @@ fn scan_fn_cache_seeds(
     vfp_mode: u8,
     wcache_claimed: Option<&HashSet<u32>>,
 ) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>, HashSet<u32>) {
+    let n = blocks.len();
     let mut seeds = fx_set();
     let mut hit_pcs = fx_set();
     let mut verified_loops: HashMap<u32, (u8, i32, bool)> = fx_map();
-    let mut locked_blocks: HashMap<u32, (u8, i32, Vec<u32>)> = fx_map();
+    let mut locked_blocks: Vec<Option<(u8, i32, Vec<u32>)>> = vec![None; n];
     let decoded: Vec<Vec<CacheEvent>> = blocks
         .iter()
         .map(|b| decode_cache_events(&b.insns, is_write, wcache_claimed))
         .collect();
-    let pc_to_idx: HashMap<u32, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.pc, i))
-        .collect();
-    let mut out_slot: HashMap<u32, (u8, i32, Vec<u32>)> = fx_map();
-    let join_preds = |preds: &[u32], out_slot: &HashMap<u32, (u8, i32, Vec<u32>)>| -> Option<(u8, i32, Vec<u32>)> {
-        let first = out_slot.get(&preds[0])?;
+    let mut pc_to_idx: HashMap<u32, usize> = fx_map_cap(n);
+    for (i, b) in blocks.iter().enumerate() {
+        pc_to_idx.insert(b.pc, i);
+    }
+    let mut out_slot: Vec<Option<(u8, i32, Vec<u32>)>> = vec![None; n];
+    let join_preds = |preds: &[u32],
+                      pc_to_idx: &HashMap<u32, usize>,
+                      out_slot: &[Option<(u8, i32, Vec<u32>)>]|
+     -> Option<(u8, i32, Vec<u32>)> {
+        let first_idx = *pc_to_idx.get(&preds[0])?;
+        let first = out_slot[first_idx].as_ref()?;
         let (rn, off) = (first.0, first.1);
         let mut pcs = first.2.clone();
         for p in &preds[1..] {
-            let s = out_slot.get(p)?;
+            let p_idx = *pc_to_idx.get(p)?;
+            let s = out_slot[p_idx].as_ref()?;
             if s.0 != rn || s.1 != off {
                 return None;
             }
@@ -3188,13 +3193,16 @@ fn scan_fn_cache_seeds(
 
     for (bi, blk) in blocks.iter().enumerate() {
         let mut locked = false;
-        let mut slot: Option<(u8, i32, Vec<u32>)> = if let Some(lk) = locked_blocks.get(&blk.pc) {
+        let mut slot: Option<(u8, i32, Vec<u32>)> = if let Some(ref lk) = locked_blocks[bi] {
             locked = true;
             Some(lk.clone())
         } else if let Some(lh) = rcache_loop_headers.get(&blk.pc) {
-            let no_conflict = lh.body.iter().all(|x| !locked_blocks.contains_key(x));
+            let no_conflict = lh
+                .body
+                .iter()
+                .all(|x| pc_to_idx.get(x).map_or(true, |&xi| locked_blocks[xi].is_none()));
             let case_a = if no_conflict {
-                join_preds(&lh.fwd_preds, &out_slot).and_then(|(rn, off, pcs)| {
+                join_preds(&lh.fwd_preds, &pc_to_idx, &out_slot).and_then(|(rn, off, pcs)| {
                     let (hits_a, has_exact) = loop_body_preserves_cache_hits(
                         blocks, &pc_to_idx, &decoded, &lh.body, rn, off, vfp_mode,
                     );
@@ -3222,14 +3230,18 @@ fn scan_fn_cache_seeds(
             if let Some((rn, off, _)) = case_b_reanchor {
                 verified_loops.insert(blk.pc, (rn, off, true));
                 for &x in &lh.body {
-                    locked_blocks.insert(x, (rn, off, Vec::new()));
+                    if let Some(&xi) = pc_to_idx.get(&x) {
+                        locked_blocks[xi] = Some((rn, off, Vec::new()));
+                    }
                 }
                 locked = true;
                 Some((rn, off, Vec::new()))
             } else if let Some((rn, off, pcs, _, _)) = case_a {
                 verified_loops.insert(blk.pc, (rn, off, false));
                 for &x in &lh.body {
-                    locked_blocks.insert(x, (rn, off, pcs.clone()));
+                    if let Some(&xi) = pc_to_idx.get(&x) {
+                        locked_blocks[xi] = Some((rn, off, pcs.clone()));
+                    }
                 }
                 locked = true;
                 Some((rn, off, pcs))
@@ -3242,7 +3254,9 @@ fn scan_fn_cache_seeds(
                 ) {
                     verified_loops.insert(blk.pc, (rn, off, true));
                     for &x in &lh.body {
-                        locked_blocks.insert(x, (rn, off, Vec::new()));
+                        if let Some(&xi) = pc_to_idx.get(&x) {
+                            locked_blocks[xi] = Some((rn, off, Vec::new()));
+                        }
                     }
                     locked = true;
                     Some((rn, off, Vec::new()))
@@ -3253,40 +3267,43 @@ fn scan_fn_cache_seeds(
                 None
             }
         } else if let Some(preds) = rcache_forward_preds.get(&blk.pc) {
-            join_preds(preds, &out_slot)
+            join_preds(preds, &pc_to_idx, &out_slot)
         } else {
             None
         };
         let preserves = rcache_terminal_preserves_cache(blk);
-        let forward_succs: Vec<u32> = if preserves {
-            blk.successors
-                .iter()
-                .filter(|e| matches!(e.kind, EdgeKind::Fallthrough | EdgeKind::Branch))
-                .filter_map(|e| e.target)
-                .filter(|t| {
-                    rcache_forward_preds.get(t).map_or(false, |ps| ps.contains(&blk.pc))
-                        || rcache_loop_headers.get(t).map_or(false, |lh| lh.fwd_preds.contains(&blk.pc))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let can_export = !forward_succs.is_empty();
-        let tail_slice: &[CacheEvent] = forward_succs
-            .iter()
-            .copied()
-            .find(|t| {
-                rcache_forward_preds.get(t).map_or(false, |ps| ps.len() == 1)
-                    && pc_to_idx.get(t).map_or(false, |&ti| !decoded[ti].is_empty())
-            })
-            .or_else(|| {
-                forward_succs
-                    .iter()
-                    .copied()
-                    .find(|t| pc_to_idx.get(t).map_or(false, |&ti| !decoded[ti].is_empty()))
-            })
-            .and_then(|t| pc_to_idx.get(&t))
-            .map_or(&[], |&ti| decoded[ti].as_slice());
+        let mut can_export = false;
+        let mut single_pred_tail: Option<usize> = None;
+        let mut any_tail: Option<usize> = None;
+        if preserves {
+            for e in &blk.successors {
+                if !matches!(e.kind, EdgeKind::Fallthrough | EdgeKind::Branch) {
+                    continue;
+                }
+                let Some(t) = e.target else { continue };
+                let fwd_ps = rcache_forward_preds.get(&t);
+                let is_fwd = fwd_ps.map_or(false, |ps| ps.contains(&blk.pc))
+                    || rcache_loop_headers.get(&t).map_or(false, |lh| lh.fwd_preds.contains(&blk.pc));
+                if !is_fwd {
+                    continue;
+                }
+                can_export = true;
+                if single_pred_tail.is_none() {
+                    if let Some(&ti) = pc_to_idx.get(&t) {
+                        if !decoded[ti].is_empty() {
+                            if fwd_ps.map_or(false, |ps| ps.len() == 1) {
+                                single_pred_tail = Some(ti);
+                            } else if any_tail.is_none() {
+                                any_tail = Some(ti);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tail_slice: &[CacheEvent] = single_pred_tail
+            .or(any_tail)
+            .map_or(&[], |ti| decoded[ti].as_slice());
         run_single_slot_cache_scan(
             &decoded[bi],
             tail_slice,
@@ -3298,7 +3315,7 @@ fn scan_fn_cache_seeds(
         );
         if let Some(s) = slot {
             if preserves {
-                out_slot.insert(blk.pc, s);
+                out_slot[bi] = Some(s);
             }
         }
     }
@@ -4450,8 +4467,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let fast_indirect = cfg.fast_indirect && fast_abi && cfg.lean_stats;
         let omit_cpp_wrapper = cfg.omit_cpp_wrapper && fast_abi;
 
-        let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
-        let direct_calls: HashMap<u32, u32> = func.direct_calls.iter().copied().collect();
+        let n_blocks = func.blocks.len();
+        let mut block_pcs: HashSet<u32> = fx_set_cap(n_blocks);
+        let mut block_order: HashMap<u32, usize> = fx_map_cap(n_blocks);
+        for (i, b) in func.blocks.iter().enumerate() {
+            block_pcs.insert(b.pc);
+            block_order.insert(b.pc, i);
+        }
+        let mut direct_calls: HashMap<u32, u32> = fx_map_cap(func.direct_calls.len());
+        for &(k, v) in &func.direct_calls {
+            direct_calls.insert(k, v);
+        }
 
         let liveness = analyze_function_liveness(func, ctx.callee_flags, fast_abi);
         let uses_flags = liveness.promoted_flags != 0;
@@ -4509,10 +4535,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let fn_entry = func.entry;
         let blocks = &func.blocks;
 
-        // Predecessor & call-block analysis
-        let mut pred_non_resume: HashSet<u32> = fx_set();
-        let mut uncond_call_blocks: HashSet<u32> = fx_set();
-        for blk in blocks {
+        // Predecessor & call-block analysis (dense per-block flags)
+        let mut pred_non_resume_vec = vec![false; n_blocks];
+        let mut uncond_call_vec = vec![false; n_blocks];
+        for (bi, blk) in blocks.iter().enumerate() {
             let bpc = blk.pc;
             let mut is_uncond_call = false;
             if let Some(last) = blk.insns.last() {
@@ -4534,21 +4560,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 && matches!(block_ldr_pc_mode(blk, lr), LdrPcMode::IndirectCall(_))))
                     {
                         is_uncond_call = true;
-                        uncond_call_blocks.insert(bpc);
+                        uncond_call_vec[bi] = true;
                     }
                 }
             }
             for e in &blk.successors {
                 let Some(ti) = e.target else { continue };
-                if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                if e.kind == EdgeKind::DirectCall {
                     continue;
                 }
+                let Some(&t_idx) = block_order.get(&ti) else { continue };
                 if !(e.kind == EdgeKind::Resume && is_uncond_call) {
-                    pred_non_resume.insert(ti);
+                    pred_non_resume_vec[t_idx] = true;
                 }
             }
         }
-        let entry_not_reentered = !pred_non_resume.contains(&fn_entry);
+        let entry_not_reentered = block_order
+            .get(&fn_entry)
+            .map_or(true, |&ei| !pred_non_resume_vec[ei]);
 
         // AH3 + DA-4c: Keep `hoist_x3_gen` active so `.cold` slow paths and resume switches
         // preserve `x3 = mRangeGeneration`, while replacing speculative backward `x3_need`
@@ -4561,17 +4590,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && (fast_abi || blocks.first().map_or(false, |b| b.pc == fn_entry));
         let mut x3_need: HashSet<u32> = fx_set();
 
-        // Dirty-flags & clean-passthrough analysis
+        // Dirty-flags & clean-passthrough analysis (dense CSR indexed by block index)
         let mut dirty_in: HashMap<u32, bool> = fx_map();
         let mut clean_passthrough: HashSet<u32> = fx_set();
         let mut entry_flags_dead = false;
         let mut main_entry_flags_dead = false;
         if uses_flags && !cfg.block_entry_hooks {
-            let mut b_reads: HashMap<u32, bool> = fx_map_cap(blocks.len());
-            let mut b_writes: HashMap<u32, bool> = fx_map_cap(blocks.len());
-            let mut b_succs: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
-            for blk in blocks {
+            let mut b_reads = vec![false; n_blocks];
+            let mut b_writes = vec![false; n_blocks];
+            let mut dirty_in_vec = vec![false; n_blocks];
+            let mut blk_live_in_nz = vec![true; n_blocks];
+            let mut blk_live_out_nz = vec![true; n_blocks];
+            let mut succ_pool: Vec<usize> = Vec::with_capacity(n_blocks.saturating_mul(2));
+            let mut succ_ranges: Vec<(usize, usize)> = Vec::with_capacity(n_blocks);
+            for (bi, blk) in blocks.iter().enumerate() {
                 let bpc = blk.pc;
+                blk_live_in_nz[bi] = liveness.block_live_in.get(&bpc).copied().unwrap_or(0xF) != 0;
+                blk_live_out_nz[bi] = liveness.block_live_out.get(&bpc).copied().unwrap_or(0xF) != 0
+                    || plan.inlined_bl_targets.contains_key(&bpc);
                 let mut r_any = false;
                 let mut w_any = false;
                 for insn in &blk.insns {
@@ -4586,60 +4622,62 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if leaf.writes_flags { w_any = true; }
                     }
                 }
-                b_reads.insert(bpc, r_any);
-                b_writes.insert(bpc, w_any);
-                let is_uc = uncond_call_blocks.contains(&bpc);
-                let mut succs = Vec::new();
+                b_reads[bi] = r_any;
+                b_writes[bi] = w_any;
+                let is_uc = uncond_call_vec[bi];
+                let s_lo = succ_pool.len();
                 for e in &blk.successors {
                     let Some(ti) = e.target else { continue };
-                    if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                    if e.kind == EdgeKind::DirectCall {
                         continue;
                     }
+                    let Some(&t_idx) = block_order.get(&ti) else { continue };
                     if e.kind == EdgeKind::Resume && is_uc {
                         continue;
                     }
-                    succs.push(ti);
+                    succ_pool.push(t_idx);
                 }
-                b_succs.insert(bpc, succs);
-                dirty_in.insert(bpc, false);
+                succ_ranges.push((s_lo, succ_pool.len()));
             }
             let mut changed = true;
             while changed {
                 changed = false;
-                for blk in blocks {
-                    let bpc = blk.pc;
-                    if (dirty_in[&bpc] || b_writes[&bpc])
-                        && (liveness.block_live_out.get(&bpc).copied().unwrap_or(0xF) != 0
-                            || plan.inlined_bl_targets.contains_key(&bpc))
-                    {
-                        for &s in &b_succs[&bpc] {
-                            if !dirty_in[&s]
-                                && liveness.block_live_in.get(&s).copied().unwrap_or(0xF) != 0
-                            {
-                                dirty_in.insert(s, true);
+                for bi in 0..n_blocks {
+                    if (dirty_in_vec[bi] || b_writes[bi]) && blk_live_out_nz[bi] {
+                        let (s_lo, s_hi) = succ_ranges[bi];
+                        for &s in &succ_pool[s_lo..s_hi] {
+                            if !dirty_in_vec[s] && blk_live_in_nz[s] {
+                                dirty_in_vec[s] = true;
                                 changed = true;
                             }
                         }
                     }
                 }
             }
-            let mut no_flag_reach: HashSet<u32> = blocks
-                .iter()
-                .filter(|b| !b_reads[&b.pc] && !b_writes[&b.pc] && !dirty_in[&b.pc])
-                .map(|b| b.pc)
+            let mut no_flag_reach: Vec<bool> = (0..n_blocks)
+                .map(|bi| !b_reads[bi] && !b_writes[bi] && !dirty_in_vec[bi])
                 .collect();
             let mut changed2 = true;
             while changed2 {
                 changed2 = false;
-                let cur: Vec<u32> = no_flag_reach.iter().copied().collect();
-                for bpc in cur {
-                    if b_succs[&bpc].iter().any(|s| !no_flag_reach.contains(s)) {
-                        no_flag_reach.remove(&bpc);
+                for bi in 0..n_blocks {
+                    if !no_flag_reach[bi] {
+                        continue;
+                    }
+                    let (s_lo, s_hi) = succ_ranges[bi];
+                    if succ_pool[s_lo..s_hi].iter().any(|&s| !no_flag_reach[s]) {
+                        no_flag_reach[bi] = false;
                         changed2 = true;
                     }
                 }
             }
-            clean_passthrough = no_flag_reach;
+            dirty_in = fx_map_cap(n_blocks);
+            for (bi, blk) in blocks.iter().enumerate() {
+                dirty_in.insert(blk.pc, dirty_in_vec[bi]);
+                if no_flag_reach[bi] {
+                    clean_passthrough.insert(blk.pc);
+                }
+            }
             entry_flags_dead = std::iter::once(fn_entry)
                 .chain(func.effective_dispatch_entries().iter().copied())
                 .all(|e| {
@@ -4761,119 +4799,129 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // safely on any resume/dispatch entry; thus `dispatch_entries` and `resume_entries` do NOT
         // disallow cross-block `rcache`/`wcache` propagation (unlike `disallowed_single`, which guards
         // `direct_hw_blim_blocks` hardware NZCV liveness and MUST keep `dispatch_entries`/`resume_entries`).
-        let mut pred_counts: HashMap<u32, usize> = blocks.iter().map(|b| (b.pc, 0)).collect();
-        let mut pred_list: HashMap<u32, Vec<u32>> = fx_map();
-        let mut rcache_disallowed: HashSet<u32> = fx_set();
-        let mut non_entry_disallowed: HashSet<u32> = fx_set();
-        rcache_disallowed.insert(fn_entry);
-        let mut disallowed_single: HashSet<u32> = fx_set();
-        disallowed_single.insert(fn_entry);
-        for &e in &func.dispatch_entries { disallowed_single.insert(e); }
-        for &e in &func.resume_entries { disallowed_single.insert(e); }
-        for blk in blocks {
+        let mut pred_counts = vec![0usize; n_blocks];
+        let mut pred_list: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        let mut rcache_disallowed = vec![false; n_blocks];
+        let mut non_entry_disallowed = vec![false; n_blocks];
+        let mut disallowed_single = vec![false; n_blocks];
+        if let Some(&ei) = block_order.get(&fn_entry) {
+            rcache_disallowed[ei] = true;
+            disallowed_single[ei] = true;
+        }
+        for &e in &func.dispatch_entries {
+            if let Some(&ei) = block_order.get(&e) {
+                disallowed_single[ei] = true;
+            }
+        }
+        let mut is_resume = vec![false; n_blocks];
+        for &e in &func.resume_entries {
+            if let Some(&ei) = block_order.get(&e) {
+                disallowed_single[ei] = true;
+                is_resume[ei] = true;
+            }
+        }
+        for (bi, blk) in blocks.iter().enumerate() {
             if let Some(last) = blk.insns.last() {
                 if (last.raw & 0x0FFF_FFF0) == 0x008F_F100 && (last.raw & 0xF) != 15 {
                     let base_pc = last.pc.wrapping_add(8);
                     for k in 0..512u32 {
                         let Some(target) = base_pc.checked_add(k * 4) else { break };
-                        if !block_pcs.contains(&target) {
-                            break;
-                        }
-                        rcache_disallowed.insert(target);
-                        non_entry_disallowed.insert(target);
+                        let Some(&t_idx) = block_order.get(&target) else { break };
+                        rcache_disallowed[t_idx] = true;
+                        non_entry_disallowed[t_idx] = true;
                     }
                 }
             }
             for e in &blk.successors {
                 if e.kind == EdgeKind::DirectCall { continue; }
                 let Some(ti) = e.target else { continue };
-                if let Some(cnt) = pred_counts.get_mut(&ti) {
-                    *cnt += 1;
+                if let Some(&t_idx) = block_order.get(&ti) {
+                    pred_counts[t_idx] += 1;
                     if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
-                        disallowed_single.insert(ti);
-                        rcache_disallowed.insert(ti);
-                        non_entry_disallowed.insert(ti);
+                        disallowed_single[t_idx] = true;
+                        rcache_disallowed[t_idx] = true;
+                        non_entry_disallowed[t_idx] = true;
                     } else {
-                        let v = pred_list.entry(ti).or_default();
-                        if !v.contains(&blk.pc) {
-                            v.push(blk.pc);
+                        let v = &mut pred_list[t_idx];
+                        if !v.contains(&bi) {
+                            v.push(bi);
                         }
                     }
                 }
             }
         }
-        let single_pred_blocks: HashSet<u32> = pred_counts
-            .iter()
-            .filter(|(&bpc, &cnt)| cnt == 1 && !disallowed_single.contains(&bpc))
-            .map(|(&bpc, _)| bpc)
-            .collect();
-        let resume_set: HashSet<u32> = func.resume_entries.iter().copied().collect();
-        let single_infunc_pred_blocks: HashSet<u32> = pred_counts
-            .iter()
-            .filter(|(&bpc, &cnt)| {
-                cnt == 1
-                    && bpc != fn_entry
-                    && !non_entry_disallowed.contains(&bpc)
-                    && !resume_set.contains(&bpc)
-            })
-            .map(|(&bpc, _)| bpc)
-            .collect();
-        let block_order: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
+        let mut single_pred_blocks: HashSet<u32> = fx_set_cap(n_blocks);
+        let mut single_infunc_pred_blocks: HashSet<u32> = fx_set_cap(n_blocks);
+        for (bi, blk) in blocks.iter().enumerate() {
+            if pred_counts[bi] == 1 {
+                if !disallowed_single[bi] {
+                    single_pred_blocks.insert(blk.pc);
+                }
+                if blk.pc != fn_entry && !non_entry_disallowed[bi] && !is_resume[bi] {
+                    single_infunc_pred_blocks.insert(blk.pc);
+                }
+            }
+        }
         let mut rcache_forward_preds: HashMap<u32, Vec<u32>> = fx_map();
         let mut rcache_loop_headers: HashMap<u32, LoopCarryHeader> = fx_map();
-        for (&bpc, ps) in &pred_list {
-            if ps.is_empty() || rcache_disallowed.contains(&bpc) {
+        for (h_ord, ps) in pred_list.iter().enumerate() {
+            if ps.is_empty() || rcache_disallowed[h_ord] {
                 continue;
             }
-            let h_ord = block_order[&bpc];
+            let bpc = blocks[h_ord].pc;
             let mut fwd_preds = Vec::new();
-            let mut back_preds = Vec::new();
-            for &p in ps {
-                if block_order[&p] < h_ord {
-                    fwd_preds.push(p);
+            let mut back_preds_idx = Vec::new();
+            for &p_idx in ps {
+                if p_idx < h_ord {
+                    fwd_preds.push(blocks[p_idx].pc);
                 } else {
-                    back_preds.push(p);
+                    back_preds_idx.push(p_idx);
                 }
             }
             if fwd_preds.is_empty() {
                 continue;
             }
-            if back_preds.is_empty() {
+            if back_preds_idx.is_empty() {
                 rcache_forward_preds.insert(bpc, fwd_preds);
                 continue;
             }
-            // AS1b: Reverse DFS from back-edge predecessors stopping at header `bpc`.
+            // AS1b: Reverse DFS from back-edge predecessors stopping at header `h_ord`.
             // If every node in the loop body has order >= h_ord and is not in `rcache_disallowed`,
-            // then `bpc` is the unique entry into `body` and is always visited first in layout order.
-            let mut body: HashSet<u32> = fx_set();
-            body.insert(bpc);
-            let mut stack: Vec<u32> = Vec::new();
-            for &bp in &back_preds {
-                if body.insert(bp) {
-                    stack.push(bp);
+            // then `h_ord` is the unique entry into `body` and is always visited first in layout order.
+            let mut body_idxs: Vec<usize> = Vec::with_capacity(8);
+            body_idxs.push(h_ord);
+            let mut stack: Vec<usize> = Vec::new();
+            let mut back_preds: Vec<u32> = Vec::with_capacity(back_preds_idx.len());
+            for &bp_idx in &back_preds_idx {
+                back_preds.push(blocks[bp_idx].pc);
+                if !body_idxs.contains(&bp_idx) {
+                    body_idxs.push(bp_idx);
+                    stack.push(bp_idx);
                 }
             }
             let mut valid_natural = true;
             while let Some(cur) = stack.pop() {
-                if body.len() > 32
-                    || rcache_disallowed.contains(&cur)
-                    || block_order[&cur] < h_ord
-                {
+                if body_idxs.len() > 32 || rcache_disallowed[cur] || cur < h_ord {
                     valid_natural = false;
                     break;
                 }
-                if let Some(cps) = pred_list.get(&cur) {
-                    for &cp in cps {
-                        if body.insert(cp) {
-                            stack.push(cp);
-                        }
-                    }
-                } else {
+                let cps = &pred_list[cur];
+                if cps.is_empty() {
                     valid_natural = false;
                     break;
+                }
+                for &cp in cps {
+                    if !body_idxs.contains(&cp) {
+                        body_idxs.push(cp);
+                        stack.push(cp);
+                    }
                 }
             }
-            if valid_natural && body.len() <= 32 {
+            if valid_natural && body_idxs.len() <= 32 {
+                let mut body: HashSet<u32> = fx_set_cap(body_idxs.len());
+                for bi in body_idxs {
+                    body.insert(blocks[bi].pc);
+                }
                 rcache_loop_headers.insert(
                     bpc,
                     LoopCarryHeader {
@@ -5050,12 +5098,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // (such as `#2 0x00338D80:15a688`). Post-loop write blocks load `x3` lazily once and
         // forward-propagate via `blk_out_x3`, and call-free write loops hoist via `verified_x3_loops`.
         if hoist_x3_gen {
-            let mut direct_writes: HashSet<u32> = fx_set();
-            let mut call_blocks: HashSet<u32> = fx_set();
-            let mut resume_targets: HashSet<u32> = fx_set();
-            let mut x3_succs: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
-            let mut x3_rev_preds: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
-            for blk in blocks {
+            let mut direct_writes = vec![false; n_blocks];
+            let mut call_blocks = vec![false; n_blocks];
+            let mut resume_targets = vec![false; n_blocks];
+            let mut x3_succ_pool: Vec<usize> = Vec::with_capacity(n_blocks.saturating_mul(2));
+            let mut x3_succ_ranges: Vec<(usize, usize)> = Vec::with_capacity(n_blocks);
+            let mut x3_rev_preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+            let mut x3_dis_pre_vec = vec![false; n_blocks];
+            for (bi, blk) in blocks.iter().enumerate() {
                 let bpc = blk.pc;
                 let mut writes = blk.insns.iter().any(|i| is_store_insn(i.raw));
                 if !writes {
@@ -5083,9 +5133,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                 }
-                if writes {
-                    direct_writes.insert(bpc);
-                }
+                direct_writes[bi] = writes;
                 let is_call_blk = !plan.inlined_bl_targets.contains_key(&bpc)
                     && (blk.successors.iter().any(|e| {
                         matches!(
@@ -5096,135 +5144,142 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         crate::emitter::alu::has_unpredictable_operands(i.raw)
                             || (i.raw & 0x0F00_0000) == 0x0F00_0000
                     }));
-                if is_call_blk {
-                    call_blocks.insert(bpc);
-                }
-                let is_uc = uncond_call_blocks.contains(&bpc);
-                let mut succs = Vec::new();
+                call_blocks[bi] = is_call_blk;
+                let is_uc = uncond_call_vec[bi];
+                let s_lo = x3_succ_pool.len();
                 for e in &blk.successors {
                     let Some(ti) = e.target else { continue };
-                    if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                    let Some(&t_idx) = block_order.get(&ti) else { continue };
+                    if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                        x3_dis_pre_vec[t_idx] = true;
+                    }
+                    if e.kind == EdgeKind::DirectCall {
                         continue;
                     }
                     if e.kind == EdgeKind::Resume {
-                        resume_targets.insert(ti);
+                        resume_targets[t_idx] = true;
                         if is_uc {
                             continue;
                         }
                     }
-                    succs.push(ti);
-                    x3_rev_preds.entry(ti).or_default().push(bpc);
+                    x3_succ_pool.push(t_idx);
+                    x3_rev_preds[t_idx].push(bi);
                 }
-                x3_succs.insert(bpc, succs);
+                x3_succ_ranges.push((s_lo, x3_succ_pool.len()));
             }
 
             // Identify blocks sitting on write-free paths from `(fn_entry ∪ resume_targets)` to a call.
-            let mut fwd_no_write: HashSet<u32> = fx_set();
-            let mut q: Vec<u32> = Vec::new();
-            if !direct_writes.contains(&fn_entry) {
-                fwd_no_write.insert(fn_entry);
-                q.push(fn_entry);
+            let mut fwd_no_write = vec![false; n_blocks];
+            let mut q: Vec<usize> = Vec::with_capacity(n_blocks);
+            if let Some(&ei) = block_order.get(&fn_entry) {
+                if !direct_writes[ei] {
+                    fwd_no_write[ei] = true;
+                    q.push(ei);
+                }
             }
-            for &rt in &resume_targets {
-                if !direct_writes.contains(&rt) && fwd_no_write.insert(rt) {
-                    q.push(rt);
+            for bi in 0..n_blocks {
+                if resume_targets[bi] && !direct_writes[bi] && !fwd_no_write[bi] {
+                    fwd_no_write[bi] = true;
+                    q.push(bi);
                 }
             }
             while let Some(u) = q.pop() {
-                if let Some(ss) = x3_succs.get(&u) {
-                    for &v in ss {
-                        if !direct_writes.contains(&v) && fwd_no_write.insert(v) {
-                            q.push(v);
-                        }
+                let (s_lo, s_hi) = x3_succ_ranges[u];
+                for &v in &x3_succ_pool[s_lo..s_hi] {
+                    if !direct_writes[v] && !fwd_no_write[v] {
+                        fwd_no_write[v] = true;
+                        q.push(v);
                     }
                 }
             }
 
-            let mut bwd_to_call_no_write: HashSet<u32> = fx_set();
-            for &cb in &call_blocks {
-                if !direct_writes.contains(&cb) && bwd_to_call_no_write.insert(cb) {
-                    q.push(cb);
+            let mut bwd_to_call_no_write = vec![false; n_blocks];
+            for bi in 0..n_blocks {
+                if call_blocks[bi] && !direct_writes[bi] && !bwd_to_call_no_write[bi] {
+                    bwd_to_call_no_write[bi] = true;
+                    q.push(bi);
                 }
             }
             while let Some(u) = q.pop() {
-                if let Some(ps) = x3_rev_preds.get(&u) {
-                    for &p in ps {
-                        if !direct_writes.contains(&p) && bwd_to_call_no_write.insert(p) {
-                            q.push(p);
-                        }
+                for &p in &x3_rev_preds[u] {
+                    if !direct_writes[p] && !bwd_to_call_no_write[p] {
+                        bwd_to_call_no_write[p] = true;
+                        q.push(p);
                     }
                 }
             }
 
-            // Forward-close `forbid_x3` from `bad_x3` so `Blocks \ forbid_x3` is backward-closed
-            // under non-Resume edges (stopping only at verified call-free write-loop headers whose
-            // `loop_fwd_labels` preheader reloads `x3` on forward entry).
-            let mut x3_dis_pre: HashSet<u32> = fx_set();
-            for blk in blocks {
-                for e in &blk.successors {
-                    if let Some(ti) = e.target {
-                        if block_pcs.contains(&ti)
-                            && !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough)
-                        {
-                            x3_dis_pre.insert(ti);
-                        }
+            let mut loop_preheader_stops = vec![false; n_blocks];
+            if !has_pc_switches && !rcache_loop_headers.is_empty() {
+                let mut x3_dis_pre: HashSet<u32> = fx_set();
+                for (bi, &d) in x3_dis_pre_vec.iter().enumerate() {
+                    if d {
+                        x3_dis_pre.insert(blocks[bi].pc);
                     }
                 }
-            }
-            let mut loop_preheader_stops: HashSet<u32> = fx_set();
-            if !has_pc_switches {
                 for (&hpc, lh) in &rcache_loop_headers {
-                    if hpc != fn_entry
-                        && !x3_dis_pre.contains(&hpc)
-                        && !lh.fwd_preds.is_empty()
-                        && lh.body.iter().any(|x| direct_writes.contains(x))
-                        && loop_body_preserves_x3(
-                            blocks,
-                            &block_order,
-                            &lh.body,
-                            &x3_dis_pre,
-                            &plan.inlined_bl_targets,
-                        )
-                    {
-                        loop_preheader_stops.insert(hpc);
-                    }
-                }
-            }
-
-            let mut forbid_x3: HashSet<u32> = fx_set();
-            for &b in &fwd_no_write {
-                if bwd_to_call_no_write.contains(&b) && !loop_preheader_stops.contains(&b) {
-                    forbid_x3.insert(b);
-                    q.push(b);
-                }
-            }
-            while let Some(u) = q.pop() {
-                if let Some(ss) = x3_succs.get(&u) {
-                    for &v in ss {
-                        if !loop_preheader_stops.contains(&v) && forbid_x3.insert(v) {
-                            q.push(v);
+                    if let Some(&hi) = block_order.get(&hpc) {
+                        if hpc != fn_entry
+                            && !x3_dis_pre_vec[hi]
+                            && !lh.fwd_preds.is_empty()
+                            && lh
+                                .body
+                                .iter()
+                                .any(|x| block_order.get(x).map_or(false, |&xi| direct_writes[xi]))
+                            && loop_body_preserves_x3(
+                                blocks,
+                                &block_order,
+                                &lh.body,
+                                &x3_dis_pre,
+                                &plan.inlined_bl_targets,
+                            )
+                        {
+                            loop_preheader_stops[hi] = true;
                         }
                     }
                 }
             }
 
-            for &w in &direct_writes {
-                if !forbid_x3.contains(&w) {
-                    x3_need.insert(w);
+            let mut forbid_x3 = vec![false; n_blocks];
+            for bi in 0..n_blocks {
+                if fwd_no_write[bi] && bwd_to_call_no_write[bi] && !loop_preheader_stops[bi] {
+                    forbid_x3[bi] = true;
+                    q.push(bi);
+                }
+            }
+            while let Some(u) = q.pop() {
+                let (s_lo, s_hi) = x3_succ_ranges[u];
+                for &v in &x3_succ_pool[s_lo..s_hi] {
+                    if !loop_preheader_stops[v] && !forbid_x3[v] {
+                        forbid_x3[v] = true;
+                        q.push(v);
+                    }
+                }
+            }
+
+            let mut x3_need_vec = vec![false; n_blocks];
+            for bi in 0..n_blocks {
+                if direct_writes[bi] && !forbid_x3[bi] {
+                    x3_need_vec[bi] = true;
                 }
             }
             let mut changed_x3 = true;
             while changed_x3 {
                 changed_x3 = false;
-                for blk in blocks {
-                    let bpc = blk.pc;
-                    if !forbid_x3.contains(&bpc)
-                        && !x3_need.contains(&bpc)
-                        && x3_succs[&bpc].iter().any(|s| x3_need.contains(s))
-                    {
-                        x3_need.insert(bpc);
-                        changed_x3 = true;
+                for bi in 0..n_blocks {
+                    if !forbid_x3[bi] && !x3_need_vec[bi] {
+                        let (s_lo, s_hi) = x3_succ_ranges[bi];
+                        if x3_succ_pool[s_lo..s_hi].iter().any(|&s| x3_need_vec[s]) {
+                            x3_need_vec[bi] = true;
+                            changed_x3 = true;
+                        }
                     }
+                }
+            }
+            x3_need = fx_set_cap(n_blocks);
+            for (bi, &need) in x3_need_vec.iter().enumerate() {
+                if need {
+                    x3_need.insert(blocks[bi].pc);
                 }
             }
         }
@@ -5309,19 +5364,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 true
             };
-            for blk in blocks {
+            for (b_ord, blk) in blocks.iter().enumerate() {
                 let bpc = blk.pc;
-                if non_entry_disallowed.contains(&bpc) || blk.insns.len() < 3 {
+                if non_entry_disallowed[b_ord] || blk.insns.len() < 3 {
                     continue;
                 }
-                let Some(ps) = pred_list.get(&bpc) else { continue };
-                let b_ord = block_order[&bpc];
+                let ps = &pred_list[b_ord];
+                if ps.is_empty() {
+                    continue;
+                }
                 let mut has_self = false;
                 let mut bad_pred = false;
-                for &p in ps {
-                    if p == bpc {
+                for &p_ord in ps {
+                    if p_ord == b_ord {
                         has_self = true;
-                    } else if block_order[&p] >= b_ord {
+                    } else if p_ord >= b_ord {
                         bad_pred = true;
                         break;
                     }
@@ -5405,7 +5462,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             for (_, hpc) in nat_headers {
                 let lh = &rcache_loop_headers[&hpc];
                 if lh.body.iter().any(|b| {
-                    non_entry_disallowed.contains(b)
+                    non_entry_disallowed[block_order[b]]
                         || stream_copy_blocks.contains_key(b)
                         || pipelined_copy_blocks.contains_key(b)
                         || stream_write_body_blocks.contains(b)
@@ -5475,9 +5532,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
             // Pass 2: Entry-block single-block self-loops (`fn_entry` is excluded from
             // `rcache_loop_headers` because `rcache_disallowed` contains `fn_entry`).
-            for blk in blocks {
+            for (b_ord, blk) in blocks.iter().enumerate() {
                 let bpc = blk.pc;
-                if non_entry_disallowed.contains(&bpc)
+                if non_entry_disallowed[b_ord]
                     || blk.insns.len() < 2
                     || stream_copy_blocks.contains_key(&bpc)
                     || pipelined_copy_blocks.contains_key(&bpc)
@@ -5485,14 +5542,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 {
                     continue;
                 }
-                let Some(ps) = pred_list.get(&bpc) else { continue };
-                let b_ord = block_order[&bpc];
+                let ps = &pred_list[b_ord];
+                if ps.is_empty() {
+                    continue;
+                }
                 let mut has_self = false;
                 let mut bad_pred = false;
-                for &p in ps {
-                    if p == bpc {
+                for &p_ord in ps {
+                    if p_ord == b_ord {
                         has_self = true;
-                    } else if block_order[&p] >= b_ord {
+                    } else if p_ord >= b_ord {
                         bad_pred = true;
                         break;
                     }

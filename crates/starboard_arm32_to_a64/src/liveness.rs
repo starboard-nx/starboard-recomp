@@ -2503,21 +2503,22 @@ pub fn analyze_function_liveness(
         .and_then(|p| p.returns_live.get(&func.entry).copied())
         .unwrap_or(FLAG_NZCV);
 
-    let mut effs_list: Vec<Vec<InsnEffects>> = Vec::with_capacity(n);
+    let mut effs_flat: Vec<InsnEffects> = Vec::with_capacity(total_insns);
     let mut gens = vec![0u8; n];
     let mut nkills = vec![0xFFu8; n];
-    let mut succ_idxs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succ_pool: Vec<usize> = Vec::with_capacity(n.saturating_mul(2));
+    let mut succ_ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
     let mut exits = vec![0u8; n];
     let mut call_flag_kills = vec![0u8; n];
 
     for (bi, blk) in blocks.iter().enumerate() {
-        let mut effs = Vec::with_capacity(blk.insns.len());
+        let eff_start = effs_flat.len();
         for insn in &blk.insns {
-            effs.push(instruction_effects_raw(insn.raw));
+            effs_flat.push(instruction_effects_raw(insn.raw));
         }
         let mut gen = 0u8;
         let mut kill = 0u8;
-        for eff in effs.iter().rev() {
+        for eff in effs_flat[eff_start..].iter().rev() {
             if eff.predicated {
                 gen |= eff.flag_reads;
             } else {
@@ -2527,10 +2528,11 @@ pub fn analyze_function_liveness(
         }
         gens[bi] = gen;
         nkills[bi] = !kill;
-        effs_list.push(effs);
 
+        let s_start = succ_pool.len();
         if blk.successors.is_empty() {
             exits[bi] = FLAG_NZCV;
+            succ_ranges.push((s_start, s_start));
             continue;
         }
         let is_ldr_pc_sp = block_last_is_ldr_pc_sp(blk);
@@ -2559,8 +2561,8 @@ pub fn analyze_function_liveness(
             };
             if let Some(t) = e.target {
                 if let Some(&s_idx) = idx_of.get(&t) {
-                    if !succ_idxs[bi].contains(&s_idx) {
-                        succ_idxs[bi].push(s_idx);
+                    if !succ_pool[s_start..].contains(&s_idx) {
+                        succ_pool.push(s_idx);
                     }
                     continue;
                 }
@@ -2618,9 +2620,11 @@ pub fn analyze_function_liveness(
                 },
             }
         }
+        let s_end = succ_pool.len();
+        succ_ranges.push((s_start, s_end));
         if use_entry_reads
             && ext_call_edges == 1
-            && succ_idxs[bi].len() == 1
+            && (s_end - s_start) == 1
             && blk.insns.last().map_or(false, |i| {
                 (i.raw >> 28) == 0xE && (i.raw & 0x0F00_0000) == 0x0B00_0000
             })
@@ -2641,7 +2645,8 @@ pub fn analyze_function_liveness(
         for bi in (0..n).rev() {
             let mut out = exits[bi];
             let ck = call_flag_kills[bi];
-            for &s in &succ_idxs[bi] {
+            let (s_lo, s_hi) = succ_ranges[bi];
+            for &s in &succ_pool[s_lo..s_hi] {
                 out |= live_in[s] & !ck;
             }
             let lv = (out & nkills[bi]) | gens[bi];
@@ -2655,16 +2660,22 @@ pub fn analyze_function_liveness(
     let mut required_by_pc = fx_map_cap(total_insns);
     let mut live_after_by_pc = fx_map_cap(total_insns);
     let mut block_live_out = fx_map_cap(n);
+    let mut block_live_in = fx_map_cap(n);
     let mut promoted_gprs = 0u16;
     let mut promoted_flags = 0u8;
+    let mut eff_cursor = 0usize;
     for (bi, blk) in blocks.iter().enumerate() {
+        block_live_in.insert(blk.pc, live_in[bi]);
         let mut live = exits[bi];
         let ck = call_flag_kills[bi];
-        for &s in &succ_idxs[bi] {
+        let (s_lo, s_hi) = succ_ranges[bi];
+        for &s in &succ_pool[s_lo..s_hi] {
             live |= live_in[s] & !ck;
         }
         block_live_out.insert(blk.pc, live);
-        for (insn, eff) in blk.insns.iter().zip(effs_list[bi].iter()).rev() {
+        let eff_slice = &effs_flat[eff_cursor..eff_cursor + blk.insns.len()];
+        eff_cursor += blk.insns.len();
+        for (insn, eff) in blk.insns.iter().zip(eff_slice.iter()).rev() {
             required_by_pc.insert(insn.pc, eff.flag_writes & live);
             live_after_by_pc.insert(insn.pc, live);
             if eff.predicated {
@@ -2677,10 +2688,6 @@ pub fn analyze_function_liveness(
         }
     }
 
-    let mut block_live_in = fx_map_cap(n);
-    for (bi, blk) in blocks.iter().enumerate() {
-        block_live_in.insert(blk.pc, live_in[bi]);
-    }
     FunctionLiveness {
         promoted_gprs,
         promoted_flags,
