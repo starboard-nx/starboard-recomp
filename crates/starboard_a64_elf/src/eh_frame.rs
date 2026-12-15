@@ -94,11 +94,21 @@ pub fn parse_cfi_reg(s: &str) -> Option<u32> {
 
 /// Build the `.eh_frame` section bytes and `R_AARCH64_PREL32` relocations.
 pub fn build_eh_frame(fdes: &[FdeRecord]) -> EhFrameBuilt {
-    if fdes.is_empty() {
+    build_eh_frame_refs(fdes.iter().map(|f| (f.sec_idx, f)))
+}
+
+/// Build the `.eh_frame` section bytes and `R_AARCH64_PREL32` relocations from borrowed
+/// `(flat_sec_idx, &FdeRecord)` pairs without cloning `FdeRecord::ops`.
+pub fn build_eh_frame_refs<'a, I>(fdes: I) -> EhFrameBuilt
+where
+    I: ExactSizeIterator<Item = (usize, &'a FdeRecord)>,
+{
+    let count = fdes.len();
+    if count == 0 {
         return EhFrameBuilt { bytes: Vec::new(), relocs: Vec::new() };
     }
-    let mut bytes = Vec::with_capacity(24 + fdes.len() * 40);
-    let mut relocs = Vec::with_capacity(fdes.len());
+    let mut bytes = Vec::with_capacity(24 + count * 40);
+    let mut relocs = Vec::with_capacity(count);
 
     // Emit standard AArch64 CIE (total 24 bytes = 8-byte aligned).
     let cie_len_pos = bytes.len();
@@ -122,7 +132,7 @@ pub fn build_eh_frame(fdes: &[FdeRecord]) -> EhFrameBuilt {
     bytes[cie_len_pos..cie_len_pos + 4].copy_from_slice(&cie_len.to_le_bytes());
 
     // Emit one FDE per procedure.
-    for fde in fdes {
+    for (sec_idx, fde) in fdes {
         let fde_start = bytes.len();
         bytes.extend_from_slice(&0u32.to_le_bytes()); // length placeholder
         let cie_ptr = (fde_start + 4) as u32; // distance back to CIE at offset 0
@@ -131,7 +141,7 @@ pub fn build_eh_frame(fdes: &[FdeRecord]) -> EhFrameBuilt {
         bytes.extend_from_slice(&0i32.to_le_bytes()); // patched by R_AARCH64_PREL32
         relocs.push(EhFrameReloc {
             eh_offset: pc_begin_off,
-            target_sec_idx: fde.sec_idx,
+            target_sec_idx: sec_idx,
             addend: fde.start_off as i64,
         });
         bytes.extend_from_slice(&fde.size.to_le_bytes());

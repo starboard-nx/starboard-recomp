@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use crate::fxhash::{fx_map, fx_map_cap, FxHashMap};
 
 use crate::builder::CompiledObjectUnit;
-use crate::eh_frame::{build_eh_frame, FdeRecord};
+use crate::eh_frame::{build_eh_frame_refs, FdeRecord};
 use crate::elf64::{
     DT_JMPREL, DT_NULL, DT_PLTREL, DT_PLTRELSZ, DT_RELA, DT_RELAENT, DT_RELASZ, DT_STRSZ,
     DT_STRTAB, DT_SYMENT, DT_SYMTAB, EM_AARCH64, ET_DYN, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_LOAD,
@@ -72,13 +72,13 @@ fn place_exec_sections(
 /// Targets of the B/BL relocations in executable sections that their site does
 /// not reach in the current layout: code in an executable section, or a PLT stub.
 #[allow(clippy::too_many_arguments)]
-fn far_branch_targets(
-    units: &[CompiledObjectUnit],
+fn far_branch_targets<'a>(
+    units: &'a [CompiledObjectUnit],
     exec_secs: &[(usize, usize)],
     sec_vaddr: &[Vec<u64>],
-    local_defs: &[FxHashMap<String, (usize, u64)>],
-    global_defs: &FxHashMap<String, GlobalDef>,
-    plt_idx_map: &FxHashMap<String, usize>,
+    local_defs: &[FxHashMap<&'a str, (usize, u64)>],
+    global_defs: &FxHashMap<&'a str, GlobalDef>,
+    plt_idx_map: &FxHashMap<&'a str, usize>,
     plt_vaddr: u64,
 ) -> Result<BTreeSet<u64>, String> {
     let mut far = BTreeSet::new();
@@ -89,12 +89,13 @@ fn far_branch_targets(
                 continue;
             }
             let site = base_vaddr + rel.offset;
+            let name = rel.sym_name.as_str();
             let section_target = if let Some(t_sec) = rel.target_sec {
                 Some((u_idx, t_sec, 0u64))
-            } else if let Some(&(l_sec, l_val)) = local_defs[u_idx].get(&rel.sym_name) {
+            } else if let Some(&(l_sec, l_val)) = local_defs[u_idx].get(name) {
                 Some((u_idx, l_sec, l_val))
             } else {
-                global_defs.get(&rel.sym_name).map(|d| (d.unit_idx, d.sec_idx, d.value))
+                global_defs.get(name).map(|d| (d.unit_idx, d.sec_idx, d.value))
             };
             let target = match section_target {
                 Some((t_unit, t_sec, value)) => {
@@ -106,7 +107,7 @@ fn far_branch_targets(
                         .checked_add(rel.addend)
                         .ok_or("relocation target overflow")? as u64
                 }
-                None => match plt_idx_map.get(&rel.sym_name) {
+                None => match plt_idx_map.get(name) {
                     Some(&p_idx) => plt_vaddr + (p_idx as u64) * PLT_ENTRY_SIZE,
                     None => continue,
                 },
@@ -230,14 +231,14 @@ pub fn link_aarch64_et_dyn(
         return Err("link_aarch64_et_dyn: no input units".into());
     }
 
-    // 1. Collect all defined local & global symbols.
+    // 1. Collect all defined local & global symbols (borrowing &str from `units` with zero clones).
     let total_syms: usize = units.iter().map(|u| u.symbols.len()).sum();
-    let mut global_defs: FxHashMap<String, GlobalDef> = fx_map_cap(total_syms);
-    let mut local_defs: Vec<FxHashMap<String, (usize, u64)>> =
+    let mut global_defs: FxHashMap<&str, GlobalDef> = fx_map_cap(total_syms);
+    let mut local_defs: Vec<FxHashMap<&str, (usize, u64)>> =
         Vec::with_capacity(units.len());
 
     for (u_idx, unit) in units.iter().enumerate() {
-        let mut lmap: FxHashMap<String, (usize, u64)> = fx_map();
+        let mut lmap: FxHashMap<&str, (usize, u64)> = fx_map();
         for sym in &unit.symbols {
             let Some(sec_idx) = sym.sec_idx else {
                 continue;
@@ -248,19 +249,20 @@ pub fn link_aarch64_et_dyn(
                     sym.name
                 ));
             }
+            let name = sym.name.as_str();
             if sym.binding == STB_LOCAL {
-                if sym.name != "$x" && sym.name != "$d" && !sym.name.is_empty() {
-                    lmap.insert(sym.name.clone(), (sec_idx, sym.value));
+                if name != "$x" && name != "$d" && !name.is_empty() {
+                    lmap.insert(name, (sec_idx, sym.value));
                 }
             } else {
-                if global_defs.contains_key(&sym.name) {
+                if global_defs.contains_key(name) {
                     return Err(format!(
                         "duplicate global symbol definition '{}' in unit {u_idx}",
                         sym.name
                     ));
                 }
                 global_defs.insert(
-                    sym.name.clone(),
+                    name,
                     GlobalDef {
                         unit_idx: u_idx,
                         sec_idx,
@@ -276,16 +278,16 @@ pub fn link_aarch64_et_dyn(
     }
 
     // Deterministic list of exported symbols (STB_GLOBAL + STV_DEFAULT).
-    let mut export_names: Vec<String> = global_defs
+    let mut export_names: Vec<&str> = global_defs
         .iter()
         .filter(|(_, d)| d.visibility == STV_DEFAULT)
-        .map(|(k, _)| k.clone())
+        .map(|(&k, _)| k)
         .collect();
-    export_names.sort();
+    export_names.sort_unstable();
 
     // 2. Scan all relocations to discover external imports and count dynamic relocs.
-    let mut plt_import_set: BTreeSet<String> = BTreeSet::new();
-    let mut data_import_set: BTreeSet<String> = BTreeSet::new();
+    let mut plt_import_set: BTreeSet<&str> = BTreeSet::new();
+    let mut data_import_set: BTreeSet<&str> = BTreeSet::new();
     let mut rela_dyn_count: usize = 0;
 
     for (u_idx, unit) in units.iter().enumerate() {
@@ -313,8 +315,9 @@ pub fn link_aarch64_et_dyn(
                     }
                     continue;
                 }
-                let is_internal = local_defs[u_idx].contains_key(&rel.sym_name)
-                    || global_defs.contains_key(&rel.sym_name);
+                let name = rel.sym_name.as_str();
+                let is_internal =
+                    local_defs[u_idx].contains_key(name) || global_defs.contains_key(name);
                 if is_internal {
                     if rel.r_type == R_AARCH64_ABS64 {
                         if (sec.sh_flags & SHF_WRITE) == 0 {
@@ -334,7 +337,7 @@ pub fn link_aarch64_et_dyn(
                                     rel.addend, rel.sym_name
                                 ));
                             }
-                            plt_import_set.insert(rel.sym_name.clone());
+                            plt_import_set.insert(name);
                         }
                         R_AARCH64_ABS64 => {
                             if (sec.sh_flags & SHF_WRITE) == 0 {
@@ -343,7 +346,7 @@ pub fn link_aarch64_et_dyn(
                                     rel.sym_name, sec.name
                                 ));
                             }
-                            data_import_set.insert(rel.sym_name.clone());
+                            data_import_set.insert(name);
                             rela_dyn_count += 1;
                         }
                         other => {
@@ -358,30 +361,30 @@ pub fn link_aarch64_et_dyn(
         }
     }
 
-    let plt_imports: Vec<String> = plt_import_set.iter().cloned().collect();
-    let mut all_imports: Vec<String> = plt_imports.clone();
-    for name in &data_import_set {
+    let plt_imports: Vec<&str> = plt_import_set.iter().copied().collect();
+    let mut all_imports: Vec<&str> = plt_imports.clone();
+    for &name in &data_import_set {
         if !plt_import_set.contains(name) {
-            all_imports.push(name.clone());
+            all_imports.push(name);
         }
     }
 
     // 3. Build .dynstr and symbol indices for .dynsym.
     let mut dynstr = StrTab::new();
     let mut export_name_offs: Vec<u32> = Vec::with_capacity(export_names.len());
-    for name in &export_names {
+    for &name in &export_names {
         export_name_offs.push(dynstr.add(name));
     }
     let mut import_name_offs: Vec<u32> = Vec::with_capacity(all_imports.len());
-    let mut import_sym_idx: FxHashMap<String, u32> = fx_map_cap(all_imports.len());
-    let mut plt_idx_map: FxHashMap<String, usize> = fx_map_cap(plt_imports.len());
-    for (i, name) in all_imports.iter().enumerate() {
+    let mut import_sym_idx: FxHashMap<&str, u32> = fx_map_cap(all_imports.len());
+    let mut plt_idx_map: FxHashMap<&str, usize> = fx_map_cap(plt_imports.len());
+    for (i, &name) in all_imports.iter().enumerate() {
         let sym_i = (1 + export_names.len() + i) as u32;
         import_name_offs.push(dynstr.add(name));
-        import_sym_idx.insert(name.clone(), sym_i);
+        import_sym_idx.insert(name, sym_i);
     }
-    for (i, name) in plt_imports.iter().enumerate() {
-        plt_idx_map.insert(name.clone(), i);
+    for (i, &name) in plt_imports.iter().enumerate() {
+        plt_idx_map.insert(name, i);
     }
 
     let dynsym_count = 1 + export_names.len() + all_imports.len();
@@ -512,25 +515,21 @@ pub fn link_aarch64_et_dyn(
         cur += sec.data.len() as u64;
     }
 
-    // Build unified .eh_frame for all FDEs across all units + 4-byte zero terminator.
-    let mut flat_sec_vaddrs: Vec<u64> = Vec::new();
-    let mut all_fdes: Vec<FdeRecord> = Vec::new();
+    // Build unified .eh_frame for all FDEs across all units + 4-byte zero terminator
+    // without cloning every FDE's `CfiOp` vector.
+    let total_secs: usize = units.iter().map(|u| u.sections.len()).sum();
+    let total_fdes: usize = units.iter().map(|u| u.fdes.len()).sum();
+    let mut flat_sec_vaddrs: Vec<u64> = Vec::with_capacity(total_secs);
+    let mut all_fdes: Vec<(usize, &FdeRecord)> = Vec::with_capacity(total_fdes);
     for (u_idx, unit) in units.iter().enumerate() {
         let base_flat = flat_sec_vaddrs.len();
-        for s_idx in 0..unit.sections.len() {
-            flat_sec_vaddrs.push(sec_vaddr[u_idx][s_idx]);
-        }
+        flat_sec_vaddrs.extend_from_slice(&sec_vaddr[u_idx]);
         for fde in &unit.fdes {
-            all_fdes.push(FdeRecord {
-                sec_idx: base_flat + fde.sec_idx,
-                start_off: fde.start_off,
-                size: fde.size,
-                ops: fde.ops.clone(),
-            });
+            all_fdes.push((base_flat + fde.sec_idx, fde));
         }
     }
 
-    let mut eh_built = build_eh_frame(&all_fdes);
+    let mut eh_built = build_eh_frame_refs(all_fdes.into_iter());
     if !eh_built.bytes.is_empty() {
         // 4-byte zero CIE length terminator required by libgcc __register_frame_info
         // and verified by SwitchElfModule.
@@ -606,8 +605,8 @@ pub fn link_aarch64_et_dyn(
 
     // 6. Build global symbol vaddr lookup and .dynsym table.
     let mut global_vaddrs: FxHashMap<&str, u64> = fx_map_cap(global_defs.len());
-    for (name, def) in &global_defs {
-        global_vaddrs.insert(name.as_str(), sec_vaddr[def.unit_idx][def.sec_idx] + def.value);
+    for (&name, def) in &global_defs {
+        global_vaddrs.insert(name, sec_vaddr[def.unit_idx][def.sec_idx] + def.value);
     }
 
     let mut dynsyms: Vec<RawDynSym> = Vec::with_capacity(dynsym_count);
@@ -620,7 +619,7 @@ pub fn link_aarch64_et_dyn(
         st_size: 0,
     });
     // Section header index 2 will be `.text` (for exported symbols).
-    for (i, name) in export_names.iter().enumerate() {
+    for (i, &name) in export_names.iter().enumerate() {
         let def = &global_defs[name];
         let vaddr = sec_vaddr[def.unit_idx][def.sec_idx] + def.value;
         dynsyms.push(RawDynSym {
@@ -632,7 +631,7 @@ pub fn link_aarch64_et_dyn(
             st_size: def.size,
         });
     }
-    for (i, name) in all_imports.iter().enumerate() {
+    for (i, &name) in all_imports.iter().enumerate() {
         let sym_type = if plt_idx_map.contains_key(name) {
             STT_FUNC
         } else {
@@ -651,7 +650,7 @@ pub fn link_aarch64_et_dyn(
     // 7. Build .plt stubs and .rela.plt entries.
     let mut plt_bytes = Vec::with_capacity(plt_size as usize);
     let mut rela_plt: Vec<RawRela> = Vec::with_capacity(plt_imports.len());
-    for (i, name) in plt_imports.iter().enumerate() {
+    for (i, &name) in plt_imports.iter().enumerate() {
         let stub_vaddr = plt_vaddr + (i as u64) * PLT_ENTRY_SIZE;
         let slot_vaddr = got_plt_vaddr + (i as u64) * 8;
         let page_delta = ((slot_vaddr & !0xFFF) as i64) - ((stub_vaddr & !0xFFF) as i64);
@@ -675,25 +674,14 @@ pub fn link_aarch64_et_dyn(
         });
     }
 
-    // 8. Assemble output file buffer for [0..rw_file_end], copying sections and applying relocations.
-    let mut out = vec![0u8; rw_file_end as usize];
+    // 8. Assemble output file buffer for [0..rw_file_end], reserving headroom for `.shstrtab`
+    //    and the 7-entry section header table so appending them never reallocates the image.
+    let mut out = Vec::with_capacity(rw_file_end as usize + 1024);
+    out.resize(rw_file_end as usize, 0u8);
 
     // Copy .plt
     if !plt_bytes.is_empty() {
         out[plt_vaddr as usize..(plt_vaddr + plt_size) as usize].copy_from_slice(&plt_bytes);
-    }
-
-    // Copy all in-file sections (exec, ro, rw_progbits)
-    for &(u_idx, s_idx) in exec_secs
-        .iter()
-        .chain(ro_secs.iter())
-        .chain(rw_progbits_secs.iter())
-    {
-        let sec = &units[u_idx].sections[s_idx];
-        let vaddr = sec_vaddr[u_idx][s_idx] as usize;
-        if !sec.data.is_empty() {
-            out[vaddr..vaddr + sec.data.len()].copy_from_slice(&sec.data);
-        }
     }
 
     // Copy .eh_frame
@@ -714,21 +702,30 @@ pub fn link_aarch64_et_dyn(
         write_u32_at(&mut out, entry as usize, enc_b(false, (delta >> 2) as i32));
     }
 
-    // Apply all static relocations and emit .rela.dyn entries.
-    let mut rela_dyn: Vec<RawRela> = Vec::with_capacity(rela_dyn_count);
-    for &(u_idx, s_idx) in exec_secs
+    // Copy all in-file sections and apply all static relocations across disjoint section slices
+    // (in parallel across CPU cores for large plugins, preserving deterministic `.rela.dyn` order).
+    let in_file_secs: Vec<(usize, usize)> = exec_secs
         .iter()
         .chain(ro_secs.iter())
         .chain(rw_progbits_secs.iter())
-    {
+        .copied()
+        .collect();
+    let process_section = |u_idx: usize,
+                           s_idx: usize,
+                           base_vaddr: u64,
+                           sec_buf: &mut [u8]|
+     -> Result<Vec<RawRela>, String> {
         let sec = &units[u_idx].sections[s_idx];
-        let base_vaddr = sec_vaddr[u_idx][s_idx];
+        if !sec.data.is_empty() {
+            sec_buf.copy_from_slice(&sec.data);
+        }
+        let mut local_rela_dyn: Vec<RawRela> = Vec::new();
         for rel in &sec.relocs {
             let site_vaddr = base_vaddr + rel.offset;
-            let site_off = site_vaddr as usize;
+            let site_off = rel.offset as usize;
 
             if rel.r_type == R_AARCH64_RELATIVE {
-                rela_dyn.push(RawRela {
+                local_rela_dyn.push(RawRela {
                     r_offset: site_vaddr,
                     r_info: R_AARCH64_RELATIVE as u64,
                     r_addend: rel.addend,
@@ -736,13 +733,13 @@ pub fn link_aarch64_et_dyn(
                 continue;
             }
 
-            // Resolve symbol or section target.
+            let name = rel.sym_name.as_str();
             let internal_target: Option<u64> = if let Some(t_sec) = rel.target_sec {
                 Some(sec_vaddr[u_idx][t_sec])
-            } else if let Some(&(l_sec, l_val)) = local_defs[u_idx].get(&rel.sym_name) {
+            } else if let Some(&(l_sec, l_val)) = local_defs[u_idx].get(name) {
                 Some(sec_vaddr[u_idx][l_sec] + l_val)
             } else {
-                global_vaddrs.get(rel.sym_name.as_str()).copied()
+                global_vaddrs.get(name).copied()
             };
 
             if let Some(base_target) = internal_target {
@@ -751,7 +748,7 @@ pub fn link_aarch64_et_dyn(
                     .ok_or("relocation target overflow")? as u64;
                 match rel.r_type {
                     R_AARCH64_ABS64 => {
-                        rela_dyn.push(RawRela {
+                        local_rela_dyn.push(RawRela {
                             r_offset: site_vaddr,
                             r_info: R_AARCH64_RELATIVE as u64,
                             r_addend: target_vaddr as i64,
@@ -764,14 +761,14 @@ pub fn link_aarch64_et_dyn(
                                 rel.sym_name
                             ));
                         }
-                        write_u32_at(&mut out, site_off, target_vaddr as u32);
+                        write_u32_at(sec_buf, site_off, target_vaddr as u32);
                     }
                     R_AARCH64_PREL32 => {
                         let delta = (target_vaddr as i64) - (site_vaddr as i64);
                         if !(i32::MIN as i64..=i32::MAX as i64).contains(&delta) {
                             return Err(format!("R_AARCH64_PREL32 out of range ({delta})"));
                         }
-                        write_i32_at(&mut out, site_off, delta as i32);
+                        write_i32_at(sec_buf, site_off, delta as i32);
                     }
                     R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
                         let mut delta = (target_vaddr as i64) - (site_vaddr as i64);
@@ -791,7 +788,7 @@ pub fn link_aarch64_et_dyn(
                         }
                         let imm26 = delta >> 2;
                         let w = enc_b(rel.r_type == R_AARCH64_CALL26, imm26 as i32);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_CONDBR19 => {
                         let delta = (target_vaddr as i64) - (site_vaddr as i64);
@@ -799,10 +796,10 @@ pub fn link_aarch64_et_dyn(
                         if (delta & 3) != 0 || !(-(1 << 18)..(1 << 18)).contains(&imm19) {
                             return Err(format!("condbr19 out of range ({delta})"));
                         }
-                        let cur = read_u32_at(&out, site_off);
+                        let cur = read_u32_at(sec_buf, site_off);
                         let w = (cur & !((0x7_FFFFu32) << 5))
                             | (((imm19 as u32) & 0x7_FFFF) << 5);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_TSTBR14 => {
                         let delta = (target_vaddr as i64) - (site_vaddr as i64);
@@ -810,22 +807,22 @@ pub fn link_aarch64_et_dyn(
                         if (delta & 3) != 0 || !(-(1 << 13)..(1 << 13)).contains(&imm14) {
                             return Err(format!("tstbr14 out of range ({delta})"));
                         }
-                        let cur = read_u32_at(&out, site_off);
+                        let cur = read_u32_at(sec_buf, site_off);
                         let w = (cur & !((0x3FFFu32) << 5))
                             | (((imm14 as u32) & 0x3FFF) << 5);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_ADR_PREL_LO21 => {
                         let delta = (target_vaddr as i64) - (site_vaddr as i64);
                         if !(-(1 << 20)..(1 << 20)).contains(&delta) {
                             return Err(format!("adr21 out of range ({delta})"));
                         }
-                        let cur = read_u32_at(&out, site_off);
+                        let cur = read_u32_at(sec_buf, site_off);
                         let u = delta as u32;
                         let w = (cur & 0x9F00_001F)
                             | ((u & 3) << 29)
                             | (((u >> 2) & 0x7_FFFF) << 5);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_ADR_PREL_PG_HI21 => {
                         let page_delta =
@@ -837,18 +834,18 @@ pub fn link_aarch64_et_dyn(
                                 rel.sym_name
                             ));
                         }
-                        let cur = read_u32_at(&out, site_off);
+                        let cur = read_u32_at(sec_buf, site_off);
                         let u = imm21 as u32;
                         let w = (cur & 0x9F00_001F)
                             | ((u & 3) << 29)
                             | (((u >> 2) & 0x7_FFFF) << 5);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_ADD_ABS_LO12_NC => {
                         let imm12 = (target_vaddr & 0xFFF) as u32;
-                        let cur = read_u32_at(&out, site_off);
+                        let cur = read_u32_at(sec_buf, site_off);
                         let w = (cur & !(0xFFFu32 << 10)) | (imm12 << 10);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_LDST8_ABS_LO12_NC
                     | R_AARCH64_LDST16_ABS_LO12_NC
@@ -871,9 +868,9 @@ pub fn link_aarch64_et_dyn(
                             ));
                         }
                         let imm12 = ((target_vaddr & 0xFFF) >> shift) as u32;
-                        let cur = read_u32_at(&out, site_off);
+                        let cur = read_u32_at(sec_buf, site_off);
                         let w = (cur & !(0xFFFu32 << 10)) | (imm12 << 10);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     other => {
                         return Err(format!(
@@ -886,7 +883,7 @@ pub fn link_aarch64_et_dyn(
                 // External import.
                 match rel.r_type {
                     R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
-                        let p_idx = plt_idx_map[&rel.sym_name];
+                        let p_idx = plt_idx_map[name];
                         let stub_vaddr = plt_vaddr + (p_idx as u64) * PLT_ENTRY_SIZE;
                         let mut delta = (stub_vaddr as i64) - (site_vaddr as i64);
                         if !branch26_reaches(site_vaddr, stub_vaddr) {
@@ -902,11 +899,11 @@ pub fn link_aarch64_et_dyn(
                         }
                         let imm26 = delta >> 2;
                         let w = enc_b(rel.r_type == R_AARCH64_CALL26, imm26 as i32);
-                        write_u32_at(&mut out, site_off, w);
+                        write_u32_at(sec_buf, site_off, w);
                     }
                     R_AARCH64_ABS64 => {
-                        let sym_idx = import_sym_idx[&rel.sym_name];
-                        rela_dyn.push(RawRela {
+                        let sym_idx = import_sym_idx[name];
+                        local_rela_dyn.push(RawRela {
                             r_offset: site_vaddr,
                             r_info: ((sym_idx as u64) << 32) | (R_AARCH64_ABS64 as u64),
                             r_addend: rel.addend,
@@ -920,6 +917,53 @@ pub fn link_aarch64_et_dyn(
                     }
                 }
             }
+        }
+        Ok(local_rela_dyn)
+    };
+
+    let mut rela_dyn: Vec<RawRela> = Vec::with_capacity(rela_dyn_count);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(in_file_secs.len().max(1));
+    if workers <= 1 || rw_file_end < 512 * 1024 || in_file_secs.len() < 4 {
+        for &(u_idx, s_idx) in &in_file_secs {
+            let vaddr = sec_vaddr[u_idx][s_idx] as usize;
+            let len = units[u_idx].sections[s_idx].data.len();
+            let part = process_section(u_idx, s_idx, vaddr as u64, &mut out[vaddr..vaddr + len])?;
+            rela_dyn.extend(part);
+        }
+    } else {
+        let mut cursor = 0usize;
+        let mut rem = out.as_mut_slice();
+        let mut tasks: Vec<(usize, usize, u64, &mut [u8])> = Vec::with_capacity(in_file_secs.len());
+        for &(u_idx, s_idx) in &in_file_secs {
+            let vaddr = sec_vaddr[u_idx][s_idx] as usize;
+            let len = units[u_idx].sections[s_idx].data.len();
+            let (_, after_gap) = rem.split_at_mut(vaddr - cursor);
+            let (sec_slice, rest) = after_gap.split_at_mut(len);
+            tasks.push((u_idx, s_idx, vaddr as u64, sec_slice));
+            cursor = vaddr + len;
+            rem = rest;
+        }
+        let chunk = (tasks.len() + workers - 1) / workers;
+        let proc_ref = &process_section;
+        let results: Vec<Result<Vec<RawRela>, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in tasks.chunks_mut(chunk) {
+                handles.push(scope.spawn(move || {
+                    let mut out_relas = Vec::new();
+                    for (u_idx, s_idx, vaddr, sec_buf) in slice.iter_mut() {
+                        let part = proc_ref(*u_idx, *s_idx, *vaddr, sec_buf)?;
+                        out_relas.extend(part);
+                    }
+                    Ok(out_relas)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for res in results {
+            rela_dyn.extend(res?);
         }
     }
 
