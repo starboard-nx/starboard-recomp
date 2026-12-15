@@ -20,6 +20,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use starboard_arm32_to_a64::game_config::{load_game_config, StarboardGameConfig};
@@ -32,8 +34,8 @@ use crate::ctr_extract::{
 };
 use crate::manifest::build_process_manifest;
 use crate::shader_pack::{
-    build_precompile_stamp, compile_shader_bundle, existing_pack_entry_count, extract_shader_jobs,
-    query_tool_info, ShaderJobBundle, ShaderPackResult,
+    build_precompile_stamp, compile_shader_bundle_coordinated, existing_pack_entry_count,
+    extract_shader_jobs, query_tool_info, ShaderPackResult, WorkerReleaseGate,
 };
 use crate::ui::Theme;
 use crate::zip_store::build_store_zip;
@@ -553,11 +555,11 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let manifest_path = game_dir.join(&game_cfg.process_manifest_name);
     let plugin_path = game_dir.join(&game_cfg.plugin_name);
 
-    enum ShaderPrep {
+    enum ShaderOutcome {
         Disabled,
         Reused(ShaderPackResult),
-        Ready(ShaderJobBundle),
-        Warn(String),
+        Compiled(ShaderPackResult),
+        Warn(String, f64),
     }
 
     let pending_io = prepared.pending;
@@ -575,64 +577,145 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         );
     }
 
-    let (io_joined, aot_res, aot_elapsed) = std::thread::scope(|scope| {
-        let io_handle = scope.spawn(|| -> Result<(f64, ShaderPrep), String> {
+    let ui_lock = Mutex::new(());
+    let aot_gate = WorkerReleaseGate::new();
+    let aot_printed = AtomicBool::new(false);
+    // When building shaders alongside a fresh dump, split the core budget so AOT and immediate
+    // shader workers never oversubscribe the CPU; the moment AOT finishes, `aot_gate.release()`
+    // hands the remaining cores directly to the shader pool.
+    let total_jobs = opts.jobs.max(1);
+    let aot_jobs = if active_shader_tool.is_some() && !prepared.info.reused && total_jobs >= 4 {
+        (total_jobs / 3).clamp(2, 6)
+    } else {
+        total_jobs
+    };
+    let deferred_shader_workers = if aot_jobs < total_jobs { aot_jobs } else { 0 };
+    // Signals `(io_elapsed_secs, io_failed)` as soon as dump extraction + manifest finish so
+    // the main thread can report steps 1 & 2 immediately when AOT completes while shaders finish.
+    let io_done_pair = (Mutex::new(None::<Result<f64, ()>>), Condvar::new());
+
+    let (shader_res, aot_res) = std::thread::scope(|scope| {
+        let io_handle = scope.spawn(|| -> Result<ShaderOutcome, String> {
             let t_io = Instant::now();
-            if let Some(pending) = pending_io {
-                pending.finish()?;
+            let io_step = (|| -> Result<f64, String> {
+                if let Some(pending) = pending_io {
+                    pending.finish()?;
+                }
+                let manifest_built = build_process_manifest(
+                    &exheader_path,
+                    &code_path,
+                    &romfs_path,
+                    if exefs_dir.is_dir() {
+                        Some(exefs_dir.as_path())
+                    } else {
+                        None
+                    },
+                    true,
+                )?;
+                fs::write(&manifest_path, manifest_built.json.as_bytes())
+                    .map_err(|e| format!("write {}: {e}", game_cfg.process_manifest_name))?;
+                Ok(t_io.elapsed().as_secs_f64())
+            })();
+
+            let io_sec = match io_step {
+                Ok(sec) => {
+                    *io_done_pair.0.lock().unwrap() = Some(Ok(sec));
+                    io_done_pair.1.notify_all();
+                    sec
+                }
+                Err(e) => {
+                    *io_done_pair.0.lock().unwrap() = Some(Err(()));
+                    io_done_pair.1.notify_all();
+                    return Err(e);
+                }
+            };
+            let _ = io_sec;
+
+            // Immediately start shader extraction & multi-core compilation concurrently with AOT
+            // so idle cores during CFG discovery, fixpoint analysis, and linking are saturated.
+            let Some(tool) = active_shader_tool else {
+                return Ok(ShaderOutcome::Disabled);
+            };
+            let t_sh = Instant::now();
+            let romfs_size = fs::metadata(&romfs_path).map(|m| m.len()).unwrap_or(0);
+            let (uam_id, recipe_ver) = match query_tool_info(tool) {
+                Ok(v) => v,
+                Err(e) => return Ok(ShaderOutcome::Warn(e, t_sh.elapsed().as_secs_f64())),
+            };
+            let expected_stamp = build_precompile_stamp(
+                &uam_id,
+                fast_shaders,
+                romfs_size,
+                code_size,
+                recipe_ver,
+            );
+            if let Some((pack_path, stamp_path, count, bytes)) =
+                existing_pack_entry_count(&shadercache_dir, fast_shaders, &expected_stamp)
+            {
+                return Ok(ShaderOutcome::Reused(ShaderPackResult {
+                    pack_path,
+                    stamp_path,
+                    total_jobs: count,
+                    compiled_count: count,
+                    failed_count: 0,
+                    pack_bytes: bytes,
+                    reused: true,
+                    elapsed_secs: 0.0,
+                }));
             }
-            let manifest_built = build_process_manifest(
-                &exheader_path,
-                &code_path,
-                &romfs_path,
-                if exefs_dir.is_dir() {
-                    Some(exefs_dir.as_path())
+            let bundle = match extract_shader_jobs(tool, &romfs_path, &code_path, fast_shaders) {
+                Ok(b) => b,
+                Err(e) => return Ok(ShaderOutcome::Warn(e, t_sh.elapsed().as_secs_f64())),
+            };
+            let compile_res = compile_shader_bundle_coordinated(
+                tool,
+                &bundle,
+                &shadercache_dir,
+                total_jobs,
+                deferred_shader_workers,
+                if deferred_shader_workers > 0 {
+                    Some(&aot_gate)
                 } else {
                     None
                 },
-                true,
-            )?;
-            fs::write(&manifest_path, manifest_built.json.as_bytes())
-                .map_err(|e| format!("write {}: {e}", game_cfg.process_manifest_name))?;
-            let io_sec = t_io.elapsed().as_secs_f64();
-
-            let prep = if let Some(tool) = active_shader_tool {
-                let romfs_size = fs::metadata(&romfs_path).map(|m| m.len()).unwrap_or(0);
-                match query_tool_info(tool) {
-                    Ok((uam_id, recipe_ver)) => {
-                        let expected_stamp = build_precompile_stamp(
-                            &uam_id,
-                            fast_shaders,
-                            romfs_size,
-                            code_size,
-                            recipe_ver,
-                        );
-                        if let Some((pack_path, stamp_path, count, bytes)) =
-                            existing_pack_entry_count(&shadercache_dir, fast_shaders, &expected_stamp)
-                        {
-                            ShaderPrep::Reused(ShaderPackResult {
-                                pack_path,
-                                stamp_path,
-                                total_jobs: count,
-                                compiled_count: count,
-                                failed_count: 0,
-                                pack_bytes: bytes,
-                                reused: true,
-                                elapsed_secs: 0.0,
-                            })
-                        } else {
-                            match extract_shader_jobs(tool, &romfs_path, &code_path, fast_shaders) {
-                                Ok(bundle) => ShaderPrep::Ready(bundle),
-                                Err(e) => ShaderPrep::Warn(e),
+                |done, total| {
+                    if theme.supports_live_progress() {
+                        if let Ok(_guard) = ui_lock.try_lock() {
+                            let pct = ((done * 100) / total.max(1)).min(100) as u8;
+                            if aot_printed.load(Ordering::Acquire) {
+                                theme.print_step_progress(
+                                    3,
+                                    total_steps,
+                                    &format!(
+                                        "Precompiling shaders ({}/{})...",
+                                        crate::ui::format_count(done),
+                                        crate::ui::format_count(total),
+                                    ),
+                                    pct,
+                                );
+                            } else {
+                                theme.print_step_progress(
+                                    2,
+                                    total_steps,
+                                    &format!(
+                                        "Compiling AOT & shaders ({}/{})...",
+                                        crate::ui::format_count(done),
+                                        crate::ui::format_count(total),
+                                    ),
+                                    pct,
+                                );
                             }
                         }
                     }
-                    Err(e) => ShaderPrep::Warn(e),
+                },
+            );
+            match compile_res {
+                Ok(mut res) => {
+                    res.elapsed_secs = t_sh.elapsed().as_secs_f64();
+                    Ok(ShaderOutcome::Compiled(res))
                 }
-            } else {
-                ShaderPrep::Disabled
-            };
-            Ok((io_sec, prep))
+                Err(e) => Ok(ShaderOutcome::Warn(e, t_sh.elapsed().as_secs_f64())),
+            }
         });
 
         let t_aot = Instant::now();
@@ -662,7 +745,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
             let mut compile_opts = CompileOptions::default();
             compile_opts.code_base = segs.text.address;
-            compile_opts.jobs = opts.jobs.max(1);
+            compile_opts.jobs = aot_jobs;
             compile_opts.emit.sample_profile = opts.sample_profile;
             // The matched release's own tables when its addresses differ (another region).
             let (external, excluded) = game_cfg.tables_for_code_sha256(code_hash);
@@ -683,124 +766,96 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             )
         })();
         let aot_sec = t_aot.elapsed().as_secs_f64();
-        let io_joined = io_handle.join().expect("dump extraction thread");
-        (io_joined, aot_out, aot_sec)
+        // Release reserved cores to the shader worker pool immediately (even on error, so no
+        // deferred worker can ever block waiting for `aot_gate`).
+        aot_gate.release();
+
+        // Wait for dump extraction + manifest (normally already finished well before AOT) so
+        // Steps 1 & 2 print cleanly while shader workers finish Step 3.
+        let io_status = {
+            let (lock, cvar) = &io_done_pair;
+            let mut guard = lock.lock().unwrap();
+            while guard.is_none() {
+                guard = cvar.wait(guard).unwrap();
+            }
+            guard.unwrap()
+        };
+        if let (Ok(io_sec), Ok(ref plugin_out)) = (io_status, &aot_out) {
+            let _ui = ui_lock.lock().unwrap();
+            theme.print_step_done(
+                1,
+                total_steps,
+                "Verified and extracted game dump",
+                io_sec,
+            );
+            theme.print_detail(&if prepared.info.reused {
+                format!("{} (reused)", prepared.info.version_name)
+            } else {
+                prepared.info.version_name.clone()
+            });
+            theme.print_step_done(
+                2,
+                total_steps,
+                &format!(
+                    "Compiled {} ({} functions)",
+                    game_cfg.plugin_name,
+                    crate::ui::format_count(plugin_out.total_functions),
+                ),
+                aot_sec,
+            );
+            aot_printed.store(true, Ordering::Release);
+        }
+
+        let shader_res = io_handle.join().expect("dump/shader worker thread");
+        (shader_res, aot_out)
     });
 
-    let (io_sec, shader_prep) = io_joined?;
+    let shader_outcome = shader_res?;
     let plugin_out = aot_res?;
     let _ = s1;
-    theme.print_step_done(
-        1,
-        total_steps,
-        "Verified and extracted game dump",
-        io_sec,
-    );
-    theme.print_detail(&if prepared.info.reused {
-        format!("{} (reused)", prepared.info.version_name)
-    } else {
-        prepared.info.version_name
-    });
-    theme.print_step_done(
-        2,
-        total_steps,
-        &format!(
-            "Compiled {} ({} functions)",
-            game_cfg.plugin_name,
-            crate::ui::format_count(plugin_out.total_functions),
-        ),
-        aot_elapsed,
-    );
 
-    // 3. Optional multi-core Switch shader precompilation (eliminates minutes of
-    //    first-launch shader compile time on console).
+    // 3. Report multi-core Switch shader precompilation result.
     let mut shaders_compiled = 0usize;
     let mut shaders_reused = false;
     let mut shader_pack_bytes = 0u64;
-    if let Some(tool) = active_shader_tool {
-        let s_sh = Instant::now();
-        match shader_prep {
-            ShaderPrep::Reused(res) => {
-                shaders_compiled = res.compiled_count;
-                shaders_reused = true;
-                shader_pack_bytes = res.pack_bytes;
-                theme.print_step_done(
-                    3,
-                    total_steps,
-                    &format!(
-                        "Switch shaders ready ({} cached)",
-                        crate::ui::format_count(res.compiled_count),
-                    ),
-                    s_sh.elapsed().as_secs_f64(),
-                );
-            }
-            ShaderPrep::Ready(bundle) => {
-                let total_jobs = bundle.jobs.len();
-                theme.print_step_progress(
-                    3,
-                    total_steps,
-                    &format!(
-                        "Precompiling shaders (0/{})...",
-                        crate::ui::format_count(total_jobs),
-                    ),
-                    0,
-                );
-                match compile_shader_bundle(
-                    tool,
-                    &bundle,
-                    &shadercache_dir,
-                    opts.jobs,
-                    |done, total| {
-                        if theme.supports_live_progress() {
-                            let pct = ((done * 100) / total.max(1)).min(100) as u8;
-                            theme.print_step_progress(
-                                3,
-                                total_steps,
-                                &format!(
-                                    "Precompiling shaders ({}/{})...",
-                                    crate::ui::format_count(done),
-                                    crate::ui::format_count(total),
-                                ),
-                                pct,
-                            );
-                        }
-                    },
-                ) {
-                    Ok(res) => {
-                        shaders_compiled = res.compiled_count;
-                        shader_pack_bytes = res.pack_bytes;
-                        theme.print_step_done(
-                            3,
-                            total_steps,
-                            &format!(
-                                "Precompiled {} Switch shaders",
-                                crate::ui::format_count(res.compiled_count),
-                            ),
-                            s_sh.elapsed().as_secs_f64(),
-                        );
-                    }
-                    Err(err) => {
-                        theme.print_step_done(
-                            3,
-                            total_steps,
-                            "Skipped PC shader precompile (Switch will build)",
-                            s_sh.elapsed().as_secs_f64(),
-                        );
-                        theme.print_detail(&format!("note: {err}"));
-                    }
-                }
-            }
-            ShaderPrep::Warn(err) => {
-                theme.print_step_done(
-                    3,
-                    total_steps,
-                    "Skipped PC shader precompile (Switch will build)",
-                    s_sh.elapsed().as_secs_f64(),
-                );
-                theme.print_detail(&format!("note: {err}"));
-            }
-            ShaderPrep::Disabled => {}
+    match shader_outcome {
+        ShaderOutcome::Reused(res) => {
+            shaders_compiled = res.compiled_count;
+            shaders_reused = true;
+            shader_pack_bytes = res.pack_bytes;
+            theme.print_step_done(
+                3,
+                total_steps,
+                &format!(
+                    "Switch shaders ready ({} cached)",
+                    crate::ui::format_count(res.compiled_count),
+                ),
+                res.elapsed_secs,
+            );
         }
+        ShaderOutcome::Compiled(res) => {
+            shaders_compiled = res.compiled_count;
+            shader_pack_bytes = res.pack_bytes;
+            theme.print_step_done(
+                3,
+                total_steps,
+                &format!(
+                    "Precompiled {} Switch shaders",
+                    crate::ui::format_count(res.compiled_count),
+                ),
+                res.elapsed_secs,
+            );
+        }
+        ShaderOutcome::Warn(err, sec) => {
+            theme.print_step_done(
+                3,
+                total_steps,
+                "Skipped PC shader precompile (Switch will build)",
+                sec,
+            );
+            theme.print_detail(&format!("note: {err}"));
+        }
+        ShaderOutcome::Disabled => {}
     }
 
     // Final step: resources.o2r, <nro_name>, config defaults, dirs.

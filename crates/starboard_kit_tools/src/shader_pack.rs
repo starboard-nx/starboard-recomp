@@ -14,8 +14,8 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SPJB_MAGIC: u32 = 0x424A_5053; // "SPJB"
@@ -398,6 +398,44 @@ fn atomic_replace(tmp_path: &Path, dest_path: &Path) -> Result<(), String> {
     })
 }
 
+/// Gate allowing a subset of shader workers to wait until a concurrent phase (e.g. AOT
+/// compilation) finishes before spawning, avoiding CPU oversubscription while still
+/// saturating idle cores immediately.
+pub struct WorkerReleaseGate {
+    done: AtomicBool,
+    pair: (Mutex<bool>, Condvar),
+}
+
+impl WorkerReleaseGate {
+    pub fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            pair: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    pub fn release(&self) {
+        self.done.store(true, Ordering::Release);
+        let mut ready = self.pair.0.lock().unwrap();
+        *ready = true;
+        self.pair.1.notify_all();
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    pub fn wait(&self) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        let mut ready = self.pair.0.lock().unwrap();
+        while !*ready {
+            ready = self.pair.1.wait(ready).unwrap();
+        }
+    }
+}
+
 /// Compiles all jobs in `bundle` in parallel across `jobs` persistent
 /// `starboard-shader-pack --uam-worker` processes and atomically writes
 /// `shadercache/deko3d[-fast].pack` + `precompile-{fast|exact}.stamp`.
@@ -406,6 +444,31 @@ pub fn compile_shader_bundle<F>(
     bundle: &ShaderJobBundle,
     shadercache_dir: &Path,
     jobs: usize,
+    on_progress: F,
+) -> Result<ShaderPackResult, String>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    compile_shader_bundle_coordinated(
+        tool_path,
+        bundle,
+        shadercache_dir,
+        jobs,
+        0,
+        None,
+        on_progress,
+    )
+}
+
+/// Like `compile_shader_bundle`, but holds `deferred_workers` threads behind `release_gate`
+/// until an overlapping CPU phase (such as AOT compilation) releases its cores.
+pub fn compile_shader_bundle_coordinated<F>(
+    tool_path: &Path,
+    bundle: &ShaderJobBundle,
+    shadercache_dir: &Path,
+    jobs: usize,
+    deferred_workers: usize,
+    release_gate: Option<&WorkerReleaseGate>,
     on_progress: F,
 ) -> Result<ShaderPackResult, String>
 where
@@ -439,7 +502,19 @@ where
         return Err("shader job bundle is empty".into());
     }
 
-    let worker_count = jobs.clamp(1, 16).min(total);
+    let worker_count = jobs.clamp(1, 32).min(total);
+    // Longest-Processing-Time-First (LPT) dispatch: compile largest GLSL shaders first so
+    // heavy fragment shaders never straggle at the tail of the worker pool. Output pack
+    // ordering remains 100% deterministic because `write_deko3d_shader_pack` sorts by key.
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_unstable_by(|&a, &b| {
+        bundle.jobs[b]
+            .glsl
+            .len()
+            .cmp(&bundle.jobs[a].glsl.len())
+            .then_with(|| a.cmp(&b))
+    });
+    let order = &order;
     let next_idx = AtomicUsize::new(0);
     let done_count = AtomicUsize::new(0);
     let failed_count = AtomicUsize::new(0);
@@ -447,9 +522,34 @@ where
     let worker_err: Mutex<Option<String>> = Mutex::new(None);
     let last_ui = Mutex::new(Instant::now() - Duration::from_millis(100));
 
+    let immediate_workers = if release_gate.is_some() {
+        worker_count.saturating_sub(deferred_workers).max(1)
+    } else {
+        worker_count
+    };
+
+    let next_idx_ref = &next_idx;
+    let done_count_ref = &done_count;
+    let failed_count_ref = &failed_count;
+    let compiled_all_ref = &compiled_all;
+    let worker_err_ref = &worker_err;
+    let last_ui_ref = &last_ui;
+    let on_progress_ref = &on_progress;
+
     std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
+        for worker_idx in 0..worker_count {
+            let defer = worker_idx >= immediate_workers;
+            scope.spawn(move || {
+                if defer {
+                    if let Some(gate) = release_gate {
+                        gate.wait();
+                    }
+                    // Don't spawn an extra worker process if the immediate pool already
+                    // drained (or nearly drained) the queue.
+                    if next_idx_ref.load(Ordering::Relaxed) + 4 >= total {
+                        return;
+                    }
+                }
                 let mut child = match Command::new(tool_path)
                     .arg("--uam-worker")
                     .stdin(Stdio::piped())
@@ -459,7 +559,7 @@ where
                 {
                     Ok(c) => c,
                     Err(e) => {
-                        let mut err = worker_err.lock().unwrap();
+                        let mut err = worker_err_ref.lock().unwrap();
                         if err.is_none() {
                             *err = Some(format!("spawn {} --uam-worker: {e}", tool_path.display()));
                         }
@@ -471,11 +571,11 @@ where
                 let mut local: Vec<CompiledShaderEntry> = Vec::with_capacity(total / worker_count + 16);
 
                 loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total {
+                    let pos = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= total {
                         break;
                     }
-                    let job = &bundle.jobs[idx];
+                    let job = &bundle.jobs[order[pos]];
                     let mut req = [0u8; 5];
                     req[0] = job.stage;
                     req[1..5].copy_from_slice(&(job.glsl.len() as u32).to_le_bytes());
@@ -483,24 +583,24 @@ where
                         || stdin.write_all(&job.glsl).is_err()
                         || stdin.flush().is_err()
                     {
-                        failed_count.fetch_add(1, Ordering::Relaxed);
+                        failed_count_ref.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
 
                     let mut resp = [0u8; 5];
                     if stdout.read_exact(&mut resp).is_err() {
-                        failed_count.fetch_add(1, Ordering::Relaxed);
+                        failed_count_ref.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
                     let ok = resp[0] != 0;
                     let dksh_len = u32::from_le_bytes(resp[1..5].try_into().unwrap()) as usize;
                     if dksh_len > 4 * 1024 * 1024 {
-                        failed_count.fetch_add(1, Ordering::Relaxed);
+                        failed_count_ref.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
                     let mut dksh = vec![0u8; dksh_len];
                     if dksh_len > 0 && stdout.read_exact(&mut dksh).is_err() {
-                        failed_count.fetch_add(1, Ordering::Relaxed);
+                        failed_count_ref.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
                     if ok && !dksh.is_empty() {
@@ -510,15 +610,15 @@ where
                             dksh,
                         });
                     } else {
-                        failed_count.fetch_add(1, Ordering::Relaxed);
+                        failed_count_ref.fetch_add(1, Ordering::Relaxed);
                     }
 
-                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let done = done_count_ref.fetch_add(1, Ordering::Relaxed) + 1;
                     if done == total || (done & 7) == 0 {
-                        if let Ok(mut last) = last_ui.try_lock() {
+                        if let Ok(mut last) = last_ui_ref.try_lock() {
                             if done == total || last.elapsed() >= Duration::from_millis(60) {
                                 *last = Instant::now();
-                                on_progress(done, total);
+                                on_progress_ref(done, total);
                             }
                         }
                     }
@@ -528,7 +628,7 @@ where
                 drop(stdout);
                 let _ = child.wait();
                 if !local.is_empty() {
-                    compiled_all.lock().unwrap().extend(local);
+                    compiled_all_ref.lock().unwrap().extend(local);
                 }
             });
         }
@@ -673,5 +773,27 @@ mod tests {
         assert_eq!(bundle.jobs[0].stage, 0);
         assert_eq!(bundle.jobs[0].key, 0x1111);
         assert_eq!(bundle.jobs[1].glsl, b"// frag");
+    }
+
+    #[test]
+    fn worker_release_gate_wakes_waiters() {
+        let gate = WorkerReleaseGate::new();
+        assert!(!gate.is_released());
+        let woke = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    gate.wait();
+                    woke.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(woke.load(Ordering::SeqCst), 0);
+            gate.release();
+        });
+        assert!(gate.is_released());
+        assert_eq!(woke.load(Ordering::SeqCst), 4);
+        // Waiting after release returns immediately.
+        gate.wait();
     }
 }
