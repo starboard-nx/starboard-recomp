@@ -246,6 +246,23 @@ impl A64ObjectBuilder {
         self.sections[self.cur_sec].data.extend_from_slice(&word.to_le_bytes());
     }
 
+    /// Emit a contiguous slice of 32-bit instructions/words into the current section,
+    /// marking the section mapping state and reserving capacity once for the whole batch.
+    #[inline]
+    pub fn emit_u32_slice(&mut self, words: &[u32]) {
+        if words.is_empty() {
+            return;
+        }
+        let s = self.cur_sec;
+        let is_exec = (self.sections[s].sh_flags & SHF_EXECINSTR) != 0;
+        self.mark_mapping(is_exec);
+        let data = &mut self.sections[s].data;
+        data.reserve(words.len() * 4);
+        for &w in words {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
     #[inline]
     pub fn emit_data_u32(&mut self, word: u32) {
         self.mark_mapping(false);

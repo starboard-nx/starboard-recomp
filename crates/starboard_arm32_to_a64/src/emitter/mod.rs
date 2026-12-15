@@ -750,52 +750,77 @@ fn cache_event_hits(cur_rn: u8, cur_off: i32, rn: u8, off: i32, sz: u32, is_bloc
 /// accesses like `MOV r4, r0; LDR r0, [r0, #8]` AND `ADD r1, r4, #8; VLDM r1, {s0, s1}`
 /// (`#8 0x001D4034`) seed and hit `rcache`/`wcache` under the surviving base register `r4`.
 #[inline]
-fn unlink_copy_alias(aliases: &mut [u8; 15], r: u8) {
-    if r < 15 {
+fn unlink_copy_alias(aliases: &mut [u8; 15], alias_mask: &mut u16, r: u8) {
+    if r < 15 && (*alias_mask & (1u16 << r)) != 0 {
         let o = aliases[r as usize];
-        if o < 15 {
-            aliases[o as usize] = 0xFF;
-            aliases[r as usize] = 0xFF;
-        }
+        aliases[o as usize] = 0xFF;
+        aliases[r as usize] = 0xFF;
+        *alias_mask &= !((1u16 << r) | (1u16 << o));
     }
 }
 
 #[inline]
-fn invalidate_affine_reg(affine: &mut [Option<(u8, i32)>; 15], r: u8) {
-    if r < 15 {
+fn invalidate_affine_reg(
+    affine: &mut [Option<(u8, i32)>; 15],
+    affine_mask: &mut u16,
+    r: u8,
+) {
+    if *affine_mask == 0 || r >= 15 {
+        return;
+    }
+    if (*affine_mask & (1u16 << r)) != 0 {
         affine[r as usize] = None;
-        for slot in affine.iter_mut() {
-            if let Some((base, _)) = *slot {
-                if base == r {
-                    *slot = None;
-                }
+        *affine_mask &= !(1u16 << r);
+    }
+    let mut m = *affine_mask;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if let Some((base, _)) = affine[i] {
+            if base == r {
+                affine[i] = None;
+                *affine_mask &= !(1u16 << i);
             }
         }
     }
 }
 
-fn step_cache_aliases(aliases: &mut [u8; 15], affine: &mut [Option<(u8, i32)>; 15], raw: u32) {
+fn step_cache_aliases(
+    aliases: &mut [u8; 15],
+    alias_mask: &mut u16,
+    affine: &mut [Option<(u8, i32)>; 15],
+    affine_mask: &mut u16,
+    raw: u32,
+) {
     if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
         return; // branch: no GPR writes
     }
     if (raw >> 28) != 0xE {
-        aliases.fill(0xFF);
-        affine.fill(None);
+        if *alias_mask != 0 {
+            aliases.fill(0xFF);
+            *alias_mask = 0;
+        }
+        if *affine_mask != 0 {
+            affine.fill(None);
+            *affine_mask = 0;
+        }
         return;
     }
     if (raw & 0xFFEF_0FF0) == 0xE1A0_0000 {
         let rd = ((raw >> 12) & 0xF) as u8;
         let rm = (raw & 0xF) as u8;
         if rd < 15 && rm < 15 && rd != rm {
-            unlink_copy_alias(aliases, rd);
-            invalidate_affine_reg(affine, rd);
+            unlink_copy_alias(aliases, alias_mask, rd);
+            invalidate_affine_reg(affine, affine_mask, rd);
             if aliases[rm as usize] == 0xFF {
                 aliases[rd as usize] = rm;
                 aliases[rm as usize] = rd;
+                *alias_mask |= (1u16 << rd) | (1u16 << rm);
             }
             if let Some((base, d)) = affine[rm as usize] {
                 if base != rd {
                     affine[rd as usize] = Some((base, d));
+                    *affine_mask |= 1u16 << rd;
                 }
             }
             return;
@@ -827,11 +852,17 @@ fn step_cache_aliases(aliases: &mut [u8; 15], affine: &mut [Option<(u8, i32)>; 1
             } else {
                 Some((rn, step))
             };
-            unlink_copy_alias(aliases, rd);
-            invalidate_affine_reg(affine, rd);
+            unlink_copy_alias(aliases, alias_mask, rd);
+            invalidate_affine_reg(affine, affine_mask, rd);
             affine[rd as usize] = root;
+            if root.is_some() {
+                *affine_mask |= 1u16 << rd;
+            }
             return;
         }
+    }
+    if (*alias_mask | *affine_mask) == 0 {
+        return;
     }
     let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
     if may_throw
@@ -839,15 +870,21 @@ fn step_cache_aliases(aliases: &mut [u8; 15], affine: &mut [Option<(u8, i32)>; 1
         || (raw & 0x0FFF_FFF0) == 0x012F_FF30
         || (raw & 0x0F00_0000) == 0x0F00_0000
     {
-        aliases.fill(0xFF);
-        affine.fill(None);
+        if *alias_mask != 0 {
+            aliases.fill(0xFF);
+            *alias_mask = 0;
+        }
+        if *affine_mask != 0 {
+            affine.fill(None);
+            *affine_mask = 0;
+        }
         return;
     }
     let mut m = gw & 0x7FFF;
     while m != 0 {
         let r = m.trailing_zeros() as u8;
-        unlink_copy_alias(aliases, r);
-        invalidate_affine_reg(affine, r);
+        unlink_copy_alias(aliases, alias_mask, r);
+        invalidate_affine_reg(affine, affine_mask, r);
         m &= m - 1;
     }
 }
@@ -857,12 +894,31 @@ fn step_cache_aliases(aliases: &mut [u8; 15], affine: &mut [Option<(u8, i32)>; 1
 /// inside one basic block (shared identically by `decode_cache_events` and codegen).
 pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, (u8, i32)> {
     let mut map = fx_map();
+    if insns.len() <= 1 {
+        return map;
+    }
     let mut aliases = [0xFFu8; 15];
+    let mut alias_mask = 0u16;
     let mut affine: [Option<(u8, i32)>; 15] = [None; 15];
+    let mut affine_mask = 0u16;
     let mut seen_rd: u16 = 0;
     let mut seen_wr: u16 = 0;
     for insn in insns {
         let raw = insn.raw;
+        if (alias_mask | affine_mask) == 0 {
+            if (raw >> 28) == 0xE && ((raw >> 26) & 3) == 1 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    if (raw & (1 << 20)) != 0 {
+                        seen_rd |= 1u16 << rn;
+                    } else {
+                        seen_wr |= 1u16 << rn;
+                    }
+                }
+            }
+            step_cache_aliases(&mut aliases, &mut alias_mask, &mut affine, &mut affine_mask, raw);
+            continue;
+        }
         if (raw >> 28) == 0xE {
             let top = (raw >> 26) & 3;
             if top == 1 {
@@ -959,7 +1015,7 @@ pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, (u8,
                 }
             }
         }
-        step_cache_aliases(&mut aliases, &mut affine, raw);
+        step_cache_aliases(&mut aliases, &mut alias_mask, &mut affine, &mut affine_mask, raw);
     }
     map
 }
@@ -972,7 +1028,20 @@ pub(crate) fn compute_block_const_addrs(
     lit_img: Option<&crate::ir::LiteralImage>,
 ) -> HashMap<u32, u32> {
     let mut map = fx_map();
+    if insns.len() <= 1 {
+        return map;
+    }
     let mut kconst: [Option<u32>; 15] = [None; 15];
+    let mut kconst_mask: u16 = 0;
+    #[inline(always)]
+    fn set_kc(kconst: &mut [Option<u32>; 15], mask: &mut u16, r: u8, v: Option<u32>) {
+        kconst[r as usize] = v;
+        if v.is_some() {
+            *mask |= 1u16 << r;
+        } else {
+            *mask &= !(1u16 << r);
+        }
+    }
     for insn in insns {
         let raw = insn.raw;
         let pc = insn.pc;
@@ -988,7 +1057,7 @@ pub(crate) fn compute_block_const_addrs(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let imm = raw & 0xFFF;
-                if pre_index && !wb && rn < 15 {
+                if pre_index && !wb && rn < 15 && (kconst_mask & (1u16 << rn)) != 0 {
                     if let Some(base) = kconst[rn as usize] {
                         let ea = if add { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
                         map.insert(pc, ea);
@@ -1000,9 +1069,10 @@ pub(crate) fn compute_block_const_addrs(
                     } else {
                         pc.wrapping_add(8).wrapping_sub(imm)
                     };
-                    kconst[rd as usize] = lit_img
+                    let val = lit_img
                         .and_then(|img| img.word(ea, if byte { 1 } else { 4 }))
                         .map(|v| v as u32);
+                    set_kc(&mut kconst, &mut kconst_mask, rd, val);
                     continue;
                 }
             } else if top == 0 && (raw & 0x0E40_0090) == 0x0040_0090 {
@@ -1016,7 +1086,7 @@ pub(crate) fn compute_block_const_addrs(
                     let rn = ((raw >> 16) & 0xF) as u8;
                     let rd = ((raw >> 12) & 0xF) as u8;
                     let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
-                    if pre_index && !wb && rn < 15 {
+                    if pre_index && !wb && rn < 15 && (kconst_mask & (1u16 << rn)) != 0 {
                         if let Some(base) = kconst[rn as usize] {
                             let ea = if add { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
                             map.insert(pc, ea);
@@ -1031,7 +1101,7 @@ pub(crate) fn compute_block_const_addrs(
                         if load_bit {
                             let size = if op == 2 { 1 } else { 2 };
                             let signed = op == 2 || op == 3;
-                            kconst[rd as usize] = lit_img
+                            let val = lit_img
                                 .and_then(|img| img.word(ea, size))
                                 .map(|v| {
                                     if signed {
@@ -1044,14 +1114,15 @@ pub(crate) fn compute_block_const_addrs(
                                         v as u32
                                     }
                                 });
+                            set_kc(&mut kconst, &mut kconst_mask, rd, val);
                             continue;
                         } else if op == 2 && (rd & 1) == 0 && rd < 14 {
                             if let Some(v) = lit_img.and_then(|img| img.word(ea, 8)) {
-                                kconst[rd as usize] = Some(v as u32);
-                                kconst[(rd + 1) as usize] = Some((v >> 32) as u32);
+                                set_kc(&mut kconst, &mut kconst_mask, rd, Some(v as u32));
+                                set_kc(&mut kconst, &mut kconst_mask, rd + 1, Some((v >> 32) as u32));
                             } else {
-                                kconst[rd as usize] = None;
-                                kconst[(rd + 1) as usize] = None;
+                                set_kc(&mut kconst, &mut kconst_mask, rd, None);
+                                set_kc(&mut kconst, &mut kconst_mask, rd + 1, None);
                             }
                             continue;
                         }
@@ -1062,7 +1133,7 @@ pub(crate) fn compute_block_const_addrs(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let add = (raw & (1 << 23)) != 0;
                 let imm = (raw & 0xFF) << 2;
-                if rn < 15 {
+                if rn < 15 && (kconst_mask & (1u16 << rn)) != 0 {
                     if let Some(base) = kconst[rn as usize] {
                         let ea = if add { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
                         map.insert(pc, ea);
@@ -1074,7 +1145,7 @@ pub(crate) fn compute_block_const_addrs(
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rd < 15 {
                     let imm16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
-                    kconst[rd as usize] = Some(imm16);
+                    set_kc(&mut kconst, &mut kconst_mask, rd, Some(imm16));
                     continue;
                 }
             } else if (raw & 0x0FF0_0000) == 0x0340_0000 {
@@ -1082,7 +1153,8 @@ pub(crate) fn compute_block_const_addrs(
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rd < 15 {
                     let hi16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
-                    kconst[rd as usize] = kconst[rd as usize].map(|lo| (lo & 0xFFFF) | (hi16 << 16));
+                    let val = kconst[rd as usize].map(|lo| (lo & 0xFFFF) | (hi16 << 16));
+                    set_kc(&mut kconst, &mut kconst_mask, rd, val);
                     continue;
                 }
             } else if (raw & 0x0FEF_0000) == 0x03A0_0000 {
@@ -1090,7 +1162,7 @@ pub(crate) fn compute_block_const_addrs(
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rd < 15 {
                     let rot = ((raw >> 8) & 0xF) * 2;
-                    kconst[rd as usize] = Some((raw & 0xFF).rotate_right(rot));
+                    set_kc(&mut kconst, &mut kconst_mask, rd, Some((raw & 0xFF).rotate_right(rot)));
                     continue;
                 }
             } else if (raw & 0x0FEF_0000) == 0x03E0_0000 {
@@ -1098,7 +1170,7 @@ pub(crate) fn compute_block_const_addrs(
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rd < 15 {
                     let rot = ((raw >> 8) & 0xF) * 2;
-                    kconst[rd as usize] = Some(!(raw & 0xFF).rotate_right(rot));
+                    set_kc(&mut kconst, &mut kconst_mask, rd, Some(!(raw & 0xFF).rotate_right(rot)));
                     continue;
                 }
             } else if (raw & 0x0FEF_0FF0) == 0x01A0_0000 {
@@ -1106,7 +1178,8 @@ pub(crate) fn compute_block_const_addrs(
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
                 if rd < 15 {
-                    kconst[rd as usize] = if rm < 15 { kconst[rm as usize] } else { Some(pc.wrapping_add(8)) };
+                    let val = if rm < 15 { kconst[rm as usize] } else { Some(pc.wrapping_add(8)) };
+                    set_kc(&mut kconst, &mut kconst_mask, rd, val);
                     continue;
                 }
             } else if (raw & 0x0FE0_0000) == 0x0280_0000 || (raw & 0x0FE0_0000) == 0x0240_0000 {
@@ -1118,14 +1191,19 @@ pub(crate) fn compute_block_const_addrs(
                     let rot = ((raw >> 8) & 0xF) * 2;
                     let imm = (raw & 0xFF).rotate_right(rot);
                     let base = if rn == 15 { Some(pc.wrapping_add(8)) } else { kconst[rn as usize] };
-                    kconst[rd as usize] = base.map(|v| if is_add { v.wrapping_add(imm) } else { v.wrapping_sub(imm) });
+                    let val = base.map(|v| if is_add { v.wrapping_add(imm) } else { v.wrapping_sub(imm) });
+                    set_kc(&mut kconst, &mut kconst_mask, rd, val);
                     continue;
                 }
             }
         }
+        if kconst_mask == 0 {
+            continue;
+        }
         // Conservative invalidation for all other instructions (including conditional & 0xF space).
         if (raw >> 28) == 0xF {
             kconst.fill(None);
+            kconst_mask = 0;
             continue;
         }
         let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
@@ -1135,12 +1213,14 @@ pub(crate) fn compute_block_const_addrs(
             || (raw & 0x0F00_0000) == 0x0F00_0000
         {
             kconst.fill(None);
+            kconst_mask = 0;
             continue;
         }
-        let mut m = gw & 0x7FFF;
+        let mut m = gw & kconst_mask;
         while m != 0 {
             let r = m.trailing_zeros() as usize;
             kconst[r] = None;
+            kconst_mask &= !(1u16 << r);
             m &= m - 1;
         }
     }
@@ -1249,8 +1329,16 @@ fn decode_cache_events(
     insns: &[IrInsn],
     is_write: bool,
     wcache_claimed: Option<&HashSet<u32>>,
+    precomputed_aliases: Option<&HashMap<u32, (u8, i32)>>,
 ) -> Vec<CacheEvent> {
-    let alias_map = compute_block_cache_aliases(insns);
+    let owned_aliases;
+    let alias_map = match precomputed_aliases {
+        Some(m) => m,
+        None => {
+            owned_aliases = compute_block_cache_aliases(insns);
+            &owned_aliases
+        }
+    };
     let mut out = Vec::with_capacity(insns.len());
     let mut skip_fused_idx = [usize::MAX; 3];
     // BS4a: Recognize trailing predicated ops sharing the exact terminal `B<tcond>` predicate
@@ -3125,7 +3213,22 @@ pub fn scan_block_rcache_seeds_with_excl(
     if insns.len() < 2 {
         return seeds;
     }
-    let events = decode_cache_events(insns, false, wcache_claimed);
+    let events = decode_cache_events(insns, false, wcache_claimed, None);
+    let mut slot = None;
+    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds, None);
+    seeds
+}
+
+fn scan_block_rcache_seeds_with_excl_and_aliases(
+    insns: &[IrInsn],
+    wcache_claimed: Option<&HashSet<u32>>,
+    alias_map: &HashMap<u32, (u8, i32)>,
+) -> HashSet<u32> {
+    let mut seeds = fx_set();
+    if insns.len() < 2 {
+        return seeds;
+    }
+    let events = decode_cache_events(insns, false, wcache_claimed, Some(alias_map));
     let mut slot = None;
     run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds, None);
     seeds
@@ -3153,6 +3256,7 @@ fn scan_fn_cache_seeds(
     is_write: bool,
     vfp_mode: u8,
     wcache_claimed: Option<&HashSet<u32>>,
+    block_aliases: Option<&[HashMap<u32, (u8, i32)>]>,
 ) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>, HashSet<u32>) {
     let n = blocks.len();
     let mut seeds = fx_set();
@@ -3161,7 +3265,15 @@ fn scan_fn_cache_seeds(
     let mut locked_blocks: Vec<Option<(u8, i32, Vec<u32>)>> = vec![None; n];
     let decoded: Vec<Vec<CacheEvent>> = blocks
         .iter()
-        .map(|b| decode_cache_events(&b.insns, is_write, wcache_claimed))
+        .enumerate()
+        .map(|(bi, b)| {
+            decode_cache_events(
+                &b.insns,
+                is_write,
+                wcache_claimed,
+                block_aliases.map(|a| &a[bi]),
+            )
+        })
         .collect();
     let mut pc_to_idx: HashMap<u32, usize> = fx_map_cap(n);
     for (i, b) in blocks.iter().enumerate() {
@@ -3340,6 +3452,7 @@ pub fn scan_fn_rcache_seeds(
         false,
         vfp_mode,
         wcache_claimed,
+        None,
     );
     (seeds, loops)
 }
@@ -3354,7 +3467,23 @@ pub fn scan_block_wcache_seeds_and_claimed(insns: &[IrInsn]) -> (HashSet<u32>, H
     if insns.len() < 2 {
         return (seeds, claimed);
     }
-    let events = decode_cache_events(insns, true, None);
+    let events = decode_cache_events(insns, true, None, None);
+    let mut slot = None;
+    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds, Some(&mut claimed));
+    claimed.extend(seeds.iter().copied());
+    (seeds, claimed)
+}
+
+fn scan_block_wcache_seeds_and_claimed_with_aliases(
+    insns: &[IrInsn],
+    alias_map: &HashMap<u32, (u8, i32)>,
+) -> (HashSet<u32>, HashSet<u32>) {
+    let mut seeds = fx_set();
+    let mut claimed = fx_set();
+    if insns.len() < 2 {
+        return (seeds, claimed);
+    }
+    let events = decode_cache_events(insns, true, None, Some(alias_map));
     let mut slot = None;
     run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds, Some(&mut claimed));
     claimed.extend(seeds.iter().copied());
@@ -3367,7 +3496,7 @@ pub fn scan_fn_wcache_seeds(
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     vfp_mode: u8,
 ) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>, HashSet<u32>) {
-    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode, None)
+    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode, None, None)
 }
 
 pub fn scan_block_nz_only_hw_pcs<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
@@ -10875,13 +11004,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // Entry dispatch
         let blocks = &self.func.blocks;
+        // Precompute per-block cache aliases once and reuse across wcache scan, rcache scan, and
+        // block codegen instead of computing them 3x per block.
+        let mut block_aliases: Vec<HashMap<u32, (u8, i32)>> = blocks
+            .iter()
+            .map(|b| compute_block_cache_aliases(&b.insns))
+            .collect();
         let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
         let (fn_wcache_seeds, verified_wc_loops, fn_wcache_claimed) = if use_fn_wcache {
-            scan_fn_wcache_seeds(
+            scan_fn_cache_seeds(
                 blocks,
                 &self.rcache_forward_preds,
                 &self.rcache_loop_headers,
+                true,
                 self.ctx.cfg.vfp_mode,
+                None,
+                Some(&block_aliases),
             )
         } else {
             (fx_set(), fx_map(), fx_set())
@@ -10891,13 +11029,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && self.plan.stream_read_bases[0].is_none()
             && self.plan.stream_read_bases[1].is_none();
         let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
-            scan_fn_rcache_seeds(
+            let (s, l, _) = scan_fn_cache_seeds(
                 blocks,
                 &self.rcache_forward_preds,
                 &self.rcache_loop_headers,
+                false,
                 self.ctx.cfg.vfp_mode,
                 if use_fn_wcache { Some(&fn_wcache_claimed) } else { None },
-            )
+                Some(&block_aliases),
+            );
+            (s, l)
         } else {
             (fx_set(), fx_map())
         };
@@ -11629,7 +11770,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         emit_order.extend_from_slice(&sign_diamond_deferred_arms);
         debug_assert_eq!(emit_order.len(), n_blocks);
 
+        let mut fn_wcache_holder = Some(fn_wcache_seeds);
+        let mut fn_rcache_holder = Some(fn_rcache_seeds);
         for emit_pos in 0..n_blocks {
+            if fn_wcache_holder.is_none() {
+                fn_wcache_holder = Some(std::mem::take(&mut self.wcache_seed_pcs));
+            }
+            if fn_rcache_holder.is_none() {
+                fn_rcache_holder = Some(std::mem::take(&mut self.rcache_seed_pcs));
+            }
             let idx = emit_order[emit_pos];
             let block = &blocks[idx];
             let bpc = block.pc;
@@ -11844,12 +11993,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.wcache = None;
                 self.wcache_gen_stamped = false;
             }
+            self.cache_alias_base = std::mem::take(&mut block_aliases[idx]);
             let (wc_seeds, wc_claimed) = if wc_locked || is_sw_block {
                 (fx_set(), None)
             } else if use_fn_wcache {
-                (fn_wcache_seeds.clone(), None)
+                (fn_wcache_holder.take().unwrap(), None)
             } else if self.plan.wcache_fp_reg.is_some() {
-                let (s, c) = scan_block_wcache_seeds_and_claimed(&block.insns);
+                let (s, c) = scan_block_wcache_seeds_and_claimed_with_aliases(
+                    &block.insns,
+                    &self.cache_alias_base,
+                );
                 (s, Some(c))
             } else {
                 (fx_set(), None)
@@ -11858,16 +12011,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.rcache_seed_pcs = if rc_locked {
                 fx_set()
             } else if use_fn_rcache {
-                fn_rcache_seeds.clone()
+                fn_rcache_holder.take().unwrap()
             } else if self.plan.needs_mem_reads
                 && self.plan.stream_read_bases[0].is_none()
                 && self.plan.stream_read_bases[1].is_none()
             {
-                scan_block_rcache_seeds_with_excl(&block.insns, wc_claimed.as_ref())
+                scan_block_rcache_seeds_with_excl_and_aliases(
+                    &block.insns,
+                    wc_claimed.as_ref(),
+                    &self.cache_alias_base,
+                )
             } else {
                 fx_set()
             };
-            self.cache_alias_base = compute_block_cache_aliases(&block.insns);
             let cp3_lit_img = if self.ctx.cfg.fold_literals { self.ctx.literal_image } else { None };
             self.block_const_addrs = compute_block_const_addrs(&block.insns, cp3_lit_img);
             self.vfp_recent_useful_pcs = if self.plan.needs_guest && self.ctx.cfg.vfp_mode != 0 {

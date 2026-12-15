@@ -187,7 +187,28 @@ impl ColdBuf {
     }
 
     pub fn flush_into(&self, dst: &mut A64ObjectBuilder) {
-        for &op in &self.ops {
+        let ops = &self.ops;
+        let mut i = 0;
+        let mut batch = [0u32; 64];
+        while i < ops.len() {
+            if let ColdOp::Word(w0) = ops[i] {
+                batch[0] = w0;
+                let mut n = 1;
+                i += 1;
+                while i < ops.len() && n < batch.len() {
+                    if let ColdOp::Word(w) = ops[i] {
+                        batch[n] = w;
+                        n += 1;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                dst.emit_u32_slice(&batch[..n]);
+                continue;
+            }
+            let op = ops[i];
+            i += 1;
             match op {
                 ColdOp::Word(w) => dst.emit_u32(w),
                 ColdOp::DataWord(w) => dst.emit_data_u32(w),
@@ -220,7 +241,28 @@ impl ColdBuf {
     /// `bl`/`bl_sym` helper calls with `stp x29, x30, [sp, #-16]!` / `ldp x29, x30, [sp], #16`
     /// so the hot path executes with zero stack frame push/pop.
     pub fn flush_into_zero_frame(&self, dst: &mut A64ObjectBuilder, base_fs: u32) {
-        for &op in &self.ops {
+        let ops = &self.ops;
+        let mut i = 0;
+        let mut batch = [0u32; 64];
+        while i < ops.len() {
+            if let ColdOp::Word(w0) = ops[i] {
+                batch[0] = w0;
+                let mut n = 1;
+                i += 1;
+                while i < ops.len() && n < batch.len() {
+                    if let ColdOp::Word(w) = ops[i] {
+                        batch[n] = w;
+                        n += 1;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                dst.emit_u32_slice(&batch[..n]);
+                continue;
+            }
+            let op = ops[i];
+            i += 1;
             match op {
                 ColdOp::BlLbl(l) => {
                     dst.cfi_remember_state();
