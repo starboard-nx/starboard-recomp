@@ -202,9 +202,7 @@ pub fn build_ir_from_program(
         .collect();
     fns_raw.sort_by_key(|f| f.entry);
 
-    let mut out = Vec::with_capacity(fns_raw.len());
-
-    for f in &fns_raw {
+    let convert_one = |f: &starboard_ctr_discover::AotFunction| -> IrFunction {
         let mut blocks = Vec::with_capacity(f.block_ids.len());
         let mut block_pcs: HashSet<u32> = HashSet::with_capacity(f.block_ids.len());
         for &bid in &f.block_ids {
@@ -262,7 +260,7 @@ pub fn build_ir_from_program(
         let mut dispatch_entries: Vec<u32> = block_pcs.into_iter().collect();
         dispatch_entries.sort_unstable();
 
-        out.push(IrFunction {
+        IrFunction {
             entry: f.entry,
             name: f.name.clone(),
             symbol: sanitize_symbol(f.entry, &f.name),
@@ -271,7 +269,37 @@ pub fn build_ir_from_program(
             dispatch_entries,
             direct_calls: f.direct_calls.clone(),
             can_be_indirect_target: f.origin != "direct_target",
-        });
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if workers <= 1 || fns_raw.len() < 256 {
+        return fns_raw.iter().map(|f| convert_one(f)).collect();
+    }
+
+    let chunk_size = (fns_raw.len() + workers - 1) / workers;
+    let chunks: Vec<Vec<IrFunction>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in fns_raw.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut part = Vec::with_capacity(slice.len());
+                for f in slice {
+                    part.push(convert_one(f));
+                }
+                part
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("ir build thread"))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(fns_raw.len());
+    for part in chunks {
+        out.extend(part);
     }
     out
 }

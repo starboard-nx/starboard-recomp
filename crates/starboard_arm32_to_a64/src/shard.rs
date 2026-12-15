@@ -370,12 +370,42 @@ pub fn compile_program_to_switch_plugin(
         None
     };
 
-    let callee_flags = compute_interprocedural_flags_with_ext(
-        functions,
-        &external_set,
-        &opts.external_access,
-        false,
-    );
+    let (callee_flags, program_info) = if opts.jobs > 1 {
+        std::thread::scope(|scope| {
+            let cf_handle = scope.spawn(|| {
+                compute_interprocedural_flags_with_ext(
+                    functions,
+                    &external_set,
+                    &opts.external_access,
+                    false,
+                )
+            });
+            let pi = compute_asm_program_info_ex(
+                functions,
+                &external_set,
+                &opts.external_access,
+                function_entries.clone(),
+                true,
+            );
+            (cf_handle.join().expect("interprocedural flags thread"), pi)
+        })
+    } else {
+        (
+            compute_interprocedural_flags_with_ext(
+                functions,
+                &external_set,
+                &opts.external_access,
+                false,
+            ),
+            compute_asm_program_info_ex(
+                functions,
+                &external_set,
+                &opts.external_access,
+                function_entries.clone(),
+                true,
+            ),
+        )
+    };
     if std::env::var_os("SM3DL_AOT_DUMP_IP_STATS").is_some() {
         let n_vfp_pruned = callee_flags.return_live_vfp.values().filter(|&&m| m != 0xFFFF_FFFF).count();
         let n_vfp_zero = callee_flags.return_live_vfp.values().filter(|&&m| m == 0).count();
@@ -398,13 +428,6 @@ pub fn compile_program_to_switch_plugin(
             }
         }
     }
-    let program_info = compute_asm_program_info_ex(
-        functions,
-        &external_set,
-        &opts.external_access,
-        function_entries.clone(),
-        true,
-    );
     if std::env::var_os("SM3DL_AOT_DUMP_IP_STATS").is_some() {
         let n_ret_lr = functions
             .iter()
@@ -602,19 +625,42 @@ pub fn compile_program_to_dir(
     };
 
     // Global interprocedural flag liveness, program info, and sorted dispatch table.
-    let callee_flags = compute_interprocedural_flags_with_ext(
-        functions,
-        &external_set,
-        &opts.external_access,
-        cfg.block_entry_hooks,
-    );
-    let program_info = compute_asm_program_info_ex(
-        functions,
-        &external_set,
-        &opts.external_access,
-        function_entries.clone(),
-        fast_dispatch,
-    );
+    let (callee_flags, program_info) = if opts.jobs > 1 {
+        std::thread::scope(|scope| {
+            let cf_handle = scope.spawn(|| {
+                compute_interprocedural_flags_with_ext(
+                    functions,
+                    &external_set,
+                    &opts.external_access,
+                    cfg.block_entry_hooks,
+                )
+            });
+            let pi = compute_asm_program_info_ex(
+                functions,
+                &external_set,
+                &opts.external_access,
+                function_entries.clone(),
+                fast_dispatch,
+            );
+            (cf_handle.join().expect("interprocedural flags thread"), pi)
+        })
+    } else {
+        (
+            compute_interprocedural_flags_with_ext(
+                functions,
+                &external_set,
+                &opts.external_access,
+                cfg.block_entry_hooks,
+            ),
+            compute_asm_program_info_ex(
+                functions,
+                &external_set,
+                &opts.external_access,
+                function_entries.clone(),
+                fast_dispatch,
+            ),
+        )
+    };
     let dispatch_data =
         build_dispatch_table_data_with_reject(functions, &program_info.indirect_reject_entries);
 

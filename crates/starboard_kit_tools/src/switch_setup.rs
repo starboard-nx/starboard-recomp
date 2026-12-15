@@ -28,9 +28,13 @@ use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOpt
 use starboard_ctr_discover::{discover_program, parse_exheader_segments};
 
 use crate::ctr_extract::{
-    extract_dump_with_versions_info, load_supported_versions, SupportedVersion,
+    load_supported_versions, prepare_dump_for_setup, SupportedVersion,
 };
 use crate::manifest::build_process_manifest;
+use crate::shader_pack::{
+    build_precompile_stamp, compile_shader_bundle, existing_pack_entry_count, extract_shader_jobs,
+    query_tool_info, ShaderJobBundle, ShaderPackResult,
+};
 use crate::ui::Theme;
 use crate::zip_store::build_store_zip;
 
@@ -54,6 +58,8 @@ pub struct SwitchSetupOptions {
     pub jobs: usize,
     pub sample_profile: bool,
     pub version_override: Option<String>,
+    pub shader_pack_tool: Option<PathBuf>,
+    pub skip_shaders: bool,
 }
 
 pub struct SwitchSetupSummary {
@@ -66,6 +72,9 @@ pub struct SwitchSetupSummary {
     pub nro_copied: bool,
     pub icon_patched: bool,
     pub total_functions: usize,
+    pub shaders_compiled: usize,
+    pub shaders_reused: bool,
+    pub shader_pack_bytes: u64,
     pub elapsed_secs: f64,
 }
 
@@ -499,9 +508,22 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let savedata_dir = sm3dl_dir.join("savedata");
     let shadercache_dir = sm3dl_dir.join("shadercache");
 
-    // 1. Extract & verify the user's decrypted 3DS dump into <sd_dir>/game/.
+    let active_shader_tool = if opts.skip_shaders {
+        None
+    } else {
+        opts.shader_pack_tool.as_deref().filter(|p| p.is_file())
+    };
+    let total_steps: usize = if active_shader_tool.is_some() { 4 } else { 3 };
+    let fast_shaders = match fs::read(config_dir.join("shader_fast")) {
+        Ok(bytes) => bytes.first().copied() != Some(b'0'),
+        Err(_) => true,
+    };
+
+    // 1. Verify & extract small files first (fail fast on bad/encrypted dumps
+    //    before copying RomFS), then overlap RomFS copy + icon + manifest +
+    //    shader extraction concurrently with AOT compilation!
     let s1 = Instant::now();
-    theme.print_step_progress(1, 4, "Verifying and extracting dump...", 10);
+    theme.print_step_progress(1, total_steps, "Verifying and extracting dump...", 10);
     let supported = if opts.allow_any {
         None
     } else if let Some(ref sp) = opts.supported_path {
@@ -523,106 +545,267 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     };
     fs::create_dir_all(&sm3dl_dir)
         .map_err(|e| format!("create {}: {e}", sm3dl_dir.display()))?;
-    let dump_info = extract_dump_with_versions_info(&opts.dump_path, &game_dir, supported.as_deref())?;
-    theme.print_step_done(1, 4, "Verified and extracted game dump", s1.elapsed().as_secs_f64());
-    theme.print_detail(&if dump_info.reused {
-        format!("{} (reused)", dump_info.version_name)
-    } else {
-        dump_info.version_name
-    });
-
-    // 2. Write game/<process_manifest_name> (relative paths).
-    let s2 = Instant::now();
-    theme.print_step_progress(2, 4, "Writing process manifest...", 30);
+    let prepared = prepare_dump_for_setup(&opts.dump_path, &game_dir, supported.as_deref())?;
     let code_path = game_dir.join("code.bin");
     let exheader_path = game_dir.join("exheader.bin");
     let romfs_path = game_dir.join("romfs.bin");
     let exefs_dir = game_dir.join("exefs");
-    let manifest_built = build_process_manifest(
-        &exheader_path,
-        &code_path,
-        &romfs_path,
-        if exefs_dir.is_dir() {
-            Some(exefs_dir.as_path())
-        } else {
-            None
-        },
-        true,
-    )?;
-    fs::write(
-        game_dir.join(&game_cfg.process_manifest_name),
-        manifest_built.json.as_bytes(),
-    )
-    .map_err(|e| format!("write {}: {e}", game_cfg.process_manifest_name))?;
-    theme.print_step_done(2, 4, "Wrote process manifest", s2.elapsed().as_secs_f64());
+    let manifest_path = game_dir.join(&game_cfg.process_manifest_name);
+    let plugin_path = game_dir.join(&game_cfg.plugin_name);
 
-    // 3. Discover functions and compile+link pure-Rust AArch64 ET_DYN Switch title plugin.
-    let s3 = Instant::now();
-    theme.print_step_progress(3, 4, "Compiling Switch AOT plugin...", 55);
-    let code_bytes = fs::read(&code_path)
-        .map_err(|e| format!("read {}: {e}", code_path.display()))?;
-    let ex_bytes = fs::read(&exheader_path)
-        .map_err(|e| format!("read {}: {e}", exheader_path.display()))?;
-    let segs = parse_exheader_segments(&ex_bytes)?;
-    let (disc, _) = discover_program(&code_bytes, &ex_bytes, "ctr")?;
+    enum ShaderPrep {
+        Disabled,
+        Reused(ShaderPackResult),
+        Ready(ShaderJobBundle),
+        Warn(String),
+    }
 
-    let closed_entries: HashSet<u32> = disc
-        .functions
-        .iter()
-        .filter(|f| f.closed_static_cfg)
-        .map(|f| f.entry)
-        .collect();
-    let mut ext_set: BTreeSet<u32> = BTreeSet::new();
-    for f in &disc.functions {
-        if f.closed_static_cfg {
-            for &(_, tgt) in &f.direct_calls {
-                if !closed_entries.contains(&tgt) {
-                    ext_set.insert(tgt);
+    let pending_io = prepared.pending;
+    let code_bytes = &prepared.code_bytes;
+    let ex_bytes = &prepared.exheader_bytes;
+    let code_hash = &prepared.code_hash;
+    let code_size = code_bytes.len() as u64;
+
+    if theme.supports_live_progress() {
+        theme.print_step_progress(
+            1,
+            total_steps,
+            "Extracting game data & compiling AOT...",
+            28,
+        );
+    }
+
+    let (io_joined, aot_res, aot_elapsed) = std::thread::scope(|scope| {
+        let io_handle = scope.spawn(|| -> Result<(f64, ShaderPrep), String> {
+            let t_io = Instant::now();
+            if let Some(pending) = pending_io {
+                pending.finish()?;
+            }
+            let manifest_built = build_process_manifest(
+                &exheader_path,
+                &code_path,
+                &romfs_path,
+                if exefs_dir.is_dir() {
+                    Some(exefs_dir.as_path())
+                } else {
+                    None
+                },
+                true,
+            )?;
+            fs::write(&manifest_path, manifest_built.json.as_bytes())
+                .map_err(|e| format!("write {}: {e}", game_cfg.process_manifest_name))?;
+            let io_sec = t_io.elapsed().as_secs_f64();
+
+            let prep = if let Some(tool) = active_shader_tool {
+                let romfs_size = fs::metadata(&romfs_path).map(|m| m.len()).unwrap_or(0);
+                match query_tool_info(tool) {
+                    Ok((uam_id, recipe_ver)) => {
+                        let expected_stamp = build_precompile_stamp(
+                            &uam_id,
+                            fast_shaders,
+                            romfs_size,
+                            code_size,
+                            recipe_ver,
+                        );
+                        if let Some((pack_path, stamp_path, count, bytes)) =
+                            existing_pack_entry_count(&shadercache_dir, fast_shaders, &expected_stamp)
+                        {
+                            ShaderPrep::Reused(ShaderPackResult {
+                                pack_path,
+                                stamp_path,
+                                total_jobs: count,
+                                compiled_count: count,
+                                failed_count: 0,
+                                pack_bytes: bytes,
+                                reused: true,
+                                elapsed_secs: 0.0,
+                            })
+                        } else {
+                            match extract_shader_jobs(tool, &romfs_path, &code_path, fast_shaders) {
+                                Ok(bundle) => ShaderPrep::Ready(bundle),
+                                Err(e) => ShaderPrep::Warn(e),
+                            }
+                        }
+                    }
+                    Err(e) => ShaderPrep::Warn(e),
+                }
+            } else {
+                ShaderPrep::Disabled
+            };
+            Ok((io_sec, prep))
+        });
+
+        let t_aot = Instant::now();
+        let aot_out = (|| {
+            let segs = parse_exheader_segments(ex_bytes)?;
+            let (disc, _) = discover_program(code_bytes, ex_bytes, "ctr")?;
+
+            let closed_entries: HashSet<u32> = disc
+                .functions
+                .iter()
+                .filter(|f| f.closed_static_cfg)
+                .map(|f| f.entry)
+                .collect();
+            let mut ext_set: BTreeSet<u32> = BTreeSet::new();
+            for f in &disc.functions {
+                if f.closed_static_cfg {
+                    for &(_, tgt) in &f.direct_calls {
+                        if !closed_entries.contains(&tgt) {
+                            ext_set.insert(tgt);
+                        }
+                    }
                 }
             }
-        }
-    }
-    let ext_entries: Vec<u32> = ext_set.into_iter().collect();
-    let excluded_empty: HashSet<u32> = HashSet::new();
-    let ir_funcs = build_ir_from_program(&disc, &code_bytes, None, &excluded_empty);
+            let ext_entries: Vec<u32> = ext_set.into_iter().collect();
+            let excluded_empty: HashSet<u32> = HashSet::new();
+            let ir_funcs = build_ir_from_program(&disc, code_bytes, None, &excluded_empty);
 
-    let mut compile_opts = CompileOptions::default();
-    compile_opts.code_base = segs.text.address;
-    compile_opts.jobs = opts.jobs.max(1);
-    compile_opts.emit.sample_profile = opts.sample_profile;
-    // The matched release's own tables when its addresses differ (another region).
-    let (external, excluded) =
-        game_cfg.tables_for_code_sha256(&starboard_arm32::sha256::sha256_hex(&code_bytes));
-    compile_opts.external_access = external;
-    compile_opts.excluded_literal_ranges = excluded;
+            let mut compile_opts = CompileOptions::default();
+            compile_opts.code_base = segs.text.address;
+            compile_opts.jobs = opts.jobs.max(1);
+            compile_opts.emit.sample_profile = opts.sample_profile;
+            // The matched release's own tables when its addresses differ (another region).
+            let (external, excluded) = game_cfg.tables_for_code_sha256(code_hash);
+            compile_opts.external_access = external;
+            compile_opts.excluded_literal_ranges = excluded;
 
-    let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
-        &code_bytes[..segs.text.size]
-    } else {
-        &[]
-    };
-    let plugin_path = game_dir.join(&game_cfg.plugin_name);
-    let plugin_out = compile_program_to_switch_plugin(
-        &ir_funcs,
-        &ext_entries,
-        literal_bytes,
-        &plugin_path,
-        &compile_opts,
-    )?;
+            let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
+                &code_bytes[..segs.text.size]
+            } else {
+                &[]
+            };
+            compile_program_to_switch_plugin(
+                &ir_funcs,
+                &ext_entries,
+                literal_bytes,
+                &plugin_path,
+                &compile_opts,
+            )
+        })();
+        let aot_sec = t_aot.elapsed().as_secs_f64();
+        let io_joined = io_handle.join().expect("dump extraction thread");
+        (io_joined, aot_out, aot_sec)
+    });
+
+    let (io_sec, shader_prep) = io_joined?;
+    let plugin_out = aot_res?;
+    let _ = s1;
     theme.print_step_done(
-        3,
-        4,
+        1,
+        total_steps,
+        "Verified and extracted game dump",
+        io_sec,
+    );
+    theme.print_detail(&if prepared.info.reused {
+        format!("{} (reused)", prepared.info.version_name)
+    } else {
+        prepared.info.version_name
+    });
+    theme.print_step_done(
+        2,
+        total_steps,
         &format!(
             "Compiled {} ({} functions)",
             game_cfg.plugin_name,
             crate::ui::format_count(plugin_out.total_functions),
         ),
-        s3.elapsed().as_secs_f64(),
+        aot_elapsed,
     );
 
-    // 4. Finalize SD card tree: resources.o2r, <nro_name>, config defaults, dirs.
+    // 3. Optional multi-core Switch shader precompilation (eliminates minutes of
+    //    first-launch shader compile time on console).
+    let mut shaders_compiled = 0usize;
+    let mut shaders_reused = false;
+    let mut shader_pack_bytes = 0u64;
+    if let Some(tool) = active_shader_tool {
+        let s_sh = Instant::now();
+        match shader_prep {
+            ShaderPrep::Reused(res) => {
+                shaders_compiled = res.compiled_count;
+                shaders_reused = true;
+                shader_pack_bytes = res.pack_bytes;
+                theme.print_step_done(
+                    3,
+                    total_steps,
+                    &format!(
+                        "Switch shaders ready ({} cached)",
+                        crate::ui::format_count(res.compiled_count),
+                    ),
+                    s_sh.elapsed().as_secs_f64(),
+                );
+            }
+            ShaderPrep::Ready(bundle) => {
+                let total_jobs = bundle.jobs.len();
+                theme.print_step_progress(
+                    3,
+                    total_steps,
+                    &format!(
+                        "Precompiling shaders (0/{})...",
+                        crate::ui::format_count(total_jobs),
+                    ),
+                    0,
+                );
+                match compile_shader_bundle(
+                    tool,
+                    &bundle,
+                    &shadercache_dir,
+                    opts.jobs,
+                    |done, total| {
+                        if theme.supports_live_progress() {
+                            let pct = ((done * 100) / total.max(1)).min(100) as u8;
+                            theme.print_step_progress(
+                                3,
+                                total_steps,
+                                &format!(
+                                    "Precompiling shaders ({}/{})...",
+                                    crate::ui::format_count(done),
+                                    crate::ui::format_count(total),
+                                ),
+                                pct,
+                            );
+                        }
+                    },
+                ) {
+                    Ok(res) => {
+                        shaders_compiled = res.compiled_count;
+                        shader_pack_bytes = res.pack_bytes;
+                        theme.print_step_done(
+                            3,
+                            total_steps,
+                            &format!(
+                                "Precompiled {} Switch shaders",
+                                crate::ui::format_count(res.compiled_count),
+                            ),
+                            s_sh.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Err(err) => {
+                        theme.print_step_done(
+                            3,
+                            total_steps,
+                            "Skipped PC shader precompile (Switch will build)",
+                            s_sh.elapsed().as_secs_f64(),
+                        );
+                        theme.print_detail(&format!("note: {err}"));
+                    }
+                }
+            }
+            ShaderPrep::Warn(err) => {
+                theme.print_step_done(
+                    3,
+                    total_steps,
+                    "Skipped PC shader precompile (Switch will build)",
+                    s_sh.elapsed().as_secs_f64(),
+                );
+                theme.print_detail(&format!("note: {err}"));
+            }
+            ShaderPrep::Disabled => {}
+        }
+    }
+
+    // Final step: resources.o2r, <nro_name>, config defaults, dirs.
     let s4 = Instant::now();
-    theme.print_step_progress(4, 4, "Writing Switch SD card files...", 88);
+    theme.print_step_progress(total_steps, total_steps, "Writing Switch SD card files...", 92);
     for dir in [&config_dir, &logs_dir, &savedata_dir, &shadercache_dir] {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
@@ -728,8 +911,8 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         }
     }
     theme.print_step_done(
-        4,
-        4,
+        total_steps,
+        total_steps,
         if icon_patched {
             "Prepared SD card files and 3DS icon"
         } else {
@@ -749,6 +932,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         nro_copied,
         icon_patched,
         total_functions: plugin_out.total_functions,
+        shaders_compiled,
+        shaders_reused,
+        shader_pack_bytes,
         elapsed_secs: elapsed,
     })
 }

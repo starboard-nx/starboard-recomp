@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process;
 
+use starboard_kit_tools::shader_pack::find_shader_pack_tool;
 use starboard_kit_tools::switch_setup::{
     default_out_sd_root, find_default_nro_named, locate_dump, no_dump_found_message_for_tool,
     resolve_game_config, run_switch_setup, setup_tool_name, wait_before_console_closes,
@@ -70,6 +71,8 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20 --supported PATH     Override built-in supported.json hash table\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
          \x20 --jobs N             Parallel worker threads (default: available CPUs)\n\
+         \x20 --shader-pack-tool P Path to starboard-shader-pack helper (auto-detected if present)\n\
+         \x20 --skip-shaders       Skip PC-side Switch shader precompilation\n\
          \x20 --version STR        Override version.txt string\n\
          \x20 --aot-sample-profile Emit sampling profiler instrumentation in title AOT plugin\n\
          \x20 -h, --help           Show this help"
@@ -98,6 +101,8 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     let mut allow_any = false;
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
+    let mut shader_pack_tool: Option<PathBuf> = None;
+    let mut skip_shaders = false;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -118,6 +123,8 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
+            "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
+            "--skip-shaders" => skip_shaders = true,
             "--version" => version_override = Some(next(&mut i, a)?),
             "--jobs" | "-j" => {
                 jobs = next(&mut i, a)?
@@ -149,6 +156,10 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         nro_path = find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
     }
 
+    if !skip_shaders && shader_pack_tool.is_none() {
+        shader_pack_tool = find_shader_pack_tool(exe_dir.as_deref(), &cwd);
+    }
+
     let out_sd_root =
         out_dir.unwrap_or_else(|| {
             default_out_sd_root(&cwd, exe_dir.as_deref(), started_by_file_manager || dump_next_to_tool)
@@ -163,6 +174,8 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         jobs,
         sample_profile,
         version_override,
+        shader_pack_tool,
+        skip_shaders,
     })?;
 
     let theme = Theme::for_stdout();
@@ -179,6 +192,17 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             summary.plugin_bytes as f64 / (1024.0 * 1024.0),
         ),
     );
+    if summary.shaders_compiled > 0 {
+        theme.print_kv(
+            "Shaders",
+            &format!(
+                "{} {} ({:.1} MB, instant Switch launch)",
+                format_count(summary.shaders_compiled),
+                if summary.shaders_reused { "cached" } else { "precompiled" },
+                summary.shader_pack_bytes as f64 / (1024.0 * 1024.0),
+            ),
+        );
+    }
     if summary.nro_copied {
         theme.print_kv(
             "Runtime",

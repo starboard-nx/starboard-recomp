@@ -730,54 +730,6 @@ fn is_archive_suffix(path: &Path) -> bool {
     )
 }
 
-fn extract_from_window(r: &mut WindowReader<'_>, out: &Path) -> Result<(), String> {
-    fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
-    let layout = find_title_layout(r)?;
-    let exheader = r.read_exact_at(layout.exheader_offset, EXHEADER_SIZE, "ExHeader")?;
-    fs::write(out.join("exheader.bin"), &exheader)
-        .map_err(|e| format!("write exheader.bin: {e}"))?;
-    let raw_code = r.read_exact_at(layout.code_offset, layout.code_size as usize, "ExeFS .code")?;
-    let code = if layout.compressed_code {
-        decompress_exefs_code(&raw_code)?
-    } else {
-        raw_code
-    };
-    fs::write(out.join("code.bin"), &code).map_err(|e| format!("write code.bin: {e}"))?;
-    r.copy_region(layout.romfs_offset, layout.romfs_size, &out.join("romfs.bin"))?;
-
-    let ncch = r.read_exact_at(layout.partition_base, NCCH_HEADER_SIZE, "NCCH header")?;
-    let exefs_offset = layout.partition_base + u32_le(&ncch, 0x1A0) as u64 * MEDIA_UNIT;
-    let exefs_header = r.read_exact_at(exefs_offset, EXEFS_HEADER_SIZE, "ExeFS header")?;
-    let exefs_out = out.join("exefs");
-    fs::create_dir_all(&exefs_out).map_err(|e| format!("mkdir exefs: {e}"))?;
-    for idx in 0..10usize {
-        let entry = idx * 16;
-        let raw_name = &exefs_header[entry..entry + 8];
-        let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
-        let name = String::from_utf8_lossy(&raw_name[..nul]).into_owned();
-        let off = u32_le(&exefs_header, entry + 8) as u64;
-        let len = u32_le(&exefs_header, entry + 12) as u64;
-        if name.is_empty()
-            || len == 0
-            || name == ".code"
-            || name.contains('/')
-            || name.contains('\\')
-            || name == "."
-            || name == ".."
-        {
-            continue;
-        }
-        let abs = exefs_offset + 0x200 + off;
-        if abs + len > r.size {
-            return Err(format!("ExeFS section '{name}' extends past the end of the image"));
-        }
-        let sec = r.read_exact_at(abs, len as usize, &format!("ExeFS '{name}'"))?;
-        fs::write(exefs_out.join(&name), &sec)
-            .map_err(|e| format!("write exefs/{name}: {e}"))?;
-    }
-    Ok(())
-}
-
 pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, String> {
     if !dump.exists() {
         return Err(format!("no such file or folder: {}", dump.display()));
@@ -939,7 +891,7 @@ fn try_reuse_extraction(
     out: &Path,
     fp: &str,
     supported: Option<&[SupportedVersion]>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Vec<u8>, Vec<u8>, String)> {
     let stamp_path = out.join(".extract-stamp.rust");
     let stamp = fs::read_to_string(&stamp_path).ok()?;
     for req in ["code.bin", "exheader.bin", "romfs.bin", "exefs/icon", "icon.jpg", "title.txt"] {
@@ -958,14 +910,17 @@ fn try_reuse_extraction(
         Some(list) => verify_supported(list, s_code, s_exh, "", None, "").ok()?,
         None => "any-title".to_string(),
     };
-    if sha256_file(&out.join("code.bin")).ok()? != s_code {
+    let code_bytes = fs::read(out.join("code.bin")).ok()?;
+    let code_hash = sha256_hex(&code_bytes);
+    if code_hash != s_code {
         return None;
     }
-    if sha256_file(&out.join("exheader.bin")).ok()? != s_exh {
+    let exheader_bytes = fs::read(out.join("exheader.bin")).ok()?;
+    if sha256_hex(&exheader_bytes) != s_exh {
         return None;
     }
     let title = fs::read_to_string(out.join("title.txt")).ok()?;
-    Some((name, title))
+    Some((name, title, code_bytes, exheader_bytes, code_hash))
 }
 
 pub fn extract_dump(dump: &Path, out: &Path, supported_path: &Path) -> Result<(), String> {
@@ -1005,11 +960,74 @@ pub fn extract_dump_with_versions(
     Ok(())
 }
 
-pub fn extract_dump_with_versions_info(
+/// Staged dump preparation result so callers (like `switch_setup`) can overlap
+/// copying `romfs.bin` and encoding `icon.jpg` concurrently with AOT compilation.
+pub struct PreparedDump {
+    pub info: ExtractedDumpInfo,
+    pub code_bytes: Vec<u8>,
+    pub exheader_bytes: Vec<u8>,
+    pub code_hash: String,
+    pub pending: Option<PendingDumpFinish>,
+}
+
+pub struct PendingDumpFinish {
+    dump: std::path::PathBuf,
+    out: std::path::PathBuf,
+    romfs_source: RomfsCopySource,
+    fp: String,
+    code_hash: String,
+    exheader_hash: String,
+}
+
+enum RomfsCopySource {
+    DirCopy,
+    ImageWindow { abs_offset: u64, size: u64 },
+}
+
+impl PendingDumpFinish {
+    pub fn finish(self) -> Result<String, String> {
+        let copy_res: Result<(), String> = match self.romfs_source {
+            RomfsCopySource::DirCopy => fs::copy(self.dump.join("romfs.bin"), self.out.join("romfs.bin"))
+                .map(|_| ())
+                .map_err(|e| format!("copy romfs.bin: {e}")),
+            RomfsCopySource::ImageWindow { abs_offset, size } => (|| {
+                let mut f = File::open(&self.dump)
+                    .map_err(|e| format!("open {}: {e}", self.dump.display()))?;
+                let file_size = f.metadata().map_err(|e| format!("stat: {e}"))?.len();
+                let mut r = WindowReader {
+                    file: &mut f,
+                    base: 0,
+                    size: file_size,
+                };
+                r.copy_region(abs_offset, size, &self.out.join("romfs.bin"))
+            })(),
+        };
+        if let Err(e) = copy_res {
+            let _ = fs::remove_dir_all(&self.out);
+            return Err(e);
+        }
+        let title = match write_icon_and_title(&self.out) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&self.out);
+                return Err(e);
+            }
+        };
+        let stamp = format!("{}\n{}\n{}\n", self.fp, self.code_hash, self.exheader_hash);
+        let _ = fs::write(self.out.join(".extract-stamp.rust"), stamp.as_bytes());
+        Ok(title)
+    }
+}
+
+/// Phase 1 of dump extraction: extracts & verifies `exheader.bin`, `code.bin`,
+/// and `exefs/*` in memory before copying the large `romfs.bin`, returning both
+/// the verified buffers and a `PendingDumpFinish` handle to copy `romfs.bin` +
+/// encode `icon.jpg` (potentially concurrently with AOT compilation).
+pub fn prepare_dump_for_setup(
     dump: &Path,
     out: &Path,
     supported: Option<&[SupportedVersion]>,
-) -> Result<ExtractedDumpInfo, String> {
+) -> Result<PreparedDump, String> {
     if !dump.exists() {
         return Err(format!("no such file or folder: {}", dump.display()));
     }
@@ -1029,11 +1047,19 @@ pub fn extract_dump_with_versions_info(
     }
 
     let fp = dump_fingerprint_token(dump)?;
-    if let Some((name, title)) = try_reuse_extraction(out, &fp, supported) {
-        return Ok(ExtractedDumpInfo {
-            version_name: name,
-            title,
-            reused: true,
+    if let Some((name, title, code_bytes, exheader_bytes, code_hash)) =
+        try_reuse_extraction(out, &fp, supported)
+    {
+        return Ok(PreparedDump {
+            info: ExtractedDumpInfo {
+                version_name: name,
+                title,
+                reused: true,
+            },
+            code_bytes,
+            exheader_bytes,
+            code_hash,
+            pending: None,
         });
     }
 
@@ -1041,7 +1067,7 @@ pub fn extract_dump_with_versions_info(
         fs::remove_dir_all(out).map_err(|e| format!("remove {}: {e}", out.display()))?;
     }
 
-    let res: Result<(), String> = if dump.is_dir() {
+    let prep_res: Result<(Vec<u8>, Vec<u8>, Vec<u8>, RomfsCopySource), String> = if dump.is_dir() {
         (|| {
             for req in ["code.bin", "exheader.bin", "romfs.bin"] {
                 if !dump.join(req).is_file() {
@@ -1051,20 +1077,29 @@ pub fn extract_dump_with_versions_info(
             if !dump.join("exefs").is_dir() {
                 return Err(format!("{} has no exefs/ folder", dump.display()));
             }
+            let code_bytes = fs::read(dump.join("code.bin"))
+                .map_err(|e| format!("read code.bin: {e}"))?;
+            let exheader_bytes = fs::read(dump.join("exheader.bin"))
+                .map_err(|e| format!("read exheader.bin: {e}"))?;
             fs::create_dir_all(out.join("exefs")).map_err(|e| format!("mkdir out: {e}"))?;
-            for req in ["code.bin", "exheader.bin", "romfs.bin"] {
-                fs::copy(dump.join(req), out.join(req))
-                    .map_err(|e| format!("copy {req}: {e}"))?;
-            }
+            fs::write(out.join("code.bin"), &code_bytes)
+                .map_err(|e| format!("write code.bin: {e}"))?;
+            fs::write(out.join("exheader.bin"), &exheader_bytes)
+                .map_err(|e| format!("write exheader.bin: {e}"))?;
+            let mut icon_bytes = Vec::new();
             for ent in fs::read_dir(dump.join("exefs")).map_err(|e| format!("read exefs: {e}"))? {
                 let ent = ent.map_err(|e| format!("exefs ent: {e}"))?;
                 let p = ent.path();
                 if p.is_file() {
-                    fs::copy(&p, out.join("exefs").join(ent.file_name()))
+                    let data = fs::read(&p).map_err(|e| format!("read exefs file: {e}"))?;
+                    if ent.file_name() == "icon" {
+                        icon_bytes = data.clone();
+                    }
+                    fs::write(out.join("exefs").join(ent.file_name()), &data)
                         .map_err(|e| format!("copy exefs file: {e}"))?;
                 }
             }
-            Ok(())
+            Ok((code_bytes, exheader_bytes, icon_bytes, RomfsCopySource::DirCopy))
         })()
     } else {
         (|| {
@@ -1084,32 +1119,90 @@ pub fn extract_dump_with_versions_info(
                 base,
                 size,
             };
-            extract_from_window(&mut r, out).map_err(|e| {
+            let layout = find_title_layout(&mut r).map_err(|e| {
                 format!(
                     "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)",
                     dump.display()
                 )
-            })
+            })?;
+            let exheader_bytes = r.read_exact_at(layout.exheader_offset, EXHEADER_SIZE, "ExHeader")?;
+            let raw_code = r.read_exact_at(layout.code_offset, layout.code_size as usize, "ExeFS .code")?;
+            let code_bytes = if layout.compressed_code {
+                decompress_exefs_code(&raw_code)?
+            } else {
+                raw_code
+            };
+            fs::create_dir_all(out.join("exefs")).map_err(|e| format!("mkdir exefs: {e}"))?;
+            fs::write(out.join("exheader.bin"), &exheader_bytes)
+                .map_err(|e| format!("write exheader.bin: {e}"))?;
+            fs::write(out.join("code.bin"), &code_bytes)
+                .map_err(|e| format!("write code.bin: {e}"))?;
+
+            let ncch = r.read_exact_at(layout.partition_base, NCCH_HEADER_SIZE, "NCCH header")?;
+            let exefs_offset = layout.partition_base + u32_le(&ncch, 0x1A0) as u64 * MEDIA_UNIT;
+            let exefs_header = r.read_exact_at(exefs_offset, EXEFS_HEADER_SIZE, "ExeFS header")?;
+            let exefs_out = out.join("exefs");
+            let mut icon_bytes = Vec::new();
+            for idx in 0..10usize {
+                let entry = idx * 16;
+                let raw_name = &exefs_header[entry..entry + 8];
+                let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+                let name = String::from_utf8_lossy(&raw_name[..nul]).into_owned();
+                let off = u32_le(&exefs_header, entry + 8) as u64;
+                let len = u32_le(&exefs_header, entry + 12) as u64;
+                if name.is_empty()
+                    || len == 0
+                    || name == ".code"
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name == "."
+                    || name == ".."
+                {
+                    continue;
+                }
+                let abs = exefs_offset + 0x200 + off;
+                if abs + len > r.size {
+                    return Err(format!("ExeFS section '{name}' extends past the end of the image"));
+                }
+                let sec = r.read_exact_at(abs, len as usize, &format!("ExeFS '{name}'"))?;
+                if name == "icon" {
+                    icon_bytes = sec.clone();
+                }
+                fs::write(exefs_out.join(&name), &sec)
+                    .map_err(|e| format!("write exefs/{name}: {e}"))?;
+            }
+            Ok((
+                code_bytes,
+                exheader_bytes,
+                icon_bytes,
+                RomfsCopySource::ImageWindow {
+                    abs_offset: base + layout.romfs_offset,
+                    size: layout.romfs_size,
+                },
+            ))
         })()
     };
 
-    if let Err(e) = res {
-        let _ = fs::remove_dir_all(out);
-        return Err(e);
-    }
+    let (code_bytes, exheader_bytes, icon_bytes, romfs_source) = match prep_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(out);
+            return Err(e);
+        }
+    };
 
-    let code_hash = sha256_file(&out.join("code.bin"))?;
-    let exheader_hash = sha256_file(&out.join("exheader.bin"))?;
-    let icon = fs::read(out.join("exefs").join("icon")).unwrap_or_default();
-    let regions = release_regions_from_smdh(&icon);
+    let code_hash = sha256_hex(&code_bytes);
+    let exheader_hash = sha256_hex(&exheader_bytes);
+    let regions = release_regions_from_smdh(&icon_bytes);
+    let title = dump_title_from_smdh(&icon_bytes);
     let name = match supported {
         Some(list) => match verify_supported(
             list,
             &code_hash,
             &exheader_hash,
             &regions,
-            fs::read(out.join("exheader.bin")).ok().as_deref().and_then(program_id_from_exheader),
-            &dump_title_from_smdh(&icon),
+            program_id_from_exheader(&exheader_bytes),
+            &title,
         ) {
             Ok(n) => n,
             Err(e) => {
@@ -1125,20 +1218,37 @@ pub fn extract_dump_with_versions_info(
             }
         }
     };
-    let title = match write_icon_and_title(out) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = fs::remove_dir_all(out);
-            return Err(e);
-        }
-    };
-    let stamp = format!("{fp}\n{code_hash}\n{exheader_hash}\n");
-    let _ = fs::write(out.join(".extract-stamp.rust"), stamp.as_bytes());
-    Ok(ExtractedDumpInfo {
-        version_name: name,
-        title,
-        reused: false,
+
+    Ok(PreparedDump {
+        info: ExtractedDumpInfo {
+            version_name: name,
+            title,
+            reused: false,
+        },
+        code_bytes,
+        exheader_bytes,
+        code_hash: code_hash.clone(),
+        pending: Some(PendingDumpFinish {
+            dump: dump.to_path_buf(),
+            out: out.to_path_buf(),
+            romfs_source,
+            fp,
+            code_hash,
+            exheader_hash,
+        }),
     })
+}
+
+pub fn extract_dump_with_versions_info(
+    dump: &Path,
+    out: &Path,
+    supported: Option<&[SupportedVersion]>,
+) -> Result<ExtractedDumpInfo, String> {
+    let mut prepared = prepare_dump_for_setup(dump, out, supported)?;
+    if let Some(pending) = prepared.pending.take() {
+        prepared.info.title = pending.finish()?;
+    }
+    Ok(prepared.info)
 }
 
 #[cfg(test)]

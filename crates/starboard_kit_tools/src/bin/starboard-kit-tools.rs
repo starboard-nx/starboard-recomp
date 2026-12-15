@@ -257,6 +257,8 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let mut allow_any = false;
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
+    let mut shader_pack_tool: Option<PathBuf> = None;
+    let mut skip_shaders = false;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -277,6 +279,8 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
+            "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
+            "--skip-shaders" => skip_shaders = true,
             "--version" => version_override = Some(next(&mut i, a)?),
             "--jobs" | "-j" => {
                 jobs = next(&mut i, a)?
@@ -305,6 +309,9 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
         nro_path = switch_setup::find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
     }
+    if !skip_shaders && shader_pack_tool.is_none() {
+        shader_pack_tool = starboard_kit_tools::shader_pack::find_shader_pack_tool(exe_dir.as_deref(), &cwd);
+    }
     let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
     let summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
         dump_path,
@@ -316,6 +323,8 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         jobs,
         sample_profile,
         version_override,
+        shader_pack_tool,
+        skip_shaders,
     })?;
     println!(
         "setup-switch complete in {:.2}s ({} functions, {:.1} MB plugin -> {})",
