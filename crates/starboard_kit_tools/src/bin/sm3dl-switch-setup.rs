@@ -14,9 +14,9 @@ use std::process;
 
 use starboard_kit_tools::shader_pack::find_shader_pack_tool;
 use starboard_kit_tools::switch_setup::{
-    default_out_sd_root, find_default_nro_named, locate_dump, no_dump_found_message_for_tool,
-    resolve_game_config, run_switch_setup, setup_tool_name, wait_before_console_closes,
-    SwitchSetupOptions,
+    default_out_sd_root, find_default_nro_named, locate_dump,
+    no_dump_found_message_for_tool_in_dirs, resolve_game_config, run_switch_setup,
+    setup_tool_name, wait_before_console_closes, SwitchSetupOptions,
 };
 use starboard_kit_tools::ui::{format_count, init_terminal, Theme};
 
@@ -130,6 +130,9 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
                 jobs = next(&mut i, a)?
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --jobs: {e}"))?;
+                if jobs == 0 {
+                    return Err("--jobs must be at least 1".to_string());
+                }
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other} (run with --help)"));
@@ -147,8 +150,9 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     let (_, tool_name, _) = resolve_tool_identity(game_config_path.as_ref());
     let (dump_path, dump_next_to_tool) = match dump_path {
         Some(p) => (p, false),
-        None => locate_dump(&cwd, exe_dir.as_deref())?
-            .ok_or_else(|| no_dump_found_message_for_tool(exe_dir.as_deref(), &tool_name))?,
+        None => locate_dump(&cwd, exe_dir.as_deref())?.ok_or_else(|| {
+            no_dump_found_message_for_tool_in_dirs(Some(&cwd), exe_dir.as_deref(), &tool_name)
+        })?,
     };
 
     if nro_path.is_none() {

@@ -334,32 +334,59 @@ pub fn patch_nro_aset_icon_file(nro_path: &Path, icon_path: &Path) -> Result<boo
     Ok(true)
 }
 
-/// Auto-detect a single decrypted 3DS dump file (`.3ds`/`.cci`/`.cia`/`.cxi`) in `dir`.
+/// Whether `dir` looks like an extracted 3DS dump folder (`code.bin`,
+/// `exheader.bin`, `romfs.bin`, and `exefs/icon`).
+pub fn is_extracted_dump_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.join("code.bin").is_file()
+        && dir.join("exheader.bin").is_file()
+        && dir.join("romfs.bin").is_file()
+        && dir.join("exefs").join("icon").is_file()
+}
+
+/// Auto-detect a single decrypted 3DS dump file (`.3ds`/`.cci`/`.cia`/`.cxi`)
+/// or extracted dump folder in `dir`. Ignores macOS AppleDouble (`._*`) files.
 pub fn find_single_dump_in_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
     let mut matches = Vec::new();
     let entries = fs::read_dir(dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?;
     for ent in entries.flatten() {
-        let p = ent.path();
-        if !p.is_file() {
+        let fname = ent.file_name();
+        let fname_lossy = fname.to_string_lossy();
+        if fname_lossy.starts_with("._") {
             continue;
         }
-        let ext = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(ext.as_str(), "3ds" | "cci" | "cia" | "cxi") {
-            matches.push(p);
+        let p = ent.path();
+        if p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "3ds" | "cci" | "cia" | "cxi") {
+                matches.push(p);
+            }
+        } else if p.is_dir() && !fname_lossy.starts_with('.') {
+            let lower = fname_lossy.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "sd" | "tools" | "licenses") && is_extracted_dump_dir(&p) {
+                matches.push(p);
+            }
         }
     }
     matches.sort();
     match matches.len() {
         0 => Ok(None),
         1 => Ok(Some(matches.remove(0))),
-        n => Err(format!(
-            "found {n} dump files in {}; pass the dump path explicitly",
-            dir.display()
-        )),
+        n => {
+            let names: Vec<String> = matches
+                .iter()
+                .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+                .collect();
+            Err(format!(
+                "found {n} dumps in {} ({}); pass the dump path explicitly",
+                dir.display(),
+                names.join(", ")
+            ))
+        }
     }
 }
 
@@ -377,7 +404,52 @@ pub fn locate_dump(cwd: &Path, exe_dir: Option<&Path>) -> Result<Option<(PathBuf
     if dir == cwd {
         return Ok(None);
     }
-    Ok(find_single_dump_in_dir(dir).ok().flatten().map(|found| (found, true)))
+    match find_single_dump_in_dir(dir) {
+        Ok(Some(found)) => Ok(Some((found, true))),
+        Ok(None) => Ok(None),
+        // Surface multi-dump conflicts in exe_dir instead of masking them as "no dump found";
+        // ignore read errors on restricted system directories.
+        Err(e) if e.starts_with("found ") => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+fn looks_like_release_bundle_zip(fname_lower: &str) -> bool {
+    fname_lower.ends_with(".zip")
+        && fname_lower.contains("-switch-")
+        && (fname_lower.contains("-windows-")
+            || fname_lower.contains("-macos-")
+            || fname_lower.contains("-linux-"))
+}
+
+fn find_unextracted_archive_in_dir(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut archives = Vec::new();
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let fname_str = fname.to_string_lossy();
+        if fname_str.starts_with("._") || fname_str.starts_with('.') {
+            continue;
+        }
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let lower = fname_str.to_ascii_lowercase();
+        if looks_like_release_bundle_zip(&lower) {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "zip" | "7z" | "rar") {
+            archives.push(fname_str.into_owned());
+        }
+    }
+    archives.sort();
+    archives.into_iter().next()
 }
 
 /// Whether `dir` is a folder that an archive program unpacks a single file to
@@ -411,8 +483,13 @@ pub fn setup_tool_name(slug: &str) -> String {
     }
 }
 
-/// The error when no dump was named and none was found, naming `tool_name`.
-pub fn no_dump_found_message_for_tool(exe_dir: Option<&Path>, tool_name: &str) -> String {
+/// The error when no dump was named and none was found, naming `tool_name` and
+/// optionally checking `cwd` / `exe_dir` for unextracted `.zip`/`.7z`/`.rar` files.
+pub fn no_dump_found_message_for_tool_in_dirs(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    tool_name: &str,
+) -> String {
     let tool = if tool_name.trim().is_empty() {
         "sm3dl-switch-setup"
     } else {
@@ -427,11 +504,25 @@ pub fn no_dump_found_message_for_tool(exe_dir: Option<&Path>, tool_name: &str) -
             dir.display()
         );
     }
+    let archive_hint = cwd
+        .and_then(find_unextracted_archive_in_dir)
+        .or_else(|| exe_dir.and_then(find_unextracted_archive_in_dir))
+        .map(|name| {
+            format!(
+                "\nFound archive '{name}': extract your decrypted .3ds / .cci / .cia / .cxi dump from it first."
+            )
+        })
+        .unwrap_or_default();
     format!(
         "no game dump supplied or found in the current folder.\n\
-         Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
-         \x20 {tool} <path-to-your-dump.3ds>"
+         Pass your decrypted .3ds / .cci / .cia / .cxi file (or extracted dump folder):\n\
+         \x20 {tool} <path-to-your-dump.3ds>{archive_hint}"
     )
+}
+
+/// The error when no dump was named and none was found, naming `tool_name`.
+pub fn no_dump_found_message_for_tool(exe_dir: Option<&Path>, tool_name: &str) -> String {
+    no_dump_found_message_for_tool_in_dirs(None, exe_dir, tool_name)
 }
 
 /// The error when no dump was named and none was found.
@@ -1251,5 +1342,79 @@ mod tests {
         let mut bad_magic = valid_nro.clone();
         bad_magic[0x10] = b'X';
         assert!(patch_nro_aset_icon(&bad_magic, &valid_icon).is_err());
+    }
+
+    #[test]
+    fn appledouble_metadata_files_are_ignored_during_dump_detection() {
+        let root = std::env::temp_dir().join(format!("sm3dl-setup-appledouble-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join("game.3ds"), b"x").unwrap();
+        fs::write(root.join("._game.3ds"), b"appledouble").unwrap();
+        fs::write(root.join("._other.cia"), b"appledouble").unwrap();
+
+        let found = find_single_dump_in_dir(&root).unwrap().unwrap();
+        assert_eq!(found, root.join("game.3ds"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracted_dump_folder_is_auto_detected() {
+        let root = std::env::temp_dir().join(format!("sm3dl-setup-extdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dump_dir = root.join("my_dump");
+        fs::create_dir_all(dump_dir.join("exefs")).unwrap();
+        fs::write(dump_dir.join("code.bin"), b"c").unwrap();
+        fs::write(dump_dir.join("exheader.bin"), b"e").unwrap();
+        fs::write(dump_dir.join("romfs.bin"), b"r").unwrap();
+        fs::write(dump_dir.join("exefs").join("icon"), b"i").unwrap();
+
+        // Unrelated `sd` folder is ignored even if it has files.
+        fs::create_dir_all(root.join("sd")).unwrap();
+
+        let found = find_single_dump_in_dir(&root).unwrap().unwrap();
+        assert_eq!(found, dump_dir);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multiple_dumps_next_to_program_surface_conflict_error() {
+        let root = std::env::temp_dir().join(format!("sm3dl-setup-multi-exe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cwd = root.join("home");
+        let exe = root.join("tool");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&exe).unwrap();
+
+        fs::write(exe.join("a.3ds"), b"a").unwrap();
+        fs::write(exe.join("b.cia"), b"b").unwrap();
+
+        let err = locate_dump(&cwd, Some(&exe)).unwrap_err();
+        assert!(err.contains("found 2 dumps"), "{err}");
+        assert!(err.contains("a.3ds") && err.contains("b.cia"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unextracted_rom_archive_triggers_hint_but_release_zip_does_not() {
+        let root = std::env::temp_dir().join(format!("sm3dl-setup-archhint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // A downloaded Starboard release zip in the same folder should not trigger a false hint.
+        fs::write(root.join("sm3dl-switch-0.1.3-windows-x64.zip"), b"zip").unwrap();
+        let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
+        assert!(!msg.contains("Found archive"), "{msg}");
+
+        // An unextracted game archive should produce a clear hint.
+        fs::write(root.join("MyGame.7z"), b"7z").unwrap();
+        let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
+        assert!(msg.contains("Found archive 'MyGame.7z'"), "{msg}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
