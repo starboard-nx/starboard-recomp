@@ -312,6 +312,7 @@ struct WalkScratch {
     block_starts: Vec<bool>,
     queued: Vec<bool>,
     stack: Vec<usize>,
+    lr_check_slots: Vec<usize>,
     explicit_lr_returns: HashMap<u32, u32>,
 }
 
@@ -324,6 +325,7 @@ impl WalkScratch {
             block_starts: vec![false; n],
             queued: vec![false; n],
             stack: Vec::with_capacity(4096),
+            lr_check_slots: Vec::with_capacity(256),
             explicit_lr_returns: HashMap::new(),
         }
     }
@@ -335,6 +337,7 @@ impl WalkScratch {
         self.block_starts.fill(false);
         self.queued.fill(false);
         self.stack.clear();
+        self.lr_check_slots.clear();
         self.explicit_lr_returns.clear();
     }
 
@@ -363,15 +366,20 @@ fn walk_cfg_into(
     dyn_entries: &[u32],
     literal_data: &[bool],
     ws: &mut WalkScratch,
-) {
+    reset_first: bool,
+) -> bool {
     let n = img.num_slots;
-    ws.reset();
+    if reset_first {
+        ws.reset();
+    }
+    let mut grew_reach = false;
     let reachable = &mut ws.reachable;
     let unknown_stops = &mut ws.unknown_stops;
     let control_targets = &mut ws.control_targets;
     let block_starts = &mut ws.block_starts;
     let queued = &mut ws.queued;
     let stack = &mut ws.stack;
+    let lr_check_slots = &mut ws.lr_check_slots;
     let explicit_lr_returns = &mut ws.explicit_lr_returns;
     let walk_op = &emb.walk_op;
     let has_lr_prev16 = &emb.has_lr_write_prev16;
@@ -382,7 +390,7 @@ fn walk_cfg_into(
             if !control_targets[s] {
                 control_targets[s] = true;
                 block_starts[s] = true;
-                if !queued[s] {
+                if !queued[s] && !reachable[s] && !unknown_stops[s] {
                     queued[s] = true;
                     stack.push(s);
                 }
@@ -396,7 +404,6 @@ fn walk_cfg_into(
         mark_ctrl: bool,
         literal_data: &[bool],
         reachable: &[bool],
-        unknown_stops: &[bool],
         control_targets: &mut [bool],
         block_starts: &mut [bool],
         queued: &mut [bool],
@@ -407,7 +414,7 @@ fn walk_cfg_into(
         }
         if !literal_data[ts] {
             block_starts[ts] = true;
-            if !queued[ts] && !reachable[ts] && !unknown_stops[ts] {
+            if !queued[ts] && !reachable[ts] {
                 queued[ts] = true;
                 stack.push(ts);
             }
@@ -419,7 +426,6 @@ fn walk_cfg_into(
                           img: &CodeImage,
                           literal_data: &[bool],
                           reachable: &[bool],
-                          unknown_stops: &[bool],
                           control_targets: &mut [bool],
                           block_starts: &mut [bool],
                           queued: &mut [bool],
@@ -430,7 +436,6 @@ fn walk_cfg_into(
                 mark_ctrl,
                 literal_data,
                 reachable,
-                unknown_stops,
                 control_targets,
                 block_starts,
                 queued,
@@ -441,12 +446,13 @@ fn walk_cfg_into(
 
     while let Some(mut slot) = stack.pop() {
         while slot < n {
-            if reachable[slot] || unknown_stops[slot] || literal_data[slot] {
+            if reachable[slot] || literal_data[slot] {
                 break;
             }
             let op = walk_op[slot];
             if op == WALK_LINEAR {
                 reachable[slot] = true;
+                grew_reach = true;
                 slot += 1;
                 continue;
             }
@@ -455,6 +461,7 @@ fn walk_cfg_into(
                 break;
             }
             reachable[slot] = true;
+            grew_reach = true;
             if op == WALK_BRANCH_UNCOND || op == WALK_BRANCH_COND {
                 let raw = words[slot];
                 let imm24 = (raw & 0x00FF_FFFF) as i32;
@@ -466,7 +473,6 @@ fn walk_cfg_into(
                         true,
                         literal_data,
                         reachable,
-                        unknown_stops,
                         control_targets,
                         block_starts,
                         queued,
@@ -494,7 +500,6 @@ fn walk_cfg_into(
                         true,
                         literal_data,
                         reachable,
-                        unknown_stops,
                         control_targets,
                         block_starts,
                         queued,
@@ -521,6 +526,7 @@ fn walk_cfg_into(
                 InsnKind::DataProcessing => {
                     if item.rd == 15 || (item.raw >= 0xF000_0000 && item.stops_linear) {
                         if has_lr_prev16[slot] {
+                            lr_check_slots.push(slot);
                             if let Some(ret) =
                                 static_return_address_before(img, None, literal_data, pc)
                             {
@@ -532,7 +538,6 @@ fn walk_cfg_into(
                                             false,
                                             literal_data,
                                             reachable,
-                                            unknown_stops,
                                             control_targets,
                                             block_starts,
                                             queued,
@@ -556,6 +561,7 @@ fn walk_cfg_into(
                         || (item.raw >= 0xF000_0000 && item.stops_linear)
                     {
                         if has_lr_prev16[slot] {
+                            lr_check_slots.push(slot);
                             if let Some(ret) =
                                 static_return_address_before(img, None, literal_data, pc)
                             {
@@ -567,7 +573,6 @@ fn walk_cfg_into(
                                             false,
                                             literal_data,
                                             reachable,
-                                            unknown_stops,
                                             control_targets,
                                             block_starts,
                                             queued,
@@ -592,6 +597,7 @@ fn walk_cfg_into(
                 InsnKind::Branch => {
                     let target = item.branch_target(pc);
                     if has_lr_prev16[slot] {
+                        lr_check_slots.push(slot);
                         if let Some(ret) = static_return_address_before(img, None, literal_data, pc)
                         {
                             if Some(ret) != target {
@@ -603,7 +609,6 @@ fn walk_cfg_into(
                                             false,
                                             literal_data,
                                             reachable,
-                                            unknown_stops,
                                             control_targets,
                                             block_starts,
                                             queued,
@@ -622,7 +627,6 @@ fn walk_cfg_into(
                                 img,
                                 literal_data,
                                 reachable,
-                                unknown_stops,
                                 control_targets,
                                 block_starts,
                                 queued,
@@ -646,7 +650,6 @@ fn walk_cfg_into(
                                 img,
                                 literal_data,
                                 reachable,
-                                unknown_stops,
                                 control_targets,
                                 block_starts,
                                 queued,
@@ -664,7 +667,6 @@ fn walk_cfg_into(
                                 img,
                                 literal_data,
                                 reachable,
-                                unknown_stops,
                                 control_targets,
                                 block_starts,
                                 queued,
@@ -683,6 +685,7 @@ fn walk_cfg_into(
                 InsnKind::IndirectBranch => {
                     let is_reg_call = item.is_register_call();
                     if !is_reg_call && has_lr_prev16[slot] {
+                        lr_check_slots.push(slot);
                         if let Some(ret) = static_return_address_before(img, None, literal_data, pc)
                         {
                             if let Some(rs) = img.pc_to_slot(ret) {
@@ -693,7 +696,6 @@ fn walk_cfg_into(
                                         false,
                                         literal_data,
                                         reachable,
-                                        unknown_stops,
                                         control_targets,
                                         block_starts,
                                         queued,
@@ -724,6 +726,7 @@ fn walk_cfg_into(
                 _ => {
                     if item.stops_linear {
                         if has_lr_prev16[slot] {
+                            lr_check_slots.push(slot);
                             if let Some(ret) =
                                 static_return_address_before(img, None, literal_data, pc)
                             {
@@ -735,7 +738,6 @@ fn walk_cfg_into(
                                             false,
                                             literal_data,
                                             reachable,
-                                            unknown_stops,
                                             control_targets,
                                             block_starts,
                                             queued,
@@ -758,6 +760,7 @@ fn walk_cfg_into(
             }
         }
     }
+    grew_reach
 }
 
 #[inline]
@@ -1984,9 +1987,12 @@ fn fixed_point_flow(
     let mut literal_data = vec![false; n];
     let mut dyn_mask = vec![false; n];
     let mut dyn_list: Vec<u32> = Vec::with_capacity(256);
-    let mut last_lits: Option<Vec<bool>> = None;
     let mut last_reach: Option<Vec<bool>> = None;
     let mut last_dyn_len: Option<usize> = None;
+    let mut prev_iter_dyn_stable = false;
+    // Exact cycle history for rare period >= 3 oscillations once `dyn_list` stabilizes (`iter >= 5`).
+    let mut cycle_start_iter: usize = 0;
+    let mut cycle_hist: Vec<Vec<bool>> = Vec::new();
     let mut targets = vec![false; n];
     let mut new_lits = vec![false; n];
     let mut lit_src_kind: Option<Vec<u8>> = if need_src_kinds {
@@ -1995,9 +2001,46 @@ fn fixed_point_flow(
         None
     };
     let mut ws = WalkScratch::new(n);
+    let mut continue_from_dyn: Option<usize> = None;
+
+    let finish_with_lits = |chosen: Vec<bool>,
+                            already_walked: bool,
+                            ws: &mut WalkScratch,
+                            targets: &mut [bool],
+                            lit_src_kind: &mut Option<Vec<u8>>,
+                            dyn_mask: &mut [bool],
+                            dyn_list: &mut Vec<u32>| {
+        if !already_walked {
+            walk_cfg_into(img, emb, stable_entries, dyn_list, &chosen, ws, true);
+            if lit_src_kind.is_some() {
+                literal_targets_fast(
+                    img,
+                    emb,
+                    &ws.reachable,
+                    targets,
+                    lit_src_kind.as_deref_mut(),
+                    dyn_mask,
+                    dyn_list,
+                );
+            }
+        }
+        chosen
+    };
 
     for iter in 1..=32usize {
-        walk_cfg_into(img, emb, stable_entries, &dyn_list, &literal_data, &mut ws);
+        let grew_reach = if let Some(prev_len) = continue_from_dyn {
+            walk_cfg_into(
+                img,
+                emb,
+                &[],
+                &dyn_list[prev_len..],
+                &literal_data,
+                &mut ws,
+                false,
+            )
+        } else {
+            walk_cfg_into(img, emb, stable_entries, &dyn_list, &literal_data, &mut ws, true)
+        };
         let prev_dyn_len = dyn_list.len();
         literal_targets_fast(
             img,
@@ -2010,53 +2053,172 @@ fn fixed_point_flow(
         );
         let new_dyn_len = dyn_list.len();
 
+        // Compute `new_lits` in a single pass. In the common case (`targets[i] == false` and
+        // `literal_data[i] == false`, >95% of slots), we skip reading `control_targets`,
+        // `dyn_mask`, `reachable`, and `unknown_stops`.
+        let mut matches_cur_in = true;
+        let mut matches_prev_in = iter >= 2;
+        let mut any_lit_removed = false;
+        let mut any_lit_hit_walked = false;
         for i in 0..n {
-            new_lits[i] = targets[i] && !ws.control_targets[i] && !dyn_mask[i];
+            let old = literal_data[i];
+            let v = targets[i] && !ws.control_targets[i] && !dyn_mask[i];
+            if v != old {
+                matches_cur_in = false;
+                if old {
+                    any_lit_removed = true;
+                } else if ws.reachable[i] || ws.unknown_stops[i] {
+                    any_lit_hit_walked = true;
+                }
+            }
+            if new_lits[i] != v {
+                matches_prev_in = false;
+                new_lits[i] = v;
+            }
         }
 
-        let same_as_last = last_dyn_len == Some(new_dyn_len)
-            && last_lits.as_deref() == Some(new_lits.as_slice())
-            && last_reach.as_deref() == Some(ws.reachable.as_slice());
+        let dyn_stable = new_dyn_len == prev_dyn_len;
+        let reach_same = if continue_from_dyn.is_some() {
+            !grew_reach
+        } else {
+            last_reach.as_deref() == Some(ws.reachable.as_slice())
+        };
+        let same_as_last = last_dyn_len == Some(new_dyn_len) && matches_cur_in && reach_same;
         if same_as_last {
             return (ws.into_result(), new_lits, lit_src_kind, iter);
         }
-        if new_dyn_len == prev_dyn_len && new_lits == literal_data {
+        if dyn_stable && matches_cur_in {
             return (ws.into_result(), new_lits, lit_src_kind, iter + 1);
         }
+
+        // Check whether the next iteration can continue incrementally from the existing walk
+        // instead of resetting and re-walking all reached code from scratch.
+        let can_continue_walk = !any_lit_removed
+            && !any_lit_hit_walked
+            && ws.lr_check_slots.iter().all(|&s| {
+                let lo = s.saturating_sub(16);
+                (lo..s).all(|k| new_lits[k] == literal_data[k])
+            });
+
+        // If the walk can continue incrementally and zero new dynamic entries were added, the
+        // next iteration's walk would touch zero new slots, leaving `reachable`, `targets`,
+        // `dyn_list`, and `new_lits` identical and immediately terminating via `same_as_last` at
+        // `iter + 1`.
+        if iter < 32 && can_continue_walk && dyn_stable {
+            return (ws.into_result(), new_lits, lit_src_kind, iter + 1);
+        }
+
+        // Exact period-2 oscillation detection: `L_{iter-2} -> L_{iter-1} -> L_{iter-2}` with
+        // `dyn_list` unchanged across both steps. Because `walk_cfg_into` and `literal_targets_fast`
+        // are deterministic functions of `(literal_data, dyn_list)`, iterations `iter..=32` would
+        // simply alternate between `literal_data` (`B`) and `new_lits` (`A`), so we can select the
+        // exact `iter == 32` winner immediately without spinning the remaining iterations.
+        if iter < 32 && prev_iter_dyn_stable && dyn_stable && matches_prev_in {
+            let marks = |l: &[bool]| l.iter().filter(|&&b| b).count();
+            let marks_a = marks(&new_lits);
+            let marks_b = marks(&literal_data);
+            let pick_a = if (32 - iter) % 2 == 0 {
+                marks_a < marks_b
+            } else {
+                marks_a <= marks_b
+            };
+            let lits = if pick_a {
+                finish_with_lits(
+                    new_lits,
+                    false,
+                    &mut ws,
+                    &mut targets,
+                    &mut lit_src_kind,
+                    &mut dyn_mask,
+                    &mut dyn_list,
+                )
+            } else {
+                finish_with_lits(
+                    literal_data,
+                    true,
+                    &mut ws,
+                    &mut targets,
+                    &mut lit_src_kind,
+                    &mut dyn_mask,
+                    &mut dyn_list,
+                )
+            };
+            return (ws.into_result(), lits, lit_src_kind, 32);
+        }
+
+        // Exact general period-p cycle detection once `dyn_list` stabilizes (`iter >= 5`).
+        if iter < 32 && iter >= 5 {
+            if !dyn_stable {
+                cycle_hist.clear();
+            } else {
+                if cycle_hist.is_empty() {
+                    cycle_start_iter = iter;
+                }
+                cycle_hist.push(literal_data.clone());
+                if let Some(pos) = cycle_hist.iter().position(|h| h.as_slice() == new_lits.as_slice())
+                {
+                    let s = cycle_start_iter + pos;
+                    let cycle = &cycle_hist[pos..];
+                    let p = cycle.len();
+                    let idx_x = (32 - s) % p;
+                    let idx_y = (33 - s) % p;
+                    let marks = |l: &[bool]| l.iter().filter(|&&b| b).count();
+                    let win_idx = if marks(&cycle[idx_y]) < marks(&cycle[idx_x]) {
+                        idx_y
+                    } else {
+                        idx_x
+                    };
+                    let already_walked = win_idx == p - 1;
+                    let chosen = if already_walked {
+                        literal_data
+                    } else {
+                        cycle[win_idx].clone()
+                    };
+                    let lits = finish_with_lits(
+                        chosen,
+                        already_walked,
+                        &mut ws,
+                        &mut targets,
+                        &mut lit_src_kind,
+                        &mut dyn_mask,
+                        &mut dyn_list,
+                    );
+                    return (ws.into_result(), lits, lit_src_kind, 32);
+                }
+            }
+        }
+
         if iter == 32 {
             // No fixed point: literal marks hide the code that refers to them, which drops the
             // marks (a load that reads its own function's code does this). Keep the walk with
             // fewer marks, so code stays code; a load from an unmarked word is an ordinary load.
             let marks = |l: &[bool]| l.iter().filter(|&&b| b).count();
             let lits = if marks(&new_lits) < marks(&literal_data) {
-                walk_cfg_into(img, emb, stable_entries, &dyn_list, &new_lits, &mut ws);
-                if lit_src_kind.is_some() {
-                    literal_targets_fast(
-                        img,
-                        emb,
-                        &ws.reachable,
-                        &mut targets,
-                        lit_src_kind.as_deref_mut(),
-                        &mut dyn_mask,
-                        &mut dyn_list,
-                    );
-                }
-                new_lits
+                finish_with_lits(
+                    new_lits,
+                    false,
+                    &mut ws,
+                    &mut targets,
+                    &mut lit_src_kind,
+                    &mut dyn_mask,
+                    &mut dyn_list,
+                )
             } else {
                 literal_data
             };
             return (ws.into_result(), lits, lit_src_kind, iter);
         }
-        if let Some(ref mut ll) = last_lits {
-            ll.copy_from_slice(&new_lits);
+        if can_continue_walk {
+            continue_from_dyn = Some(prev_dyn_len);
         } else {
-            last_lits = Some(new_lits.clone());
+            continue_from_dyn = None;
+            if let Some(ref mut lr) = last_reach {
+                lr.copy_from_slice(&ws.reachable);
+            } else {
+                last_reach = Some(ws.reachable.clone());
+            }
         }
-        if let Some(ref mut lr) = last_reach {
-            lr.copy_from_slice(&ws.reachable);
-        } else {
-            last_reach = Some(ws.reachable.clone());
-        }
+        prev_iter_dyn_stable = dyn_stable;
         last_dyn_len = Some(new_dyn_len);
         std::mem::swap(&mut literal_data, &mut new_lits);
     }
