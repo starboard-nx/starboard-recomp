@@ -29,7 +29,8 @@ use starboard_arm32_to_a64::shard::{
     compile_program_to_dir, compile_program_to_switch_plugin, CompileOptions,
 };
 use starboard_ctr_discover::{
-    discover_program, parse_exheader_segments, render_closed_selection_json, render_inventory_csv,
+    discover_program, discover_program_fast, parse_exheader_segments, render_closed_selection_json,
+    render_inventory_csv,
     render_program_manifest_json,
 };
 
@@ -274,7 +275,11 @@ fn run() -> Result<(), String> {
                 fs::read(ep).map_err(|e| format!("read exheader {}: {e}", ep.display()))?;
             let segs = parse_exheader_segments(&ex_bytes)?;
             opts.code_base = explicit_code_base.unwrap_or(segs.text.address);
-            let (disc, _) = discover_program(&code_bytes, &ex_bytes, &profile)?;
+            let (disc, _) = if write_program_dir.is_some() {
+                discover_program(&code_bytes, &ex_bytes, &profile)?
+            } else {
+                discover_program_fast(&code_bytes, &ex_bytes, &profile)?
+            };
 
             let prog_sha = if let Some(ref wdir) = write_program_dir {
                 fs::create_dir_all(wdir)

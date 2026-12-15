@@ -5,10 +5,13 @@ pub mod flow;
 pub mod json_out;
 
 pub use discover::{
-    discover_program, parse_exheader_segments, thumb_interworking_report, AotBlock, AotEdge, AotFunction,
-    AotProgram, CodeSegments, ThumbInterworkingReport,
+    discover_program, discover_program_fast, discover_program_with_options,
+    parse_exheader_segments, thumb_interworking_report, AotBlock, AotEdge, AotFunction, AotProgram,
+    CodeSegments, DiscoverOptions, ThumbInterworkingReport,
 };
-pub use json_out::{render_closed_selection_json, render_inventory_csv, render_program_manifest_json};
+pub use json_out::{
+    render_closed_selection_json, render_inventory_csv, render_program_manifest_json,
+};
 
 #[cfg(test)]
 mod tests {
@@ -76,23 +79,39 @@ mod tests {
         put(0x30, 0xEA00_000A); // b 0x100060 (tail call)
         put(0x34, 0xE1A0_0000); // nop padding
         put(0x38, 0x1234_5678); // literal data word
-        // 0x100040: RVCT-style helper with conditional cp15 CDP (0x3EFFFFED) + BL to 0x100060
+                                // 0x100040: RVCT-style helper with conditional cp15 CDP (0x3EFFFFED) + BL to 0x100060
         put(0x40, 0xE92D_4010); // push {r4, lr}
         put(0x44, 0x3EFF_FFED); // cdplo p15, #0xf, c15, c15, c13, #7
         put(0x48, 0xEB00_0004); // bl 0x100060
         put(0x4C, 0xE8BD_8010); // pop {r4, pc}
-        // 0x100060: tail-called leaf
+                                // 0x100060: tail-called leaf
         put(0x60, 0xE080_0001); // add r0, r0, r1
         put(0x64, 0xE12F_FF1E); // bx lr
 
         let ex = make_exheader(base, 0x68, base + 0x1000, 0);
         let (prog, _) = discover_program(&code, &ex, "ctr_synth").unwrap();
         let entries: Vec<u32> = prog.functions.iter().map(|f| f.entry).collect();
-        assert!(entries.contains(&0x0010_0000), "missing entry: {entries:x?}");
-        assert!(entries.contains(&0x0010_0040), "missing cdp helper: {entries:x?}");
-        assert!(entries.contains(&0x0010_0060), "missing tail callee: {entries:x?}");
-        let cdp_fn = prog.functions.iter().find(|f| f.entry == 0x0010_0040).unwrap();
-        assert!(cdp_fn.closed_static_cfg, "0x3EFFFFED must keep closed_static_cfg=true");
+        assert!(
+            entries.contains(&0x0010_0000),
+            "missing entry: {entries:x?}"
+        );
+        assert!(
+            entries.contains(&0x0010_0040),
+            "missing cdp helper: {entries:x?}"
+        );
+        assert!(
+            entries.contains(&0x0010_0060),
+            "missing tail callee: {entries:x?}"
+        );
+        let cdp_fn = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_0040)
+            .unwrap();
+        assert!(
+            cdp_fn.closed_static_cfg,
+            "0x3EFFFFED must keep closed_static_cfg=true"
+        );
         let pjson = render_program_manifest_json(&prog);
         assert!(pjson.contains("\"functions\""));
         let csv = render_inventory_csv(&prog, "ctr_synth");
@@ -160,7 +179,10 @@ mod tests {
             prog.functions.iter().map(|f| (f.entry, f)).collect();
 
         // 1. Mid-block scalar literal 0x100088 must NOT split 0x100080 into a fake address_taken fn.
-        assert!(by_entry.contains_key(&0x0010_0080), "missing .rodata virtual fn 0x100080");
+        assert!(
+            by_entry.contains_key(&0x0010_0080),
+            "missing .rodata virtual fn 0x100080"
+        );
         assert!(
             !by_entry.contains_key(&0x0010_0088),
             "BX1: mid-block .text literal 0x100088 must not become a spurious function"
@@ -173,12 +195,16 @@ mod tests {
         // 3. `ldr lr, [pc, #4]; bx r3` resolves to indirect_call + resume (not untracked indirect_branch).
         let f40 = by_entry[&0x0010_0040];
         assert!(
-            f40.indirect_sites.iter().any(|&(_, k)| k == "indirect_call"),
+            f40.indirect_sites
+                .iter()
+                .any(|&(_, k)| k == "indirect_call"),
             "BX1: ldr lr,[pc]; bx r3 must be indirect_call, got {:?}",
             f40.indirect_sites
         );
         assert!(
-            !f40.indirect_sites.iter().any(|&(_, k)| k == "indirect_branch"),
+            !f40.indirect_sites
+                .iter()
+                .any(|&(_, k)| k == "indirect_branch"),
             "BX1: ldr lr,[pc]; bx r3 must not remain indirect_branch"
         );
         // 4. Unconditional `ADD pc, pc, r0, lsl #2` resolves as closed switch_case with 0 indirect_sites.
@@ -214,13 +240,23 @@ mod tests {
         let blocks_with = |code: &[u8]| {
             let ex = make_exheader(base, words.len() as u32 * 4, base + 0x1000, 4);
             let (prog, _) = discover_program(code, &ex, "ctr").unwrap();
-            let f = prog.functions.iter().find(|f| f.entry == 0x0010_0010).unwrap();
+            let f = prog
+                .functions
+                .iter()
+                .find(|f| f.entry == 0x0010_0010)
+                .unwrap();
             let starts: Vec<u32> = f.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
             (starts, f.indirect_sites.clone())
         };
         let (starts, sites) = blocks_with(&code);
-        assert!(starts.contains(&0x0010_0024), "the return block is missing: {starts:x?}");
-        assert!(sites.iter().any(|&(_, k)| k == "indirect_call"), "{sites:?}");
+        assert!(
+            starts.contains(&0x0010_0024),
+            "the return block is missing: {starts:x?}"
+        );
+        assert!(
+            sites.iter().any(|&(_, k)| k == "indirect_call"),
+            "{sites:?}"
+        );
         // umull r0, r4, r1, r0 writes r4 and r0: lr is still found past it.
         code[0x18..0x1C].copy_from_slice(&0xE084_0091u32.to_le_bytes());
         assert!(blocks_with(&code).0.contains(&0x0010_0024));
@@ -258,12 +294,19 @@ mod tests {
         let function = |code: &[u8]| {
             let ex = make_exheader(base, words.len() as u32 * 4, base + 0x1000, 4);
             let (prog, _) = discover_program(code, &ex, "ctr").unwrap();
-            let f = prog.functions.iter().find(|f| f.entry == 0x0010_0010).unwrap();
+            let f = prog
+                .functions
+                .iter()
+                .find(|f| f.entry == 0x0010_0010)
+                .unwrap();
             let starts: Vec<u32> = f.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
             (starts, f.closed_static_cfg)
         };
         let (starts, closed) = function(&code);
-        assert!(closed && !starts.contains(&0x0010_0030), "the string is a block: {starts:x?}");
+        assert!(
+            closed && !starts.contains(&0x0010_0030),
+            "the string is a block: {starts:x?}"
+        );
         // A stored lr is still a return address (Kid Icarus pushes the one it sets before
         // `b`): the branch is a call that returns there.
         code[0x18..0x1C].copy_from_slice(&0xE52D_E004u32.to_le_bytes()); // str lr, [sp, #-4]!
@@ -299,18 +342,37 @@ mod tests {
         put(0x54, 0xE1A0_0000); // mov r0, r0
         put(0x58, 0xE3A0_0002); // 0x100058: mov r0, #2 (no thunk before the nop)
         put(0x5C, 0xE12F_FF1E); // bx lr
-        // .rodata vtables at file offset 0x1000.
-        for (at, target) in [(0x1000, 0x0010_0010), (0x1004, 0x0010_0018), (0x1008, 0x0010_0030),
-                             (0x100C, 0x0010_0038), (0x1010, 0x0010_0050), (0x1014, 0x0010_0058)] {
+                                // .rodata vtables at file offset 0x1000.
+        for (at, target) in [
+            (0x1000, 0x0010_0010),
+            (0x1004, 0x0010_0018),
+            (0x1008, 0x0010_0030),
+            (0x100C, 0x0010_0038),
+            (0x1010, 0x0010_0050),
+            (0x1014, 0x0010_0058),
+        ] {
             put(at, target);
         }
         let ex = make_exheader(base, 0x60, base + 0x1000, 0x18);
         let (prog, _) = discover_program(&code, &ex, "ctr_thunk").unwrap();
-        let entries: std::collections::BTreeSet<u32> = prog.functions.iter().map(|f| f.entry).collect();
-        for entry in [0x0010_0010, 0x0010_0018, 0x0010_0030, 0x0010_0038, 0x0010_0050] {
-            assert!(entries.contains(&entry), "missing entry {entry:#x}: {entries:x?}");
+        let entries: std::collections::BTreeSet<u32> =
+            prog.functions.iter().map(|f| f.entry).collect();
+        for entry in [
+            0x0010_0010,
+            0x0010_0018,
+            0x0010_0030,
+            0x0010_0038,
+            0x0010_0050,
+        ] {
+            assert!(
+                entries.contains(&entry),
+                "missing entry {entry:#x}: {entries:x?}"
+            );
         }
-        assert!(!entries.contains(&0x0010_0058), "0x100058 follows no thunk: {entries:x?}");
+        assert!(
+            !entries.contains(&0x0010_0058),
+            "0x100058 follows no thunk: {entries:x?}"
+        );
     }
 
     #[test]
@@ -318,8 +380,12 @@ mod tests {
         use crate::discover::{thumb_interworking_report, CodeSegments, SegmentInfo};
         // .text 0x100000 (0x40 bytes) then .rodata 0x200000 (0x10 bytes) in one image.
         let mut code = vec![0u8; 0x50];
-        let put32 = |code: &mut Vec<u8>, at: usize, v: u32| code[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        let put16 = |code: &mut Vec<u8>, at: usize, v: u16| code[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |code: &mut Vec<u8>, at: usize, v: u32| {
+            code[at..at + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let put16 = |code: &mut Vec<u8>, at: usize, v: u16| {
+            code[at..at + 2].copy_from_slice(&v.to_le_bytes())
+        };
         put32(&mut code, 0x00, 0xE92D_4010); // push {r4, lr}
         put32(&mut code, 0x04, 0xFA00_0004); // blx #+0x10 (H=0): 0x100004 + 8 + 0x10 = 0x10001C
         put32(&mut code, 0x08, 0xFB00_0003); // blx #+0xC (H=1): 0x100008 + 8 + 0xC + 2 = 0x10001E
@@ -333,13 +399,35 @@ mod tests {
         put32(&mut code, 0x48, 0x0010_0031); // -> no push: ignored
         put32(&mut code, 0x4C, 0x0010_0000); // even (ARM) pointer: ignored
         let segs = CodeSegments {
-            text: SegmentInfo { address: 0x0010_0000, offset: 0, size: 0x40 },
-            ro: SegmentInfo { address: 0x0020_0000, offset: 0x40, size: 0x10 },
-            data: SegmentInfo { address: 0x0030_0000, offset: 0x50, size: 0 },
+            text: SegmentInfo {
+                address: 0x0010_0000,
+                offset: 0,
+                size: 0x40,
+            },
+            ro: SegmentInfo {
+                address: 0x0020_0000,
+                offset: 0x40,
+                size: 0x10,
+            },
+            data: SegmentInfo {
+                address: 0x0030_0000,
+                offset: 0x50,
+                size: 0,
+            },
         };
         let report = thumb_interworking_report(&code, &segs, [(0x0010_0000u32, 4usize)]);
-        assert_eq!(report.blx_immediate_sites, vec![(0x0010_0004, 0x0010_001D), (0x0010_0008, 0x0010_001F)]);
-        assert_eq!(report.thumb_function_pointers.iter().copied().collect::<Vec<_>>(), vec![0x0010_001C, 0x0010_0020]);
+        assert_eq!(
+            report.blx_immediate_sites,
+            vec![(0x0010_0004, 0x0010_001D), (0x0010_0008, 0x0010_001F)]
+        );
+        assert_eq!(
+            report
+                .thumb_function_pointers
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0x0010_001C, 0x0010_0020]
+        );
         assert!(!report.is_empty());
 
         // Only discovered blocks are scanned for BLX, and a pure-ARM image reports nothing.
@@ -353,7 +441,9 @@ mod tests {
         }
         assert!(thumb_interworking_report(&arm_only, &segs, [(0x0010_0000u32, 4usize)]).is_empty());
         // Blocks that run past .text stop at its end.
-        assert!(thumb_interworking_report(&arm_only, &segs, [(0x0010_0038u32, 64usize)]).is_empty());
+        assert!(
+            thumb_interworking_report(&arm_only, &segs, [(0x0010_0038u32, 64usize)]).is_empty()
+        );
     }
 
     /// RVCT's C++ initializer table in .rodata: words holding offsets relative to their own
@@ -363,7 +453,9 @@ mod tests {
     fn relative_tables_in_rodata_seed_their_targets() {
         use crate::discover::{data_relative_code_pointers, CodeSegments, SegmentInfo};
         use crate::flow::CodeImage;
-        let put32 = |code: &mut Vec<u8>, at: usize, v: u32| code[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put32 = |code: &mut Vec<u8>, at: usize, v: u32| {
+            code[at..at + 4].copy_from_slice(&v.to_le_bytes())
+        };
         // .text 0x100000: fifteen `mov r0, #1` and a `moveq` at 0x10003C; .rodata at 0x200000.
         let mut code = vec![0u8; 0x80];
         for i in 0..15 {
@@ -371,7 +463,12 @@ mod tests {
         }
         put32(&mut code, 0x3C, 0x03A0_0001);
         let ro = 0x0020_0000u32;
-        let entry = |k: u32, at: u32, target: u32| (0x40 + at as usize + k as usize * 4, target.wrapping_sub(ro + at + k * 4));
+        let entry = |k: u32, at: u32, target: u32| {
+            (
+                0x40 + at as usize + k as usize * 4,
+                target.wrapping_sub(ro + at + k * 4),
+            )
+        };
         for k in 0..8u32 {
             let (at, v) = entry(k, 0, 0x0010_0000 + k * 4); // eight: a table
             put32(&mut code, at, v);
@@ -381,20 +478,40 @@ mod tests {
             put32(&mut code, at, v);
         }
         let segs = CodeSegments {
-            text: SegmentInfo { address: 0x0010_0000, offset: 0, size: 0x40 },
-            ro: SegmentInfo { address: ro, offset: 0x40, size: 0x40 },
-            data: SegmentInfo { address: 0x0030_0000, offset: 0x80, size: 0 },
+            text: SegmentInfo {
+                address: 0x0010_0000,
+                offset: 0,
+                size: 0x40,
+            },
+            ro: SegmentInfo {
+                address: ro,
+                offset: 0x40,
+                size: 0x40,
+            },
+            data: SegmentInfo {
+                address: 0x0030_0000,
+                offset: 0x80,
+                size: 0,
+            },
         };
         let found = |code: &Vec<u8>| -> Vec<u32> {
             let img = CodeImage::new(code, 0x0010_0000, 0x40);
-            data_relative_code_pointers(code, &segs, &img).into_iter().collect()
+            data_relative_code_pointers(code, &segs, &img)
+                .into_iter()
+                .collect()
         };
-        assert_eq!(found(&code), (0..8).map(|k| 0x0010_0000 + k * 4).collect::<Vec<u32>>());
+        assert_eq!(
+            found(&code),
+            (0..8).map(|k| 0x0010_0000 + k * 4).collect::<Vec<u32>>()
+        );
         for (what, target) in [("conditional", 0x0010_003Cu32), ("misaligned", 0x0010_000E)] {
             let mut broken = code.clone();
             let (at, v) = entry(3, 0, target);
             put32(&mut broken, at, v);
-            assert!(found(&broken).is_empty(), "a {what} target must break the run into 3 + 4");
+            assert!(
+                found(&broken).is_empty(),
+                "a {what} target must break the run into 3 + 4"
+            );
         }
     }
 
@@ -411,7 +528,10 @@ mod tests {
             0xE1A0_0000, // 0x10
             0xF000_B500, // 0x14: (Thumb) push {lr}; 0x16: bl/blx prefix
             0xBD00_E80A, // 0x18: blx suffix -> (0x10001A + 0x14) & ~3 = 0x10002C (ARM); 0x1A: pop {pc}
-            0, 0, 0, 0,  // 0x1C..0x2B: data
+            0,
+            0,
+            0,
+            0,           // 0x1C..0x2B: data
             0xE3A0_0005, // 0x2C: (ARM, referenced by nothing else) mov r0, #5
             0xE12F_FF1E, // 0x30: bx lr
         ];
@@ -421,9 +541,16 @@ mod tests {
         exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
         exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
         let (prog, _) = discover_program(&code, &exheader, "ctr").unwrap();
-        let f = prog.functions.iter().find(|f| f.entry == 0x0010_002C).expect("the Thumb-called ARM function");
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_002C)
+            .expect("the Thumb-called ARM function");
         assert_eq!(f.origin, "thumb_call");
-        assert!(!prog.functions.iter().any(|f| f.entry == 0x0010_0014), "Thumb code is not an ARM function");
+        assert!(
+            !prog.functions.iter().any(|f| f.entry == 0x0010_0014),
+            "Thumb code is not an ARM function"
+        );
     }
 
     /// A Thumb entry in a relative initializer table (Tomodachi Life's table ends with three)
@@ -431,7 +558,9 @@ mod tests {
     /// discovered.
     #[test]
     fn thumb_entries_of_relative_initializer_tables_start_thumb_walks() {
-        use crate::discover::{data_relative_thumb_pointers, discover_program, parse_exheader_segments};
+        use crate::discover::{
+            data_relative_thumb_pointers, discover_program, parse_exheader_segments,
+        };
         use crate::flow::CodeImage;
         let text: [u32; 10] = [
             0xE12F_FF1E, // 0x00: entry: bx lr
@@ -452,7 +581,11 @@ mod tests {
                 code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             for k in 0..8u32 {
-                let target: u32 = if thumb_entry && k == 7 { 0x0010_0011 } else { 0x0010_0004 };
+                let target: u32 = if thumb_entry && k == 7 {
+                    0x0010_0011
+                } else {
+                    0x0010_0004
+                };
                 let at = 0x1000 + k as usize * 4;
                 code[at..at + 4].copy_from_slice(&target.wrapping_sub(ro + k * 4).to_le_bytes());
             }
@@ -462,12 +595,24 @@ mod tests {
         let segs = parse_exheader_segments(&ex).unwrap();
         let code = build(true);
         let img = CodeImage::new(&code, 0x0010_0000, 0x28);
-        assert_eq!(data_relative_thumb_pointers(&code, &segs, &img).into_iter().collect::<Vec<u32>>(), vec![0x0010_0010]);
+        assert_eq!(
+            data_relative_thumb_pointers(&code, &segs, &img)
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![0x0010_0010]
+        );
         let (prog, _) = discover_program(&code, &ex, "ctr").unwrap();
-        let f = prog.functions.iter().find(|f| f.entry == 0x0010_0020).expect("the ARM function the Thumb initializer calls");
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_0020)
+            .expect("the ARM function the Thumb initializer calls");
         assert_eq!(f.origin, "thumb_call");
         let (without, _) = discover_program(&build(false), &ex, "ctr").unwrap();
-        assert!(!without.functions.iter().any(|f| f.entry == 0x0010_0020), "only the Thumb entry reaches it");
+        assert!(
+            !without.functions.iter().any(|f| f.entry == 0x0010_0020),
+            "only the Thumb entry reaches it"
+        );
         // Seven entries are not a table.
         let mut short = code.clone();
         short[0x1000..0x1004].copy_from_slice(&0u32.to_le_bytes());
@@ -485,7 +630,10 @@ mod tests {
                 words.push(0xEA00_0000 | (8 - k)); // b to the returns after the table
             }
             words.extend([0xE12F_FF1E; 10]);
-            words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>()
         };
         let arms = |code: &[u8]| {
             let img = flow::CodeImage::new(code, 0x0010_0000, code.len() as u32);
@@ -508,7 +656,9 @@ mod tests {
     /// word) is walked too, so the ARM function only it calls is discovered.
     #[test]
     fn thumb_functions_next_to_walked_ones_are_walked() {
-        use crate::discover::{discover_program, thumb_called_arm_functions, thumb_interworking_report};
+        use crate::discover::{
+            discover_program, thumb_called_arm_functions, thumb_interworking_report,
+        };
         let words: [u32; 13] = [
             0xE92D_4010, // 0x00: push {r4, lr}
             0xFA00_0002, // 0x04: blx 0x100014 (Thumb function A)
@@ -530,14 +680,23 @@ mod tests {
         exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
         exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
         let (prog, _) = discover_program(&code, &exheader, "ctr").unwrap();
-        let f = prog.functions.iter().find(|f| f.entry == 0x0010_002C).expect("the ARM function B calls");
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_002C)
+            .expect("the ARM function B calls");
         assert_eq!(f.origin, "thumb_call");
         // Without the neighbor walk only A is walked.
         let segs = parse_exheader_segments(&exheader).unwrap();
         let report = thumb_interworking_report(&code, &segs, [(0x0010_0000u32, 3usize)]);
         assert!(thumb_called_arm_functions(&code, &segs, &report, None).is_empty());
         let none = |_: u32| false;
-        assert_eq!(thumb_called_arm_functions(&code, &segs, &report, Some(&none)).into_iter().collect::<Vec<u32>>(), vec![0x0010_002C]);
+        assert_eq!(
+            thumb_called_arm_functions(&code, &segs, &report, Some(&none))
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![0x0010_002C]
+        );
         // A PUSH inside ARM code already reached is not a Thumb function.
         let all = |_: u32| true;
         assert!(thumb_called_arm_functions(&code, &segs, &report, Some(&all)).is_empty());
@@ -569,9 +728,18 @@ mod tests {
         exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
         exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
         let segs = parse_exheader_segments(&exheader).unwrap();
-        assert_eq!(pc_relative_code_pointers(&code, &segs).into_iter().collect::<Vec<u32>>(), vec![0x0010_001C]);
+        assert_eq!(
+            pc_relative_code_pointers(&code, &segs)
+                .into_iter()
+                .collect::<Vec<u32>>(),
+            vec![0x0010_001C]
+        );
         let (prog, _) = discover_program(&code, &exheader, "ctr").unwrap();
-        let f = prog.functions.iter().find(|f| f.entry == 0x0010_001C).expect("the function the ADR names");
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_001C)
+            .expect("the function the ADR names");
         assert_eq!(f.origin, "pc_relative");
         assert!(prog.functions.iter().all(|f| f.entry != 0x0010_0030));
     }
@@ -590,13 +758,18 @@ mod tests {
         words[4] = 0xE8BD_8010; // 0x10: pop {r4, pc}
         words[13] = 0xE92D_4001; // 0x34: push {r0, lr}
         words[14] = 0xE8BD_8001; // 0x38: pop {r0, pc}
-        let code_of = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let code_of =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
         let mut exheader = vec![0u8; 0x400];
         exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
         exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
         exheader[0x18..0x1C].copy_from_slice(&((words.len() * 4) as u32).to_le_bytes());
         let segs = parse_exheader_segments(&exheader).unwrap();
-        let roots = |words: &[u32]| pc_relative_code_pointers(&code_of(words), &segs).into_iter().collect::<Vec<u32>>();
+        let roots = |words: &[u32]| {
+            pc_relative_code_pointers(&code_of(words), &segs)
+                .into_iter()
+                .collect::<Vec<u32>>()
+        };
         assert_eq!(roots(&words), vec![0x0010_0034]);
         words[2] = 0xE285_4008; // add r4, r5, #8: not the ADR's register
         assert!(roots(&words).is_empty());
@@ -630,7 +803,9 @@ mod tests {
         exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
         exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
         exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
-        crate::discover::discover_program(&code, &exheader, "ctr").unwrap().0
+        crate::discover::discover_program(&code, &exheader, "ctr")
+            .unwrap()
+            .0
     }
 
     /// A Thumb function that Thumb code names only through its literal pool
@@ -650,7 +825,11 @@ mod tests {
             0xE3A0_0005, // 0x24: C: mov r0, #5
             0xE12F_FF1E, // 0x28: bx lr
         ]);
-        let c = prog.functions.iter().find(|f| f.entry == 0x0010_0024).expect("C, called from B");
+        let c = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_0024)
+            .expect("C, called from B");
         assert_eq!(c.origin, "thumb_call");
     }
 
@@ -670,9 +849,16 @@ mod tests {
             0xF7FF_B500, // 0x20: T: push {lr}; bl/blx prefix
             0xBD00_EFF8, // 0x24: blx suffix -> 0x100014 (ARM); pop {pc}
         ]);
-        let c = prog.functions.iter().find(|f| f.entry == 0x0010_0014).expect("C as an entry");
+        let c = prog
+            .functions
+            .iter()
+            .find(|f| f.entry == 0x0010_0014)
+            .expect("C as an entry");
         assert_eq!(c.origin, "thumb_call");
-        assert!(prog.functions.iter().any(|f| f.entry == 0x0010_0010), "F is still a function");
+        assert!(
+            prog.functions.iter().any(|f| f.entry == 0x0010_0010),
+            "F is still a function"
+        );
     }
 
     /// A call to a function that reads the word after the call (`LDR Rt, [LR], #4`)
@@ -689,11 +875,33 @@ mod tests {
             0xE49E_1004, // 0x18: ldr r1, [lr], #4
             0xE12F_FF1E, // 0x1C: bx lr
         ]);
-        let call = prog.blocks.iter().find(|b| b.pc <= 0x0010_0004 && 0x0010_0004 < b.end_pc).expect("the call block");
-        assert!(call.successors.iter().any(|e| e.kind == "resume" && e.target == Some(0x0010_000C)), "{:?}", call.successors);
-        assert!(prog.blocks.iter().any(|b| b.pc == 0x0010_000C), "no block after the argument word");
-        assert!(!prog.blocks.iter().any(|b| b.pc <= 0x0010_0008 && 0x0010_0008 < b.end_pc), "the argument word became code");
-        assert!(prog.functions.iter().all(|f| f.unresolved_static_edges.is_empty()));
+        let call = prog
+            .blocks
+            .iter()
+            .find(|b| b.pc <= 0x0010_0004 && 0x0010_0004 < b.end_pc)
+            .expect("the call block");
+        assert!(
+            call.successors
+                .iter()
+                .any(|e| e.kind == "resume" && e.target == Some(0x0010_000C)),
+            "{:?}",
+            call.successors
+        );
+        assert!(
+            prog.blocks.iter().any(|b| b.pc == 0x0010_000C),
+            "no block after the argument word"
+        );
+        assert!(
+            !prog
+                .blocks
+                .iter()
+                .any(|b| b.pc <= 0x0010_0008 && 0x0010_0008 < b.end_pc),
+            "the argument word became code"
+        );
+        assert!(prog
+            .functions
+            .iter()
+            .all(|f| f.unresolved_static_edges.is_empty()));
     }
 
     /// An indirect callback target reached by epilogue fallthrough (`POP {..., lr}; NOP`)
@@ -763,8 +971,73 @@ mod tests {
             );
         }
         assert!(
-            !prog.blocks.iter().any(|b| (b.pc >= 0x0010_0020 && b.pc < 0x0010_0028) || b.pc == 0x0010_0050),
+            !prog
+                .blocks
+                .iter()
+                .any(|b| (b.pc >= 0x0010_0020 && b.pc < 0x0010_0028) || b.pc == 0x0010_0050),
             "inline ASCII string words must not become executable blocks"
         );
+    }
+
+    #[test]
+    fn discover_program_fast_matches_full_cfg_and_functions() {
+        let base = 0x0010_0000u32;
+        let words: &[u32] = &[
+            0xE92D_4010, // push {r4, lr}
+            0xEB00_0002, // bl 0x100014
+            0xE350_0000, // cmp r0, #0
+            0x0A00_0002, // beq 0x10001C
+            0xE8BD_8010, // pop {r4, pc}
+            0xE280_0001, // 0x14: add r0, r0, #1
+            0xE12F_FF1E, // bx lr
+            0xE280_0002, // 0x1C: add r0, r0, #2
+            0xE8BD_8010, // pop {r4, pc}
+        ];
+        let mut code = vec![0u8; 0x1000];
+        for (i, &w) in words.iter().enumerate() {
+            code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let ex = make_exheader(base, (words.len() * 4) as u32, base + 0x1000, 0);
+        let (full, full_ptrs) = discover_program(&code, &ex, "ctr").unwrap();
+        let (fast, fast_ptrs) = discover_program_fast(&code, &ex, "ctr").unwrap();
+        assert_eq!(full_ptrs, fast_ptrs);
+        assert_eq!(full.blocks.len(), fast.blocks.len());
+        for (a, b) in full.blocks.iter().zip(fast.blocks.iter()) {
+            assert_eq!(
+                (a.id, a.pc, a.end_pc, a.instruction_count, &a.successors),
+                (b.id, b.pc, b.end_pc, b.instruction_count, &b.successors)
+            );
+            assert_eq!(b.body_sha256, [0u8; 32]);
+            assert!(b.categories.is_empty());
+        }
+        assert_eq!(full.functions.len(), fast.functions.len());
+        for (a, b) in full.functions.iter().zip(fast.functions.iter()) {
+            assert_eq!(
+                (
+                    a.entry,
+                    a.end,
+                    &a.name,
+                    a.origin,
+                    &a.block_ids,
+                    &a.direct_calls,
+                    &a.tail_calls,
+                    &a.indirect_sites,
+                    &a.unresolved_static_edges,
+                    a.closed_static_cfg
+                ),
+                (
+                    b.entry,
+                    b.end,
+                    &b.name,
+                    b.origin,
+                    &b.block_ids,
+                    &b.direct_calls,
+                    &b.tail_calls,
+                    &b.indirect_sites,
+                    &b.unresolved_static_edges,
+                    b.closed_static_cfg
+                ),
+            );
+        }
     }
 }

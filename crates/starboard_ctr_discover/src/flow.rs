@@ -28,11 +28,45 @@ impl<'a> CodeImage<'a> {
         }
         let num_slots = ((exec_size as usize) + 3) >> 2;
         let dec_count = num_slots.min(word_count);
-        let mut decoded = Vec::with_capacity(dec_count);
-        for &w in &words[..dec_count] {
-            decoded.push(decode_arm_word(w));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let decoded = if workers <= 1 || dec_count < 16_384 {
+            let mut decoded = Vec::with_capacity(dec_count);
+            for &w in &words[..dec_count] {
+                decoded.push(decode_arm_word(w));
+            }
+            decoded
+        } else {
+            let chunk_len = (dec_count + workers - 1) / workers;
+            let parts: Vec<Vec<DecodedArm>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for slice in words[..dec_count].chunks(chunk_len) {
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(slice.len());
+                        for &w in slice {
+                            out.push(decode_arm_word(w));
+                        }
+                        out
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut decoded = Vec::with_capacity(dec_count);
+            for part in parts {
+                decoded.extend(part);
+            }
+            decoded
+        };
+        Self {
+            bytes,
+            base,
+            exec_size,
+            words,
+            decoded,
+            num_slots: dec_count,
         }
-        Self { bytes, base, exec_size, words, decoded, num_slots: dec_count }
     }
 
     #[inline]
@@ -41,7 +75,11 @@ impl<'a> CodeImage<'a> {
             return None;
         }
         let idx = ((pc - self.base) >> 2) as usize;
-        if idx < self.num_slots { Some(idx) } else { None }
+        if idx < self.num_slots {
+            Some(idx)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -79,7 +117,7 @@ pub struct FlowOutput {
 
 fn static_register_before(
     img: &CodeImage,
-    domain: &[bool],
+    domain: Option<&[bool]>,
     literal_data: Option<&[bool]>,
     pc: u32,
     mut reg: u8,
@@ -89,9 +127,13 @@ fn static_register_before(
     let mut reg_bit: u16 = 1u16 << reg;
     for step in 1..=16u32 {
         let cand_pc = pc.wrapping_sub(step * 4);
-        let Some(slot) = img.pc_to_slot(cand_pc) else { break };
-        if !domain[slot] {
+        let Some(slot) = img.pc_to_slot(cand_pc) else {
             break;
+        };
+        if let Some(dom) = domain {
+            if !dom[slot] {
+                break;
+            }
         }
         if let Some(lits) = literal_data {
             if lits[slot] {
@@ -99,7 +141,12 @@ fn static_register_before(
             }
         }
         let item = img.decoded[slot];
-        let Some(wmask) = item.linear_register_writes_mask().or_else(|| multiply_writes_mask(item.raw)) else { break };
+        let Some(wmask) = item
+            .linear_register_writes_mask()
+            .or_else(|| multiply_writes_mask(item.raw))
+        else {
+            break;
+        };
         if (wmask & 0x8000) != 0 {
             break;
         }
@@ -160,15 +207,27 @@ fn static_register_before(
 /// mov r0, lr`) and loops back with `bne`; taken as a call, the string became a block and
 /// its function was left out. A store of `lr` does not count: the same game pushes the
 /// return address it set (`add lr, pc, #12; push {r4, r5, r6, r11, r12, lr}; b ...`).
-fn static_return_address_before(img: &CodeImage, domain: &[bool], literal_data: &[bool], pc: u32) -> Option<u32> {
+fn static_return_address_before(
+    img: &CodeImage,
+    domain: Option<&[bool]>,
+    literal_data: &[bool],
+    pc: u32,
+) -> Option<u32> {
     for step in 1..=16u32 {
         let cand_pc = pc.wrapping_sub(step * 4);
-        let Some(slot) = img.pc_to_slot(cand_pc) else { break };
-        if !domain[slot] || literal_data[slot] {
+        let Some(slot) = img.pc_to_slot(cand_pc) else {
+            break;
+        };
+        if domain.map_or(false, |d| !d[slot]) || literal_data[slot] {
             break;
         }
         let item = img.decoded[slot];
-        let Some(wmask) = item.linear_register_writes_mask().or_else(|| multiply_writes_mask(item.raw)) else { break };
+        let Some(wmask) = item
+            .linear_register_writes_mask()
+            .or_else(|| multiply_writes_mask(item.raw))
+        else {
+            break;
+        };
         if (wmask & (1 << 14)) != 0 {
             break;
         }
@@ -246,221 +305,402 @@ struct WalkResult {
     explicit_lr_returns: HashMap<u32, u32>,
 }
 
-fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResult {
+const WALK_LINEAR: u8 = 0;
+const WALK_UNKNOWN: u8 = 1;
+const WALK_BRANCH_UNCOND: u8 = 2;
+const WALK_BRANCH_COND: u8 = 3;
+const WALK_CALL: u8 = 4;
+const WALK_SLOW: u8 = 5;
+
+fn walk_cfg(
+    img: &CodeImage,
+    emb: &EmbeddedPrecomp,
+    entries: &[u32],
+    literal_data: &[bool],
+) -> WalkResult {
     let n = img.num_slots;
     let mut reachable = vec![false; n];
     let mut unknown_stops = vec![false; n];
     let mut control_targets = vec![false; n];
     let mut block_starts = vec![false; n];
     let mut explicit_lr_returns: HashMap<u32, u32> = HashMap::new();
-    let mut queue: VecDeque<u32> = VecDeque::with_capacity(entries.len().max(256));
-
-    let all_slots = vec![true; n];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(entries.len().max(256));
+    let walk_op = &emb.walk_op;
+    let has_lr_prev16 = &emb.has_lr_write_prev16;
+    let words = &img.words;
 
     for &e in entries {
         if let Some(s) = img.pc_to_slot(e) {
             if !control_targets[s] {
                 control_targets[s] = true;
                 block_starts[s] = true;
-                queue.push_back(e);
+                queue.push_back(s);
             }
         }
     }
 
-    let try_enqueue = |target: u32,
-                       mark_ctrl: bool,
-                       img: &CodeImage,
-                       literal_data: &[bool],
-                       control_targets: &mut [bool],
-                       block_starts: &mut [bool],
-                       queue: &mut VecDeque<u32>| {
+    #[inline(always)]
+    fn try_enqueue_slot(
+        ts: usize,
+        mark_ctrl: bool,
+        literal_data: &[bool],
+        reachable: &[bool],
+        unknown_stops: &[bool],
+        control_targets: &mut [bool],
+        block_starts: &mut [bool],
+        queue: &mut VecDeque<usize>,
+    ) {
+        if mark_ctrl {
+            control_targets[ts] = true;
+        }
+        if !literal_data[ts] {
+            block_starts[ts] = true;
+            if !reachable[ts] && !unknown_stops[ts] {
+                queue.push_back(ts);
+            }
+        }
+    }
+
+    let try_enqueue_pc = |target: u32,
+                          mark_ctrl: bool,
+                          img: &CodeImage,
+                          literal_data: &[bool],
+                          reachable: &[bool],
+                          unknown_stops: &[bool],
+                          control_targets: &mut [bool],
+                          block_starts: &mut [bool],
+                          queue: &mut VecDeque<usize>| {
         if let Some(ts) = img.pc_to_slot(target) {
-            if mark_ctrl {
-                control_targets[ts] = true;
-            }
-            if !literal_data[ts] {
-                block_starts[ts] = true;
-                queue.push_back(target);
-            }
+            try_enqueue_slot(
+                ts,
+                mark_ctrl,
+                literal_data,
+                reachable,
+                unknown_stops,
+                control_targets,
+                block_starts,
+                queue,
+            );
         }
     };
 
-    while let Some(mut pc) = queue.pop_front() {
-        loop {
-            let Some(slot) = img.pc_to_slot(pc) else { break };
+    while let Some(mut slot) = queue.pop_front() {
+        while slot < n {
             if reachable[slot] || unknown_stops[slot] || literal_data[slot] {
                 break;
             }
-            let item = img.decoded[slot];
-            if matches!(item.kind, InsnKind::Unknown) {
+            let op = walk_op[slot];
+            if op == WALK_LINEAR {
+                reachable[slot] = true;
+                slot += 1;
+                continue;
+            }
+            if op == WALK_UNKNOWN {
                 unknown_stops[slot] = true;
                 break;
             }
             reachable[slot] = true;
+            if op == WALK_BRANCH_UNCOND || op == WALK_BRANCH_COND {
+                let raw = words[slot];
+                let imm24 = (raw & 0x00FF_FFFF) as i32;
+                let sext = (imm24 << 8) >> 8;
+                let target_slot = (slot as isize).wrapping_add(2).wrapping_add(sext as isize);
+                if target_slot >= 0 && (target_slot as usize) < n {
+                    try_enqueue_slot(
+                        target_slot as usize,
+                        true,
+                        literal_data,
+                        &reachable,
+                        &unknown_stops,
+                        &mut control_targets,
+                        &mut block_starts,
+                        &mut queue,
+                    );
+                }
+                if op == WALK_BRANCH_COND {
+                    let next = slot + 1;
+                    if next < n && !literal_data[next] {
+                        block_starts[next] = true;
+                        slot = next;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if op == WALK_CALL {
+                let raw = words[slot];
+                let imm24 = (raw & 0x00FF_FFFF) as i32;
+                let sext = (imm24 << 8) >> 8;
+                let target_slot = (slot as isize).wrapping_add(2).wrapping_add(sext as isize);
+                if target_slot >= 0 && (target_slot as usize) < n {
+                    try_enqueue_slot(
+                        target_slot as usize,
+                        true,
+                        literal_data,
+                        &reachable,
+                        &unknown_stops,
+                        &mut control_targets,
+                        &mut block_starts,
+                        &mut queue,
+                    );
+                }
+                let next = slot + 1;
+                if next < n && !literal_data[next] {
+                    block_starts[next] = true;
+                    slot = next;
+                    continue;
+                }
+                break;
+            }
+
+            // WALK_SLOW: rare instructions (rd == 15, IndirectBranch, Svc, stops_linear,
+            // Branch with nearby lr write, or Call to inline_argument_callee / BLX <imm>).
+            let pc = img.slot_to_pc(slot);
+            let item = img.decoded[slot];
             let fallthrough = pc.wrapping_add(4);
+            let next_slot = slot + 1;
 
             match item.kind {
                 InsnKind::DataProcessing => {
                     if item.rd == 15 || (item.raw >= 0xF000_0000 && item.stops_linear) {
-                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
-                            if let Some(rs) = img.pc_to_slot(ret) {
-                                if !literal_data[rs] {
-                                    explicit_lr_returns.insert(pc, ret);
-                                    try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                        if has_lr_prev16[slot] {
+                            if let Some(ret) =
+                                static_return_address_before(img, None, literal_data, pc)
+                            {
+                                if let Some(rs) = img.pc_to_slot(ret) {
+                                    if !literal_data[rs] {
+                                        explicit_lr_returns.insert(pc, ret);
+                                        try_enqueue_slot(
+                                            rs,
+                                            false,
+                                            literal_data,
+                                            &reachable,
+                                            &unknown_stops,
+                                            &mut control_targets,
+                                            &mut block_starts,
+                                            &mut queue,
+                                        );
+                                    }
                                 }
                             }
                         }
-                        if !item.is_always() {
-                            if let Some(fs) = img.pc_to_slot(fallthrough) {
-                                if !literal_data[fs] {
-                                    block_starts[fs] = true;
-                                    pc = fallthrough;
-                                    continue;
-                                }
-                            }
+                        if !item.is_always() && next_slot < n && !literal_data[next_slot] {
+                            block_starts[next_slot] = true;
+                            slot = next_slot;
+                            continue;
                         }
                         break;
                     }
-                    pc = fallthrough;
+                    slot = next_slot;
                 }
                 InsnKind::Memory => {
-                    if (item.load && item.rd == 15) || (item.raw >= 0xF000_0000 && item.stops_linear) {
-                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
-                            if let Some(rs) = img.pc_to_slot(ret) {
-                                if !literal_data[rs] {
-                                    explicit_lr_returns.insert(pc, ret);
-                                    try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                    if (item.load && item.rd == 15)
+                        || (item.raw >= 0xF000_0000 && item.stops_linear)
+                    {
+                        if has_lr_prev16[slot] {
+                            if let Some(ret) =
+                                static_return_address_before(img, None, literal_data, pc)
+                            {
+                                if let Some(rs) = img.pc_to_slot(ret) {
+                                    if !literal_data[rs] {
+                                        explicit_lr_returns.insert(pc, ret);
+                                        try_enqueue_slot(
+                                            rs,
+                                            false,
+                                            literal_data,
+                                            &reachable,
+                                            &unknown_stops,
+                                            &mut control_targets,
+                                            &mut block_starts,
+                                            &mut queue,
+                                        );
+                                    }
                                 }
                             }
                         }
-                        if !item.is_always() {
-                            if let Some(fs) = img.pc_to_slot(fallthrough) {
-                                if !literal_data[fs] {
-                                    block_starts[fs] = true;
-                                    pc = fallthrough;
-                                    continue;
-                                }
-                            }
+                        if !item.is_always() && next_slot < n && !literal_data[next_slot] {
+                            block_starts[next_slot] = true;
+                            slot = next_slot;
+                            continue;
                         }
                         break;
                     }
-                    pc = fallthrough;
+                    slot = next_slot;
                 }
                 InsnKind::VfpSimd => {
-                    pc = fallthrough;
+                    slot = next_slot;
                 }
                 InsnKind::Branch => {
                     let target = item.branch_target(pc);
-                    if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
-                        if Some(ret) != target {
-                            if let Some(rs) = img.pc_to_slot(ret) {
-                                if !literal_data[rs] {
-                                    explicit_lr_returns.insert(pc, ret);
-                                    try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                    if has_lr_prev16[slot] {
+                        if let Some(ret) = static_return_address_before(img, None, literal_data, pc)
+                        {
+                            if Some(ret) != target {
+                                if let Some(rs) = img.pc_to_slot(ret) {
+                                    if !literal_data[rs] {
+                                        explicit_lr_returns.insert(pc, ret);
+                                        try_enqueue_slot(
+                                            rs,
+                                            false,
+                                            literal_data,
+                                            &reachable,
+                                            &unknown_stops,
+                                            &mut control_targets,
+                                            &mut block_starts,
+                                            &mut queue,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     if let Some(t) = target {
                         if (t & 3) == 0 {
-                            try_enqueue(t, true, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                            try_enqueue_pc(
+                                t,
+                                true,
+                                img,
+                                literal_data,
+                                &reachable,
+                                &unknown_stops,
+                                &mut control_targets,
+                                &mut block_starts,
+                                &mut queue,
+                            );
                         }
                     }
-                    if !item.is_always() {
-                        if let Some(fs) = img.pc_to_slot(fallthrough) {
-                            if !literal_data[fs] {
-                                block_starts[fs] = true;
-                                pc = fallthrough;
-                                continue;
-                            }
-                        }
+                    if !item.is_always() && next_slot < n && !literal_data[next_slot] {
+                        block_starts[next_slot] = true;
+                        slot = next_slot;
+                        continue;
                     }
                     break;
                 }
                 InsnKind::Call => {
                     if let Some(t) = item.branch_target(pc) {
                         if (t & 3) == 0 {
-                            try_enqueue(t, true, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                            try_enqueue_pc(
+                                t,
+                                true,
+                                img,
+                                literal_data,
+                                &reachable,
+                                &unknown_stops,
+                                &mut control_targets,
+                                &mut block_starts,
+                                &mut queue,
+                            );
                         }
                         // The callee takes the word after the call as its argument and
                         // returns past it: the call resumes at pc + 8.
                         if item.is_always() && inline_argument_callee(img, t) {
                             let ret = pc.wrapping_add(8);
                             explicit_lr_returns.insert(pc, ret);
-                            try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                            try_enqueue_pc(
+                                ret,
+                                false,
+                                img,
+                                literal_data,
+                                &reachable,
+                                &unknown_stops,
+                                &mut control_targets,
+                                &mut block_starts,
+                                &mut queue,
+                            );
                             break;
                         }
                     }
-                    if let Some(fs) = img.pc_to_slot(fallthrough) {
-                        if !literal_data[fs] {
-                            block_starts[fs] = true;
-                            pc = fallthrough;
-                            continue;
-                        }
+                    if next_slot < n && !literal_data[next_slot] {
+                        block_starts[next_slot] = true;
+                        slot = next_slot;
+                        continue;
                     }
                     break;
                 }
                 InsnKind::IndirectBranch => {
                     let is_reg_call = item.is_register_call();
-                    if !is_reg_call {
-                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
+                    if !is_reg_call && has_lr_prev16[slot] {
+                        if let Some(ret) = static_return_address_before(img, None, literal_data, pc)
+                        {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
-                                    try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                                    try_enqueue_slot(
+                                        rs,
+                                        false,
+                                        literal_data,
+                                        &reachable,
+                                        &unknown_stops,
+                                        &mut control_targets,
+                                        &mut block_starts,
+                                        &mut queue,
+                                    );
                                 }
                             }
                         }
                     }
-                    if is_reg_call || !item.is_always() {
-                        if let Some(fs) = img.pc_to_slot(fallthrough) {
-                            if !literal_data[fs] {
-                                block_starts[fs] = true;
-                                pc = fallthrough;
-                                continue;
-                            }
-                        }
+                    if (is_reg_call || !item.is_always())
+                        && next_slot < n
+                        && !literal_data[next_slot]
+                    {
+                        block_starts[next_slot] = true;
+                        slot = next_slot;
+                        continue;
                     }
                     break;
                 }
                 InsnKind::Svc => {
-                    if let Some(fs) = img.pc_to_slot(fallthrough) {
-                        if !literal_data[fs] {
-                            block_starts[fs] = true;
-                            pc = fallthrough;
-                            continue;
-                        }
+                    if next_slot < n && !literal_data[next_slot] {
+                        block_starts[next_slot] = true;
+                        slot = next_slot;
+                        continue;
                     }
                     break;
                 }
                 _ => {
                     if item.stops_linear {
-                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
-                            if let Some(rs) = img.pc_to_slot(ret) {
-                                if !literal_data[rs] {
-                                    explicit_lr_returns.insert(pc, ret);
-                                    try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                        if has_lr_prev16[slot] {
+                            if let Some(ret) =
+                                static_return_address_before(img, None, literal_data, pc)
+                            {
+                                if let Some(rs) = img.pc_to_slot(ret) {
+                                    if !literal_data[rs] {
+                                        explicit_lr_returns.insert(pc, ret);
+                                        try_enqueue_slot(
+                                            rs,
+                                            false,
+                                            literal_data,
+                                            &reachable,
+                                            &unknown_stops,
+                                            &mut control_targets,
+                                            &mut block_starts,
+                                            &mut queue,
+                                        );
+                                    }
                                 }
                             }
                         }
-                        if !item.is_always() {
-                            if let Some(fs) = img.pc_to_slot(fallthrough) {
-                                if !literal_data[fs] {
-                                    block_starts[fs] = true;
-                                    pc = fallthrough;
-                                    continue;
-                                }
-                            }
+                        if !item.is_always() && next_slot < n && !literal_data[next_slot] {
+                            block_starts[next_slot] = true;
+                            slot = next_slot;
+                            continue;
                         }
                         break;
                     }
-                    pc = fallthrough;
+                    let _ = fallthrough;
+                    slot = next_slot;
                 }
             }
         }
     }
 
-    WalkResult { reachable, unknown_stops, control_targets, block_starts, explicit_lr_returns }
+    WalkResult {
+        reachable,
+        unknown_stops,
+        control_targets,
+        block_starts,
+        explicit_lr_returns,
+    }
 }
 
 #[inline]
@@ -487,56 +727,341 @@ fn utf16_unit_ok(u: u16) -> bool {
     true
 }
 
-struct EmbeddedPrecomp {
-    ascii_qual: Vec<bool>,
+pub struct EmbeddedPrecomp {
     ascii_nz: Vec<bool>,
-    utf16_qual: Vec<bool>,
     utf16_nz: Vec<bool>,
-    relptr_qual: Vec<bool>,
+    ascii_runs: Vec<(usize, usize)>,
+    utf16_runs: Vec<(usize, usize)>,
+    relptr_runs: Vec<(usize, usize)>,
+    walk_op: Vec<u8>,
+    has_lr_write_prev16: Vec<bool>,
+    pc_rel_candidates: Vec<usize>,
+    pub(crate) const_pc_candidates: Vec<usize>,
+    pub(crate) add_pc_candidates: Vec<usize>,
+    pub(crate) base_rel_candidates: Vec<usize>,
+}
+
+fn collect_maximal_runs(flags: &[bool], min_len: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let n = flags.len();
+    let mut i = 0;
+    while i < n {
+        if !flags[i] {
+            i += 1;
+            continue;
+        }
+        let lo = i;
+        while i < n && flags[i] {
+            i += 1;
+        }
+        if i - lo >= min_len {
+            runs.push((lo, i));
+        }
+    }
+    runs
 }
 
 impl EmbeddedPrecomp {
-    fn build(img: &CodeImage) -> Self {
+    pub fn build(img: &CodeImage) -> Self {
         let n = img.num_slots;
-        let mut ascii_qual = vec![false; n];
-        let mut ascii_nz = vec![false; n];
-        let mut utf16_qual = vec![false; n];
-        let mut utf16_nz = vec![false; n];
-        let mut relptr_qual = vec![false; n];
-
         let img_start = img.base;
         let img_end = img_start.wrapping_add(img.bytes.len() as u32);
 
-        for slot in 0..n {
-            let raw = img.words[slot];
-            if raw == 0 {
-                ascii_qual[slot] = true;
-                utf16_qual[slot] = true;
-                continue;
-            }
-            let b = raw.to_le_bytes();
-            if ascii_byte_ok(b[0]) && ascii_byte_ok(b[1]) && ascii_byte_ok(b[2]) && ascii_byte_ok(b[3]) {
-                ascii_qual[slot] = true;
-                ascii_nz[slot] = true;
-            }
-            let u0 = (raw & 0xFFFF) as u16;
-            let u1 = (raw >> 16) as u16;
-            if utf16_unit_ok(u0) && utf16_unit_ok(u1) {
-                utf16_qual[slot] = true;
-                utf16_nz[slot] = true;
-            }
-            let pc = img.slot_to_pc(slot);
-            let target = pc.wrapping_add(raw);
-            if (target & 3) == 0 && target >= img_start && target < img_end {
-                if let Some(ts) = img.pc_to_slot(target) {
-                    let td = img.decoded[ts];
-                    if (td.raw >> 28) == 0xE && !matches!(td.kind, InsnKind::Unknown) {
-                        relptr_qual[slot] = true;
+        let build_range = |lo: usize, hi: usize| {
+            let len = hi - lo;
+            let mut ascii_qual = vec![false; len];
+            let mut ascii_nz = vec![false; len];
+            let mut utf16_qual = vec![false; len];
+            let mut utf16_nz = vec![false; len];
+            let mut relptr_qual = vec![false; len];
+            let mut is_lr_writer = vec![false; len];
+            let mut pc_rel_candidates = Vec::new();
+            let mut const_pc_candidates = Vec::new();
+            let mut add_pc_candidates = Vec::new();
+            let mut base_rel_candidates = Vec::new();
+
+            for slot in lo..hi {
+                let idx = slot - lo;
+                let raw = img.words[slot];
+                let item = img.decoded[slot];
+
+                if item.is_always()
+                    && ((matches!(item.kind, InsnKind::Memory)
+                        && (raw & 0x0F7F_0000) == 0x051F_0000
+                        && item.rd == 14)
+                        || (matches!(item.kind, InsnKind::DataProcessing)
+                            && item.rd == 14
+                            && matches!(
+                                item.dp_op,
+                                DpSimpleOp::Mov | DpSimpleOp::Add | DpSimpleOp::Sub
+                            )))
+                {
+                    is_lr_writer[idx] = true;
+                }
+
+                if (raw & 0x000F_0000) == 0x000F_0000 {
+                    pc_rel_candidates.push(slot);
+                }
+                if (item.rd == 15
+                    && matches!(item.kind, InsnKind::DataProcessing)
+                    && matches!(item.dp_op, DpSimpleOp::Mov)
+                    && !item.has_imm
+                    && (raw & 0xFF0) == 0)
+                    || (raw & 0x0FFF_FFF0) == 0x012F_FF10
+                {
+                    const_pc_candidates.push(slot);
+                }
+                if (raw & 0x0FFF_FFF0) == 0x008F_F100 && (raw & 0xF) != 15 {
+                    add_pc_candidates.push(slot);
+                }
+                if item.rd == 15
+                    && matches!(item.kind, InsnKind::DataProcessing)
+                    && matches!(item.dp_op, DpSimpleOp::Add)
+                    && !item.has_imm
+                    && item.is_always()
+                    && (raw & 0xFF0) == 0
+                {
+                    base_rel_candidates.push(slot);
+                }
+
+                if raw == 0 {
+                    ascii_qual[idx] = true;
+                    utf16_qual[idx] = true;
+                    continue;
+                }
+                let b = raw.to_le_bytes();
+                if ascii_byte_ok(b[0])
+                    && ascii_byte_ok(b[1])
+                    && ascii_byte_ok(b[2])
+                    && ascii_byte_ok(b[3])
+                {
+                    ascii_qual[idx] = true;
+                    ascii_nz[idx] = true;
+                }
+                let u0 = (raw & 0xFFFF) as u16;
+                let u1 = (raw >> 16) as u16;
+                if utf16_unit_ok(u0) && utf16_unit_ok(u1) {
+                    utf16_qual[idx] = true;
+                    utf16_nz[idx] = true;
+                }
+                let pc = img.slot_to_pc(slot);
+                let target = pc.wrapping_add(raw);
+                if (target & 3) == 0 && target >= img_start && target < img_end {
+                    if let Some(ts) = img.pc_to_slot(target) {
+                        let td = img.decoded[ts];
+                        if (td.raw >> 28) == 0xE && !matches!(td.kind, InsnKind::Unknown) {
+                            relptr_qual[idx] = true;
+                        }
                     }
                 }
             }
+            (
+                ascii_qual,
+                ascii_nz,
+                utf16_qual,
+                utf16_nz,
+                relptr_qual,
+                is_lr_writer,
+                pc_rel_candidates,
+                const_pc_candidates,
+                add_pc_candidates,
+                base_rel_candidates,
+            )
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map(|w| w.get())
+            .unwrap_or(1)
+            .min(8);
+        let (
+            ascii_qual,
+            ascii_nz,
+            utf16_qual,
+            utf16_nz,
+            relptr_qual,
+            is_lr_writer,
+            pc_rel_candidates,
+            const_pc_candidates,
+            add_pc_candidates,
+            base_rel_candidates,
+        ) = if workers <= 1 || n < 16_384 {
+            build_range(0, n)
+        } else {
+            let chunk = (n + workers - 1) / workers;
+            let parts = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                let mut lo = 0;
+                while lo < n {
+                    let hi = (lo + chunk).min(n);
+                    handles.push(scope.spawn(move || build_range(lo, hi)));
+                    lo = hi;
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let mut ascii_qual = Vec::with_capacity(n);
+            let mut ascii_nz = Vec::with_capacity(n);
+            let mut utf16_qual = Vec::with_capacity(n);
+            let mut utf16_nz = Vec::with_capacity(n);
+            let mut relptr_qual = Vec::with_capacity(n);
+            let mut is_lr_writer = Vec::with_capacity(n);
+            let mut pc_rel_candidates = Vec::new();
+            let mut const_pc_candidates = Vec::new();
+            let mut add_pc_candidates = Vec::new();
+            let mut base_rel_candidates = Vec::new();
+            for (aq, an, uq, un, rq, lr, pr, cp, ap, br) in parts {
+                ascii_qual.extend(aq);
+                ascii_nz.extend(an);
+                utf16_qual.extend(uq);
+                utf16_nz.extend(un);
+                relptr_qual.extend(rq);
+                is_lr_writer.extend(lr);
+                pc_rel_candidates.extend(pr);
+                const_pc_candidates.extend(cp);
+                add_pc_candidates.extend(ap);
+                base_rel_candidates.extend(br);
+            }
+            (
+                ascii_qual,
+                ascii_nz,
+                utf16_qual,
+                utf16_nz,
+                relptr_qual,
+                is_lr_writer,
+                pc_rel_candidates,
+                const_pc_candidates,
+                add_pc_candidates,
+                base_rel_candidates,
+            )
+        };
+
+        // Sliding 16-instruction window: true iff any of [slot-16..slot-1] can seed
+        // `static_return_address_before`.
+        let mut has_lr_write_prev16 = vec![false; n];
+        let mut ttl = 0u8;
+        for slot in 0..n {
+            has_lr_write_prev16[slot] = ttl > 0;
+            if is_lr_writer[slot] {
+                ttl = 16;
+            } else if ttl > 0 {
+                ttl -= 1;
+            }
         }
-        Self { ascii_qual, ascii_nz, utf16_qual, utf16_nz, relptr_qual }
+
+        // Compact 1-byte-per-slot walk_cfg classification (fits inside L2 cache).
+        let build_walk_slice = |lo: usize, hi: usize, has_lr: &[bool]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(hi - lo);
+            for slot in lo..hi {
+                let item = img.decoded[slot];
+                let op = match item.kind {
+                    InsnKind::Unknown => WALK_UNKNOWN,
+                    InsnKind::VfpSimd => WALK_LINEAR,
+                    InsnKind::DataProcessing => {
+                        if item.rd == 15 || (item.raw >= 0xF000_0000 && item.stops_linear) {
+                            WALK_SLOW
+                        } else {
+                            WALK_LINEAR
+                        }
+                    }
+                    InsnKind::Memory => {
+                        if (item.load && item.rd == 15)
+                            || (item.raw >= 0xF000_0000 && item.stops_linear)
+                        {
+                            WALK_SLOW
+                        } else {
+                            WALK_LINEAR
+                        }
+                    }
+                    InsnKind::Branch => {
+                        if item.cond == 15 || has_lr[slot] {
+                            WALK_SLOW
+                        } else if item.is_always() {
+                            WALK_BRANCH_UNCOND
+                        } else {
+                            WALK_BRANCH_COND
+                        }
+                    }
+                    InsnKind::Call => {
+                        if item.cond == 15 {
+                            WALK_SLOW
+                        } else {
+                            let pc = img.slot_to_pc(slot);
+                            if item.is_always()
+                                && item
+                                    .branch_target(pc)
+                                    .map_or(false, |t| inline_argument_callee(img, t))
+                            {
+                                WALK_SLOW
+                            } else {
+                                WALK_CALL
+                            }
+                        }
+                    }
+                    InsnKind::IndirectBranch | InsnKind::Svc => WALK_SLOW,
+                    _ => {
+                        if item.stops_linear {
+                            WALK_SLOW
+                        } else {
+                            WALK_LINEAR
+                        }
+                    }
+                };
+                out.push(op);
+            }
+            out
+        };
+
+        let (ascii_runs, utf16_runs, relptr_runs, walk_op) = if workers <= 1 || n < 16_384 {
+            (
+                collect_maximal_runs(&ascii_qual, 2),
+                collect_maximal_runs(&utf16_qual, 2),
+                collect_maximal_runs(&relptr_qual, 8),
+                build_walk_slice(0, n, &has_lr_write_prev16),
+            )
+        } else {
+            let (a_runs, u_runs, r_runs, walk_parts) = std::thread::scope(|scope| {
+                let ha = scope.spawn(|| collect_maximal_runs(&ascii_qual, 2));
+                let hu = scope.spawn(|| collect_maximal_runs(&utf16_qual, 2));
+                let hr = scope.spawn(|| collect_maximal_runs(&relptr_qual, 8));
+                let chunk = (n + workers - 1) / workers;
+                let has_lr_ref = &has_lr_write_prev16;
+                let mut wh = Vec::with_capacity(workers);
+                let mut lo = 0;
+                while lo < n {
+                    let hi = (lo + chunk).min(n);
+                    wh.push(scope.spawn(move || build_walk_slice(lo, hi, has_lr_ref)));
+                    lo = hi;
+                }
+                let parts: Vec<Vec<u8>> = wh.into_iter().map(|h| h.join().unwrap()).collect();
+                (
+                    ha.join().unwrap(),
+                    hu.join().unwrap(),
+                    hr.join().unwrap(),
+                    parts,
+                )
+            });
+            let mut walk_op = Vec::with_capacity(n);
+            for p in walk_parts {
+                walk_op.extend(p);
+            }
+            (a_runs, u_runs, r_runs, walk_op)
+        };
+
+        Self {
+            ascii_nz,
+            utf16_nz,
+            ascii_runs,
+            utf16_runs,
+            relptr_runs,
+            walk_op,
+            has_lr_write_prev16,
+            pc_rel_candidates,
+            const_pc_candidates,
+            add_pc_candidates,
+            base_rel_candidates,
+        }
     }
 }
 
@@ -545,8 +1070,18 @@ pub fn base_relative_switch_tables(
     reachable: &[bool],
     slot_domain: &[bool],
 ) -> BTreeMap<u32, (u32, Vec<u32>)> {
+    let all_slots: Vec<usize> = (0..img.num_slots).collect();
+    base_relative_switch_tables_indexed(img, reachable, Some(slot_domain), &all_slots)
+}
+
+pub fn base_relative_switch_tables_indexed(
+    img: &CodeImage,
+    reachable: &[bool],
+    slot_domain: Option<&[bool]>,
+    candidates: &[usize],
+) -> BTreeMap<u32, (u32, Vec<u32>)> {
     let mut result = BTreeMap::new();
-    for slot in 0..img.num_slots {
+    for &slot in candidates {
         if !reachable[slot] {
             continue;
         }
@@ -579,28 +1114,36 @@ pub fn base_relative_switch_tables(
                 found_load = Some((lpc, cand));
                 break;
             }
-            let Some(wm) = cand.linear_register_writes_mask() else { break };
+            let Some(wm) = cand.linear_register_writes_mask() else {
+                break;
+            };
             if (wm & stop_mask) != 0 {
                 break;
             }
         }
-        let Some((load_pc, load)) = found_load else { continue };
+        let Some((load_pc, load)) = found_load else {
+            continue;
+        };
         let base_reg = ((load.raw >> 16) & 15) as u8;
         let val_reg = ((load.raw >> 12) & 15) as u8;
         if base_reg == val_reg {
             continue;
         }
-        if !((branch.rn == base_reg && branch.rm == val_reg) || (branch.rn == val_reg && branch.rm == base_reg)) {
+        if !((branch.rn == base_reg && branch.rm == val_reg)
+            || (branch.rn == val_reg && branch.rm == base_reg))
+        {
             continue;
         }
-        let Some(tbl_base) = static_register_before(img, reachable, None, load_pc, base_reg, false) else {
+        let Some(tbl_base) =
+            static_register_before(img, Some(reachable), None, load_pc, base_reg, false)
+        else {
             continue;
         };
         let mut words = Vec::new();
         for i in 0..256u32 {
             let wpc = tbl_base.wrapping_add(i * 4);
             let Some(ws) = img.pc_to_slot(wpc) else { break };
-            if !slot_domain[ws] || reachable[ws] {
+            if slot_domain.map_or(false, |d| !d[ws]) || reachable[ws] {
                 break;
             }
             let off = img.words[ws];
@@ -609,8 +1152,10 @@ pub fn base_relative_switch_tables(
                 continue;
             }
             let target = tbl_base.wrapping_add(off);
-            let Some(ts) = img.pc_to_slot(target) else { break };
-            if !slot_domain[ts] || target == wpc {
+            let Some(ts) = img.pc_to_slot(target) else {
+                break;
+            };
+            if slot_domain.map_or(false, |d| !d[ts]) || target == wpc {
                 break;
             }
             let dec = img.decoded[ts];
@@ -626,7 +1171,10 @@ pub fn base_relative_switch_tables(
                 break;
             }
         }
-        let nz_count = words.iter().filter(|&&w| img.word_at_pc(w) != Some(0)).count();
+        let nz_count = words
+            .iter()
+            .filter(|&&w| img.word_at_pc(w) != Some(0))
+            .count();
         if nz_count >= 2 && words.len() < 256 {
             result.insert(pc, (tbl_base, words));
         }
@@ -636,12 +1184,18 @@ pub fn base_relative_switch_tables(
 
 /// Unconditional `ADD pc, pc, Rm, LSL #2` followed by `NOP` and a contiguous run of
 /// unconditional `B` trampolines (e.g. ARMCC soft-float helper jump tables like `__fpl_fcheck_NaN2`).
-pub fn add_pc_branch_tables(
+pub fn add_pc_branch_tables(img: &CodeImage, reachable: &[bool]) -> BTreeMap<u32, Vec<u32>> {
+    let all_slots: Vec<usize> = (0..img.num_slots).collect();
+    add_pc_branch_tables_indexed(img, reachable, &all_slots)
+}
+
+pub fn add_pc_branch_tables_indexed(
     img: &CodeImage,
     reachable: &[bool],
+    candidates: &[usize],
 ) -> BTreeMap<u32, Vec<u32>> {
     let mut result = BTreeMap::new();
-    for slot in 0..img.num_slots {
+    for &slot in candidates {
         if !reachable[slot] {
             continue;
         }
@@ -656,7 +1210,9 @@ pub fn add_pc_branch_tables(
             }
             continue;
         }
-        let Some(nop_w) = img.word_at_pc(pc.wrapping_add(4)) else { continue };
+        let Some(nop_w) = img.word_at_pc(pc.wrapping_add(4)) else {
+            continue;
+        };
         if nop_w != 0xE1A0_0000 && nop_w != 0xE320_F000 {
             continue;
         }
@@ -745,9 +1301,23 @@ fn bounded_add_pc_table(img: &CodeImage, pc: u32, raw: u32) -> Option<Vec<u32>> 
     Some(cases)
 }
 
-pub fn constant_pc_targets(img: &CodeImage, reachable: &[bool], valid_domain: &[bool]) -> BTreeMap<u32, u32> {
+pub fn constant_pc_targets(
+    img: &CodeImage,
+    reachable: &[bool],
+    valid_domain: &[bool],
+) -> BTreeMap<u32, u32> {
+    let all_slots: Vec<usize> = (0..img.num_slots).collect();
+    constant_pc_targets_indexed(img, reachable, Some(valid_domain), &all_slots)
+}
+
+pub fn constant_pc_targets_indexed(
+    img: &CodeImage,
+    reachable: &[bool],
+    valid_domain: Option<&[bool]>,
+    candidates: &[usize],
+) -> BTreeMap<u32, u32> {
     let mut out = BTreeMap::new();
-    for slot in 0..img.num_slots {
+    for &slot in candidates {
         if !reachable[slot] {
             continue;
         }
@@ -768,9 +1338,11 @@ pub fn constant_pc_targets(img: &CodeImage, reachable: &[bool], valid_domain: &[
             continue;
         };
         let pc = img.slot_to_pc(slot);
-        if let Some(target) = static_register_before(img, reachable, None, pc, reg, false) {
+        if let Some(target) = static_register_before(img, Some(reachable), None, pc, reg, false) {
             if let Some(ts) = img.pc_to_slot(target) {
-                if valid_domain[ts] && !matches!(img.decoded[ts].kind, InsnKind::Unknown | InsnKind::Svc) {
+                if valid_domain.map_or(true, |d| d[ts])
+                    && !matches!(img.decoded[ts].kind, InsnKind::Unknown | InsnKind::Svc)
+                {
                     out.insert(pc, target);
                 }
             }
@@ -822,30 +1394,26 @@ fn literal_targets(
     let mut targets = vec![false; n];
     let mut sources: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut dyn_entries: BTreeSet<u32> = BTreeSet::new();
-    let all_slots = vec![true; n];
 
     let img_start = img.base;
     let img_end = img_start.wrapping_add(img.bytes.len() as u32);
 
-    let add_lit = |word_pc: u32, src_pc: u32, targets: &mut [bool], sources: &mut BTreeMap<u32, Vec<u32>>| {
-        if let Some(ws) = img.pc_to_slot(word_pc) {
-            targets[ws] = true;
-            if build_sources {
-                sources.entry(word_pc).or_default().push(src_pc);
+    let add_lit =
+        |word_pc: u32, src_pc: u32, targets: &mut [bool], sources: &mut BTreeMap<u32, Vec<u32>>| {
+            if let Some(ws) = img.pc_to_slot(word_pc) {
+                targets[ws] = true;
+                if build_sources {
+                    sources.entry(word_pc).or_default().push(src_pc);
+                }
             }
-        }
-    };
+        };
 
-    for slot in 0..n {
+    for &slot in &emb.pc_rel_candidates {
         if !reachable[slot] {
             continue;
         }
         let item = img.decoded[slot];
         let raw = item.raw;
-        // Fast filter: only PC-relative memory, VLDR [pc], or LDR pc, [pc, Rm, lsl #2]
-        if (raw & 0x000F_0000) != 0x000F_0000 {
-            continue;
-        }
         let pc = img.slot_to_pc(slot);
 
         if matches!(item.kind, InsnKind::Memory) && item.load && item.rn == 15 && item.has_imm {
@@ -905,7 +1473,12 @@ fn literal_targets(
                 for cand in candidates.into_iter().flatten() {
                     if let Some(words) = ascii_cstr_literal_words(img, cand) {
                         for w in 0..words {
-                            add_lit(cand.wrapping_add((w as u32) * 4), pc, &mut targets, &mut sources);
+                            add_lit(
+                                cand.wrapping_add((w as u32) * 4),
+                                pc,
+                                &mut targets,
+                                &mut sources,
+                            );
                         }
                     }
                 }
@@ -942,7 +1515,8 @@ fn literal_targets(
                     }
                     break;
                 }
-                if (matches!(cand.kind, InsnKind::Branch | InsnKind::IndirectBranch) && cand.is_always())
+                if (matches!(cand.kind, InsnKind::Branch | InsnKind::IndirectBranch)
+                    && cand.is_always())
                     || cand.writes_pc()
                 {
                     break;
@@ -988,15 +1562,17 @@ fn literal_targets(
     }
 
     // Constant PC targets, `ADD pc, pc, Rm, lsl #2` branch tables, & base-relative switch tables.
-    for (_, target) in constant_pc_targets(img, reachable, &all_slots) {
+    for (_, target) in constant_pc_targets_indexed(img, reachable, None, &emb.const_pc_candidates) {
         dyn_entries.insert(target);
     }
-    for (_, cases) in add_pc_branch_tables(img, reachable) {
+    for (_, cases) in add_pc_branch_tables_indexed(img, reachable, &emb.add_pc_candidates) {
         for c in cases {
             dyn_entries.insert(c);
         }
     }
-    for (site, (tbl_base, words)) in base_relative_switch_tables(img, reachable, &all_slots) {
+    for (site, (tbl_base, words)) in
+        base_relative_switch_tables_indexed(img, reachable, None, &emb.base_rel_candidates)
+    {
         for w in words {
             add_lit(w, site, &mut targets, &mut sources);
             if let Some(raw_off) = img.word_at_pc(w) {
@@ -1007,25 +1583,23 @@ fn literal_targets(
         }
     }
 
-    // Embedded ASCII runs (unreachable slots, >= 2 words, contains 0, >= 4 printable, not UTF-16).
-    {
-        let mut s = 0usize;
-        while s < n {
-            if reachable[s] || !emb.ascii_qual[s] {
+    // Embedded ASCII runs (unreachable sub-runs inside precomputed maximal ASCII runs).
+    for &(run_lo, run_hi) in &emb.ascii_runs {
+        let mut s = run_lo;
+        while s < run_hi {
+            if reachable[s] {
                 s += 1;
                 continue;
             }
             let lo = s;
             let mut has_nz = false;
-            while s < n && !reachable[s] && emb.ascii_qual[s] {
+            while s < run_hi && !reachable[s] {
                 has_nz |= emb.ascii_nz[s];
                 s += 1;
             }
             let hi = s; // exclusive
             if has_nz && hi - lo >= 2 {
-                let start_off = lo * 4;
-                let end_off = hi * 4;
-                let data = &img.bytes[start_off..end_off];
+                let data = &img.bytes[lo * 4..hi * 4];
                 let zeros = data.iter().filter(|&&b| b == 0).count();
                 if zeros > 0 && (data.len() - zeros) >= 4 {
                     let mut term_idx = (hi - lo) * 2;
@@ -1052,32 +1626,45 @@ fn literal_targets(
         }
     }
 
-    // Embedded UTF-16 runs.
-    {
-        let mut s = 0usize;
-        while s < n {
-            if reachable[s] || !emb.utf16_qual[s] {
+    // Embedded UTF-16 runs (zero-allocation scan over precomputed maximal UTF-16 runs).
+    for &(run_lo, run_hi) in &emb.utf16_runs {
+        let mut s = run_lo;
+        while s < run_hi {
+            if reachable[s] {
                 s += 1;
                 continue;
             }
             let lo = s;
             let mut has_nz = false;
-            while s < n && !reachable[s] && emb.utf16_qual[s] {
+            while s < run_hi && !reachable[s] {
                 has_nz |= emb.utf16_nz[s];
                 s += 1;
             }
             let hi = s;
             if has_nz && hi - lo >= 2 {
                 let data = &img.bytes[lo * 4..hi * 4];
-                let mut units: Vec<u16> = data
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                if units.contains(&0) {
-                    while units.last() == Some(&0) {
-                        units.pop();
+                let unit_count = data.len() / 2;
+                let mut trimmed = unit_count;
+                let mut has_zero = false;
+                while trimmed > 0 {
+                    let o = (trimmed - 1) * 2;
+                    if u16::from_le_bytes([data[o], data[o + 1]]) == 0 {
+                        has_zero = true;
+                        trimmed -= 1;
+                    } else {
+                        break;
                     }
-                    if units.len() >= 2 && units.iter().all(|&u| u != 0) {
+                }
+                if has_zero && trimmed >= 2 {
+                    let mut all_nz = true;
+                    for idx in 0..trimmed {
+                        let o = idx * 2;
+                        if u16::from_le_bytes([data[o], data[o + 1]]) == 0 {
+                            all_nz = false;
+                            break;
+                        }
+                    }
+                    if all_nz {
                         let first_zero = data.iter().position(|&b| b == 0).unwrap_or(data.len());
                         let prefix = &data[..first_zero];
                         let looks_ascii =
@@ -1095,15 +1682,15 @@ fn literal_targets(
     }
 
     // Embedded relative pointer tables (>= 8 consecutive qualifying unreachable words).
-    {
-        let mut s = 0usize;
-        while s < n {
-            if reachable[s] || !emb.relptr_qual[s] {
+    for &(run_lo, run_hi) in &emb.relptr_runs {
+        let mut s = run_lo;
+        while s < run_hi {
+            if reachable[s] {
                 s += 1;
                 continue;
             }
             let lo = s;
-            while s < n && !reachable[s] && emb.relptr_qual[s] {
+            while s < run_hi && !reachable[s] {
                 s += 1;
             }
             if s - lo >= 8 {
@@ -1130,6 +1717,7 @@ fn fixed_point_flow(
     img: &CodeImage,
     emb: &EmbeddedPrecomp,
     stable_entries: &[u32],
+    need_sources: bool,
 ) -> (WalkResult, Vec<bool>, BTreeMap<u32, Vec<u32>>, usize) {
     let n = img.num_slots;
     let mut literal_data = vec![false; n];
@@ -1137,6 +1725,16 @@ fn fixed_point_flow(
     let mut last_lits: Option<Vec<bool>> = None;
     let mut last_reach: Option<Vec<bool>> = None;
     let mut last_dyn: Option<BTreeSet<u32>> = None;
+    let mut new_lits = vec![false; n];
+
+    let build_final_sources = |reachable: &[bool], lits: &[bool]| -> BTreeMap<u32, Vec<u32>> {
+        if !need_sources {
+            return BTreeMap::new();
+        }
+        let (_, mut sources, _) = literal_targets(img, emb, reachable, true);
+        sources.retain(|&w, _| img.pc_to_slot(w).map(|s| lits[s]).unwrap_or(false));
+        sources
+    };
 
     for iter in 1..=32usize {
         let mut entries = stable_entries.to_vec();
@@ -1144,15 +1742,17 @@ fn fixed_point_flow(
         entries.sort_unstable();
         entries.dedup();
 
-        let flow = walk_cfg(img, &entries, &literal_data);
+        let flow = walk_cfg(img, emb, &entries, &literal_data);
         let (targets, _, jump_targets) = literal_targets(img, emb, &flow.reachable, false);
         let mut new_dyn = dynamic_entries.clone();
         new_dyn.extend(jump_targets);
 
-        let mut new_lits = vec![false; n];
         for i in 0..n {
-            if targets[i] && !flow.control_targets[i] && !new_dyn.contains(&img.slot_to_pc(i)) {
-                new_lits[i] = true;
+            new_lits[i] = targets[i] && !flow.control_targets[i];
+        }
+        for &pc in &new_dyn {
+            if let Some(s) = img.pc_to_slot(pc) {
+                new_lits[s] = false;
             }
         }
 
@@ -1160,13 +1760,11 @@ fn fixed_point_flow(
             && last_reach.as_ref() == Some(&flow.reachable)
             && last_dyn.as_ref() == Some(&new_dyn);
         if same_as_last {
-            let (_, mut sources, _) = literal_targets(img, emb, &flow.reachable, true);
-            sources.retain(|&w, _| img.pc_to_slot(w).map(|s| new_lits[s]).unwrap_or(false));
+            let sources = build_final_sources(&flow.reachable, &new_lits);
             return (flow, new_lits, sources, iter);
         }
         if new_lits == literal_data && new_dyn == dynamic_entries {
-            let (_, mut sources, _) = literal_targets(img, emb, &flow.reachable, true);
-            sources.retain(|&w, _| img.pc_to_slot(w).map(|s| new_lits[s]).unwrap_or(false));
+            let sources = build_final_sources(&flow.reachable, &new_lits);
             return (flow, new_lits, sources, iter + 1);
         }
         if iter == 32 {
@@ -1175,18 +1773,21 @@ fn fixed_point_flow(
             // fewer marks, so code stays code; a load from an unmarked word is an ordinary load.
             let marks = |l: &[bool]| l.iter().filter(|&&b| b).count();
             let (flow, lits) = if marks(&new_lits) < marks(&literal_data) {
-                (walk_cfg(img, &entries, &new_lits), new_lits)
+                (walk_cfg(img, emb, &entries, &new_lits), new_lits)
             } else {
                 (flow, literal_data)
             };
-            let (_, mut sources, _) = literal_targets(img, emb, &flow.reachable, true);
-            sources.retain(|&w, _| img.pc_to_slot(w).map(|s| lits[s]).unwrap_or(false));
+            let sources = build_final_sources(&flow.reachable, &lits);
             return (flow, lits, sources, iter);
         }
-        last_lits = Some(new_lits.clone());
+        if let Some(ref mut ll) = last_lits {
+            ll.copy_from_slice(&new_lits);
+        } else {
+            last_lits = Some(new_lits.clone());
+        }
         last_reach = Some(flow.reachable);
         last_dyn = Some(new_dyn.clone());
-        literal_data = new_lits;
+        std::mem::swap(&mut literal_data, &mut new_lits);
         dynamic_entries = new_dyn;
     }
     unreachable!("the 32nd iteration returns");
@@ -1208,9 +1809,8 @@ fn follows_this_adjust_thunk(img: &CodeImage, ts: usize) -> bool {
 /// address is also referenced as a callback pointer (for example via `__aeabi_vec_ctor`),
 /// it still needs its own function entry even though the wrapper already reached it.
 fn follows_epilogue_fallthrough(img: &CodeImage, ts: usize) -> bool {
-    let is_pop_lr_no_pc = |w: u32| {
-        (w & 0xFFFF_C000) == 0xE8BD_4000 || (w & 0xFFFF_F000) == 0xE49D_E000
-    };
+    let is_pop_lr_no_pc =
+        |w: u32| (w & 0xFFFF_C000) == 0xE8BD_4000 || (w & 0xFFFF_F000) == 0xE49D_E000;
     (ts >= 1 && is_pop_lr_no_pc(img.words[ts - 1]))
         || (ts >= 2
             && matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000)
@@ -1225,16 +1825,16 @@ fn pointer_entry_roots(
     in_text_only: Option<bool>,
 ) -> BTreeSet<u32> {
     let mut roots = BTreeSet::new();
-    for (idx, &target) in img.words.iter().enumerate() {
+    let (start_idx, end_idx) = match in_text_only {
+        Some(true) => (0, img.num_slots.min(img.words.len())),
+        Some(false) => (img.num_slots.min(img.words.len()), img.words.len()),
+        None => (0, img.words.len()),
+    };
+    for idx in start_idx..end_idx {
+        let target = img.words[idx];
         let src_pc = img.base.wrapping_add((idx as u32) << 2);
-        let in_text = img.pc_to_slot(src_pc).is_some();
-        if let Some(want_text) = in_text_only {
-            if in_text != want_text {
-                continue;
-            }
-        }
-        if let Some(ss) = img.pc_to_slot(src_pc) {
-            if flow.reachable[ss] || flow.unknown_stops[ss] {
+        if idx < img.num_slots {
+            if flow.reachable[idx] || flow.unknown_stops[idx] {
                 continue;
             }
             // Skip `.text` switch-table words (`ldr<cc> pc, [pc, Rm, lsl #2]`), which point
@@ -1250,7 +1850,9 @@ fn pointer_entry_roots(
                 }
             }
         }
-        let Some(ts) = img.pc_to_slot(target) else { continue };
+        let Some(ts) = img.pc_to_slot(target) else {
+            continue;
+        };
         if literal_data[ts] {
             continue;
         }
@@ -1286,12 +1888,20 @@ fn pointer_entry_roots(
 /// from splitting mid-block code into spurious `address_taken_*` functions).
 pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutput {
     let emb = EmbeddedPrecomp::build(img);
+    address_aware_flow_with_precomp(img, &emb, initial_entries)
+}
+
+pub fn address_aware_flow_with_precomp(
+    img: &CodeImage,
+    emb: &EmbeddedPrecomp,
+    initial_entries: &[u32],
+) -> FlowOutput {
     let mut stable: Vec<u32> = initial_entries.to_vec();
     stable.sort_unstable();
     stable.dedup();
 
-    let (mut flow, mut literal_data, mut literal_sources, mut iters) =
-        fixed_point_flow(img, &emb, &stable);
+    let (mut flow, mut literal_data, _, mut iters) = fixed_point_flow(img, emb, &stable, false);
+    let mut literal_sources;
 
     // Phase 1: `.rodata` / `.data` function-pointer tables (vtables, static callbacks).
     let mut ptr_roots = pointer_entry_roots(img, &flow, &literal_data, None, Some(false));
@@ -1300,11 +1910,15 @@ pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutpu
         all_entries.extend(ptr_roots.iter().copied());
         all_entries.sort_unstable();
         all_entries.dedup();
-        let res = fixed_point_flow(img, &emb, &all_entries);
+        let res = fixed_point_flow(img, emb, &all_entries, true);
         flow = res.0;
         literal_data = res.1;
         literal_sources = res.2;
         iters = res.3;
+    } else {
+        let (_, mut sources, _) = literal_targets(img, emb, &flow.reachable, true);
+        sources.retain(|&w, _| img.pc_to_slot(w).map(|s| literal_data[s]).unwrap_or(false));
+        literal_sources = sources;
     }
 
     // Phase 2: `.text` literal-pool function pointers (excluding switch-table words and
@@ -1326,7 +1940,7 @@ pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutpu
             all_entries.extend(text_ptr_roots.iter().copied());
             all_entries.sort_unstable();
             all_entries.dedup();
-            let res = fixed_point_flow(img, &emb, &all_entries);
+            let res = fixed_point_flow(img, emb, &all_entries, true);
             flow = res.0;
             literal_data = res.1;
             literal_sources = res.2;

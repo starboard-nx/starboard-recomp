@@ -25,7 +25,7 @@ use std::time::Instant;
 use starboard_arm32_to_a64::game_config::{load_game_config, StarboardGameConfig};
 use starboard_arm32_to_a64::ir::build_ir_from_program;
 use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOptions};
-use starboard_ctr_discover::{discover_program, parse_exheader_segments};
+use starboard_ctr_discover::{discover_program_fast, parse_exheader_segments};
 
 use crate::ctr_extract::{
     load_supported_versions, prepare_dump_for_setup, SupportedVersion,
@@ -638,7 +638,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         let t_aot = Instant::now();
         let aot_out = (|| {
             let segs = parse_exheader_segments(ex_bytes)?;
-            let (disc, _) = discover_program(code_bytes, ex_bytes, "ctr")?;
+            let (disc, _) = discover_program_fast(code_bytes, ex_bytes, "ctr")?;
 
             let closed_entries: HashSet<u32> = disc
                 .functions

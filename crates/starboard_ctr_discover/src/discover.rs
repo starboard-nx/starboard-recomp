@@ -10,8 +10,8 @@ use starboard_arm32::{
 };
 
 use crate::flow::{
-    add_pc_branch_tables, address_aware_flow, base_relative_switch_tables, constant_pc_targets,
-    CodeImage,
+    add_pc_branch_tables_indexed, address_aware_flow_with_precomp,
+    base_relative_switch_tables_indexed, constant_pc_targets_indexed, CodeImage, EmbeddedPrecomp,
 };
 
 pub const PAGE_SIZE: u32 = 0x1000;
@@ -39,7 +39,11 @@ pub fn parse_exheader_segments(exheader: &[u8]) -> Result<CodeSegments, String> 
         let address = u32::from_le_bytes(exheader[at..at + 4].try_into().unwrap());
         let pages = u32::from_le_bytes(exheader[at + 4..at + 8].try_into().unwrap());
         let size = u32::from_le_bytes(exheader[at + 8..at + 12].try_into().unwrap()) as usize;
-        let seg = SegmentInfo { address, offset, size };
+        let seg = SegmentInfo {
+            address,
+            offset,
+            size,
+        };
         offset += (pages as usize) * (PAGE_SIZE as usize);
         seg
     };
@@ -75,7 +79,11 @@ pub fn data_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
 /// address and calls the result), so no word holds a function's address: A Link Between
 /// Worlds' initializers are found only this way. The target must be word-aligned and an
 /// unconditional instruction the decoder knows, as for relative tables in `.text`.
-pub fn data_relative_code_pointers(code: &[u8], segs: &CodeSegments, img: &CodeImage) -> BTreeSet<u32> {
+pub fn data_relative_code_pointers(
+    code: &[u8],
+    segs: &CodeSegments,
+    img: &CodeImage,
+) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
     for seg in [segs.ro, segs.data] {
         let limit = (seg.offset + seg.size).min(code.len());
@@ -118,7 +126,11 @@ pub fn data_relative_code_pointers(code: &[u8], segs: &CodeSegments, img: &CodeI
 /// interpreter, but the ARM functions it calls must be translated, so these start Thumb
 /// walks. The ARM entries stay those of `data_relative_code_pointers` (a Thumb entry still
 /// ends an ARM run there).
-pub fn data_relative_thumb_pointers(code: &[u8], segs: &CodeSegments, img: &CodeImage) -> BTreeSet<u32> {
+pub fn data_relative_thumb_pointers(
+    code: &[u8],
+    segs: &CodeSegments,
+    img: &CodeImage,
+) -> BTreeSet<u32> {
     let text_start = segs.text.address;
     let text_end = text_start.wrapping_add(segs.text.size as u32);
     let mut out = BTreeSet::new();
@@ -142,7 +154,8 @@ pub fn data_relative_thumb_pointers(code: &[u8], segs: &CodeSegments, img: &Code
             }
             let slot = img.pc_to_slot(target)?;
             let d = img.decoded[slot];
-            ((d.raw >> 28) == 0xE && !matches!(d.kind, InsnKind::Unknown)).then_some((false, target))
+            ((d.raw >> 28) == 0xE && !matches!(d.kind, InsnKind::Unknown))
+                .then_some((false, target))
         };
         let mut i = 0;
         while i < words {
@@ -155,7 +168,12 @@ pub fn data_relative_thumb_pointers(code: &[u8], segs: &CodeSegments, img: &Code
                 i += 1;
             }
             if i - lo >= 8 {
-                out.extend((lo..i).filter_map(entry_of).filter(|&(thumb, _)| thumb).map(|(_, t)| t));
+                out.extend(
+                    (lo..i)
+                        .filter_map(entry_of)
+                        .filter(|&(thumb, _)| thumb)
+                        .map(|(_, t)| t),
+                );
             }
         }
     }
@@ -195,10 +213,13 @@ fn text_halfword(code: &[u8], segs: &CodeSegments, address: u32) -> Option<u16> 
 /// Whether the Thumb code at `target` starts with a `PUSH` that saves LR (16-bit, or
 /// the 32-bit `PUSH.W` encoding): how a Thumb function a pointer names begins.
 fn thumb_push_lr_at(code: &[u8], segs: &CodeSegments, target: u32) -> bool {
-    let Some(first) = text_halfword(code, segs, target) else { return false };
+    let Some(first) = text_halfword(code, segs, target) else {
+        return false;
+    };
     (first & 0xFF00) == 0xB500
         || (first == 0xE92D
-            && text_halfword(code, segs, target.wrapping_add(2)).map_or(false, |h| (h & 0x4000) != 0))
+            && text_halfword(code, segs, target.wrapping_add(2))
+                .map_or(false, |h| (h & 0x4000) != 0))
 }
 
 /// The report for `code`, looking for `BLX <imm>` only inside `blocks`
@@ -214,16 +235,19 @@ pub fn thumb_interworking_report(
     for (pc, count) in blocks {
         for i in 0..count {
             let site = pc.wrapping_add((i as u32) * 4);
-            let (Some(lo), Some(hi)) =
-                (text_halfword(code, segs, site), text_halfword(code, segs, site.wrapping_add(2)))
-            else {
+            let (Some(lo), Some(hi)) = (
+                text_halfword(code, segs, site),
+                text_halfword(code, segs, site.wrapping_add(2)),
+            ) else {
                 break;
             };
             let raw = u32::from(lo) | (u32::from(hi) << 16);
             if (raw & 0xFE00_0000) == 0xFA00_0000 {
                 let imm24 = (raw & 0x00FF_FFFF) as i32;
                 let offset = ((imm24 << 8) >> 6) as u32 | ((raw >> 23) & 2);
-                report.blx_immediate_sites.push((site, site.wrapping_add(8).wrapping_add(offset) | 1));
+                report
+                    .blx_immediate_sites
+                    .push((site, site.wrapping_add(8).wrapping_add(offset) | 1));
             }
         }
     }
@@ -287,11 +311,15 @@ pub fn thumb_called_arm_functions(
         while let Some(start) = work.pop() {
             let mut pc = start;
             while seen.insert(pc) {
-                let Some(hw) = text_halfword(code, segs, pc) else { break };
+                let Some(hw) = text_halfword(code, segs, pc) else {
+                    break;
+                };
                 let hw = u32::from(hw);
                 if (hw & 0xF800) == 0xF000 {
                     // BL/BLX pair: LR = PC + (imm11 << 12), then + (imm11 << 1).
-                    let Some(next) = text_halfword(code, segs, pc.wrapping_add(2)) else { break };
+                    let Some(next) = text_halfword(code, segs, pc.wrapping_add(2)) else {
+                        break;
+                    };
                     let next = u32::from(next);
                     let offset = sext(((hw & 0x7FF) << 12) | ((next & 0x7FF) << 1), 23);
                     let target = pc.wrapping_add(4).wrapping_add(offset);
@@ -325,9 +353,10 @@ pub fn thumb_called_arm_functions(
                 if (hw & 0xF800) == 0x4800 {
                     // LDR Rd, [PC, #imm8 * 4]: a Thumb function pointer in the literal pool.
                     let literal = (pc.wrapping_add(4) & !3).wrapping_add((hw & 0xFF) << 2);
-                    if let (Some(lo), Some(hi)) =
-                        (text_halfword(code, segs, literal), text_halfword(code, segs, literal.wrapping_add(2)))
-                    {
+                    if let (Some(lo), Some(hi)) = (
+                        text_halfword(code, segs, literal),
+                        text_halfword(code, segs, literal.wrapping_add(2)),
+                    ) {
                         let value = u32::from(lo) | (u32::from(hi) << 16);
                         if (value & 1) != 0 && thumb_push_lr_at(code, segs, value & !1) {
                             work.push(value & !1);
@@ -402,7 +431,11 @@ fn pc_relative_use(code: &[u8], offset: usize, end: usize, register: u32) -> Opt
             return Some(false);
         }
         if (word & 0x0E00_0000) == 0x0A00_0000 {
-            return if (word & (1 << 24)) != 0 && register <= 3 { Some(true) } else { None };
+            return if (word & (1 << 24)) != 0 && register <= 3 {
+                Some(true)
+            } else {
+                None
+            };
         }
         if (word & 0x0C00_0000) == 0x0000_0000 && rd == register {
             return None;
@@ -450,16 +483,27 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
         if (word & 0xFFFF_0000) == 0xE28F_0000 || (word & 0xFFFF_0000) == 0xE24F_0000 {
             let imm = (word & 0xFF).rotate_right(((word >> 8) & 15) * 2);
             let pc = text_addr.wrapping_add((idx as u32) << 2).wrapping_add(8);
-            let target = if (word & (1 << 23)) != 0 { pc.wrapping_add(imm) } else { pc.wrapping_sub(imm) };
+            let target = if (word & (1 << 23)) != 0 {
+                pc.wrapping_add(imm)
+            } else {
+                pc.wrapping_sub(imm)
+            };
             let rd = (word >> 12) & 15;
             let mut targets = vec![target];
             let next_off = (idx + 1) << 2;
             if next_off + 4 <= aligned_end {
                 let next = u32::from_le_bytes(code[next_off..next_off + 4].try_into().unwrap());
                 let add = (next & 0xFFF0_0000) == 0xE280_0000;
-                if (add || (next & 0xFFF0_0000) == 0xE240_0000) && (next >> 16) & 15 == rd && (next >> 12) & 15 == rd {
+                if (add || (next & 0xFFF0_0000) == 0xE240_0000)
+                    && (next >> 16) & 15 == rd
+                    && (next >> 12) & 15 == rd
+                {
                     let imm2 = (next & 0xFF).rotate_right(((next >> 8) & 15) * 2);
-                    targets.push(if add { target.wrapping_add(imm2) } else { target.wrapping_sub(imm2) });
+                    targets.push(if add {
+                        target.wrapping_add(imm2)
+                    } else {
+                        target.wrapping_sub(imm2)
+                    });
                 }
             }
             for target in targets {
@@ -480,7 +524,13 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
             if has_any {
                 let rn = ((word >> 16) & 15) as usize;
                 let rm = (word & 15) as usize;
-                let other = if rn == 15 { Some(rm) } else if rm == 15 { Some(rn) } else { None };
+                let other = if rn == 15 {
+                    Some(rm)
+                } else if rm == 15 {
+                    Some(rn)
+                } else {
+                    None
+                };
                 if let Some(o) = other {
                     if let Some(lit_val) = literals[o] {
                         let offset = idx << 2;
@@ -502,9 +552,7 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
             }
             continue;
         }
-        if has_any
-            && ((word & 0x0E00_0000) == 0x0A00_0000 || (word & 0x0FFF_FFD0) == 0x012F_FF10)
-        {
+        if has_any && ((word & 0x0E00_0000) == 0x0A00_0000 || (word & 0x0FFF_FFD0) == 0x012F_FF10) {
             literals = [None; 16];
             has_any = false;
         }
@@ -562,16 +610,45 @@ pub struct AotProgram {
     pub unclaimed_blocks: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoverOptions {
+    /// Compute SHA-256 digests for `code.bin`, every basic block, and every function.
+    /// Needed for JSON/CSV manifest output (`starboard-ctr-discover`), skipped when
+    /// compiling Switch AOT plugins directly.
+    pub compute_hashes: bool,
+    /// Populate per-block `SemanticCat` instruction histograms (used in JSON/CSV).
+    pub compute_categories: bool,
+}
+
+impl DiscoverOptions {
+    pub const fn full() -> Self {
+        Self {
+            compute_hashes: true,
+            compute_categories: true,
+        }
+    }
+
+    pub const fn for_aot() -> Self {
+        Self {
+            compute_hashes: false,
+            compute_categories: false,
+        }
+    }
+}
+
 fn switch_targets(
     img: &CodeImage,
+    emb: &EmbeddedPrecomp,
     literal_sources: &BTreeMap<u32, Vec<u32>>,
     valid_pcs: &[bool],
 ) -> BTreeMap<u32, Vec<u32>> {
     let mut mutable: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for (src, tgt) in constant_pc_targets(img, valid_pcs, valid_pcs) {
+    for (src, tgt) in
+        constant_pc_targets_indexed(img, valid_pcs, Some(valid_pcs), &emb.const_pc_candidates)
+    {
         mutable.entry(src).or_default().insert(tgt);
     }
-    for (src, cases) in add_pc_branch_tables(img, valid_pcs) {
+    for (src, cases) in add_pc_branch_tables_indexed(img, valid_pcs, &emb.add_pc_candidates) {
         let entry = mutable.entry(src).or_default();
         for c in cases {
             if img.pc_to_slot(c).map(|s| valid_pcs[s]).unwrap_or(false) {
@@ -585,7 +662,12 @@ fn switch_targets(
             lit_or_valid[s] = true;
         }
     }
-    for (src, (base, words)) in base_relative_switch_tables(img, valid_pcs, &lit_or_valid) {
+    for (src, (base, words)) in base_relative_switch_tables_indexed(
+        img,
+        valid_pcs,
+        Some(&lit_or_valid),
+        &emb.base_rel_candidates,
+    ) {
         let entry = mutable.entry(src).or_default();
         for w in words {
             if let Some(raw_off) = img.word_at_pc(w) {
@@ -599,7 +681,9 @@ fn switch_targets(
         }
     }
     for (&word, srcs) in literal_sources {
-        let Some(tgt) = img.word_at_pc(word) else { continue };
+        let Some(tgt) = img.word_at_pc(word) else {
+            continue;
+        };
         if !img.pc_to_slot(tgt).map(|s| valid_pcs[s]).unwrap_or(false) {
             continue;
         }
@@ -634,97 +718,294 @@ fn compute_successors(
             let tgt = item.branch_target(pc);
             if cond.is_none() && lr_ret.is_none() {
                 return match tgt {
-                    Some(t) => vec![AotEdge { site: pc, kind: "branch", target: Some(t), condition: None, value: None }],
+                    Some(t) => vec![AotEdge {
+                        site: pc,
+                        kind: "branch",
+                        target: Some(t),
+                        condition: None,
+                        value: None,
+                    }],
                     None => Vec::new(),
                 };
             }
             let mut edges = Vec::with_capacity(3);
             if let Some(t) = tgt {
-                edges.push(AotEdge { site: pc, kind: "branch", target: Some(t), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "branch",
+                    target: Some(t),
+                    condition: cond,
+                    value: None,
+                });
             }
             if let Some(r) = lr_ret {
-                edges.push(AotEdge { site: pc, kind: "resume", target: Some(r), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "resume",
+                    target: Some(r),
+                    condition: cond,
+                    value: None,
+                });
             }
             if cond.is_some() {
-                edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "fallthrough",
+                    target: Some(fallthrough),
+                    condition: cond,
+                    value: None,
+                });
             }
             edges
         }
         InsnKind::Call => {
             let mut edges = Vec::with_capacity(2);
             if let Some(t) = item.branch_target(pc) {
-                edges.push(AotEdge { site: pc, kind: "direct_call", target: Some(t), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "direct_call",
+                    target: Some(t),
+                    condition: cond,
+                    value: None,
+                });
             }
             // A call to an inline-argument callee resumes past the argument word.
             if let Some(r) = lr_ret {
-                edges.push(AotEdge { site: pc, kind: "resume", target: Some(r), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "resume",
+                    target: Some(r),
+                    condition: cond,
+                    value: None,
+                });
                 return edges;
             }
             let fallthrough_is_lit = cond.is_none()
-                && img.pc_to_slot(fallthrough).map_or(false, |s| literal_data[s]);
+                && img
+                    .pc_to_slot(fallthrough)
+                    .map_or(false, |s| literal_data[s]);
             if !fallthrough_is_lit {
-                edges.push(AotEdge { site: pc, kind: "resume", target: Some(fallthrough), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "resume",
+                    target: Some(fallthrough),
+                    condition: cond,
+                    value: None,
+                });
             }
             edges
         }
         InsnKind::IndirectBranch => {
             if item.is_return() {
-                let mut edges = vec![AotEdge { site: pc, kind: "return", target: None, condition: cond, value: None }];
+                let mut edges = vec![AotEdge {
+                    site: pc,
+                    kind: "return",
+                    target: None,
+                    condition: cond,
+                    value: None,
+                }];
                 if cond.is_some() {
-                    edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                    edges.push(AotEdge {
+                        site: pc,
+                        kind: "fallthrough",
+                        target: Some(fallthrough),
+                        condition: cond,
+                        value: None,
+                    });
                 }
                 return edges;
             }
             if item.is_register_call() || lr_ret.is_some() {
                 return vec![
-                    AotEdge { site: pc, kind: "indirect_call", target: None, condition: cond, value: None },
-                    AotEdge { site: pc, kind: "resume", target: Some(lr_ret.unwrap_or(fallthrough)), condition: cond, value: None },
+                    AotEdge {
+                        site: pc,
+                        kind: "indirect_call",
+                        target: None,
+                        condition: cond,
+                        value: None,
+                    },
+                    AotEdge {
+                        site: pc,
+                        kind: "resume",
+                        target: Some(lr_ret.unwrap_or(fallthrough)),
+                        condition: cond,
+                        value: None,
+                    },
                 ];
             }
             let mut edges = if let Some(tgts) = sw_targets.get(&pc) {
                 tgts.iter()
-                    .map(|&t| AotEdge { site: pc, kind: "switch_case", target: Some(t), condition: cond, value: None })
+                    .map(|&t| AotEdge {
+                        site: pc,
+                        kind: "switch_case",
+                        target: Some(t),
+                        condition: cond,
+                        value: None,
+                    })
                     .collect()
             } else {
-                vec![AotEdge { site: pc, kind: "indirect_branch", target: None, condition: cond, value: None }]
+                vec![AotEdge {
+                    site: pc,
+                    kind: "indirect_branch",
+                    target: None,
+                    condition: cond,
+                    value: None,
+                }]
             };
             if cond.is_some() {
-                edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "fallthrough",
+                    target: Some(fallthrough),
+                    condition: cond,
+                    value: None,
+                });
             }
             edges
         }
         InsnKind::Svc => vec![
-            AotEdge { site: pc, kind: "svc", target: None, condition: cond, value: Some(item.imm as u32) },
-            AotEdge { site: pc, kind: "resume", target: Some(fallthrough), condition: cond, value: None },
+            AotEdge {
+                site: pc,
+                kind: "svc",
+                target: None,
+                condition: cond,
+                value: Some(item.imm as u32),
+            },
+            AotEdge {
+                site: pc,
+                kind: "resume",
+                target: Some(fallthrough),
+                condition: cond,
+                value: None,
+            },
         ],
-        InsnKind::Unknown => vec![AotEdge { site: pc, kind: "unknown", target: None, condition: cond, value: None }],
+        InsnKind::Unknown => vec![AotEdge {
+            site: pc,
+            kind: "unknown",
+            target: None,
+            condition: cond,
+            value: None,
+        }],
         _ if item.writes_pc() => {
             if item.is_return() {
-                let mut edges = vec![AotEdge { site: pc, kind: "return", target: None, condition: cond, value: None }];
+                let mut edges = vec![AotEdge {
+                    site: pc,
+                    kind: "return",
+                    target: None,
+                    condition: cond,
+                    value: None,
+                }];
                 if cond.is_some() {
-                    edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                    edges.push(AotEdge {
+                        site: pc,
+                        kind: "fallthrough",
+                        target: Some(fallthrough),
+                        condition: cond,
+                        value: None,
+                    });
                 }
                 return edges;
             }
             if let Some(r) = lr_ret {
                 return vec![
-                    AotEdge { site: pc, kind: "indirect_call", target: None, condition: cond, value: None },
-                    AotEdge { site: pc, kind: "resume", target: Some(r), condition: cond, value: None },
+                    AotEdge {
+                        site: pc,
+                        kind: "indirect_call",
+                        target: None,
+                        condition: cond,
+                        value: None,
+                    },
+                    AotEdge {
+                        site: pc,
+                        kind: "resume",
+                        target: Some(r),
+                        condition: cond,
+                        value: None,
+                    },
                 ];
             }
             let mut edges = if let Some(tgts) = sw_targets.get(&pc) {
                 tgts.iter()
-                    .map(|&t| AotEdge { site: pc, kind: "switch_case", target: Some(t), condition: cond, value: None })
+                    .map(|&t| AotEdge {
+                        site: pc,
+                        kind: "switch_case",
+                        target: Some(t),
+                        condition: cond,
+                        value: None,
+                    })
                     .collect()
             } else {
-                vec![AotEdge { site: pc, kind: "indirect_branch", target: None, condition: cond, value: None }]
+                vec![AotEdge {
+                    site: pc,
+                    kind: "indirect_branch",
+                    target: None,
+                    condition: cond,
+                    value: None,
+                }]
             };
             if cond.is_some() {
-                edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                edges.push(AotEdge {
+                    site: pc,
+                    kind: "fallthrough",
+                    target: Some(fallthrough),
+                    condition: cond,
+                    value: None,
+                });
             }
             edges
         }
-        _ => vec![AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: None, value: None }],
+        _ => vec![AotEdge {
+            site: pc,
+            kind: "fallthrough",
+            target: Some(fallthrough),
+            condition: None,
+            value: None,
+        }],
+    }
+}
+
+const ALL_SEMANTIC_CATS: [SemanticCat; 18] = [
+    SemanticCat::Control,
+    SemanticCat::CoreAlu,
+    SemanticCat::CoreMemory,
+    SemanticCat::CoreSystem,
+    SemanticCat::DecodedBlockMemory,
+    SemanticCat::DecodedCoprocessor,
+    SemanticCat::DecodedDataProcessing,
+    SemanticCat::DecodedDataProcessingExtended,
+    SemanticCat::DecodedMediaBitfield,
+    SemanticCat::DecodedMemoryExtended,
+    SemanticCat::DecodedMultiplyAccumulate,
+    SemanticCat::DecodedOtherArchitectural,
+    SemanticCat::DecodedSystem,
+    SemanticCat::DecodedVfpSimd,
+    SemanticCat::Service,
+    SemanticCat::Unknown,
+    SemanticCat::VfpScalar,
+    SemanticCat::VfpTransport,
+];
+
+#[inline]
+const fn semantic_cat_index(cat: SemanticCat) -> usize {
+    match cat {
+        SemanticCat::Control => 0,
+        SemanticCat::CoreAlu => 1,
+        SemanticCat::CoreMemory => 2,
+        SemanticCat::CoreSystem => 3,
+        SemanticCat::DecodedBlockMemory => 4,
+        SemanticCat::DecodedCoprocessor => 5,
+        SemanticCat::DecodedDataProcessing => 6,
+        SemanticCat::DecodedDataProcessingExtended => 7,
+        SemanticCat::DecodedMediaBitfield => 8,
+        SemanticCat::DecodedMemoryExtended => 9,
+        SemanticCat::DecodedMultiplyAccumulate => 10,
+        SemanticCat::DecodedOtherArchitectural => 11,
+        SemanticCat::DecodedSystem => 12,
+        SemanticCat::DecodedVfpSimd => 13,
+        SemanticCat::Service => 14,
+        SemanticCat::Unknown => 15,
+        SemanticCat::VfpScalar => 16,
+        SemanticCat::VfpTransport => 17,
     }
 }
 
@@ -735,30 +1016,39 @@ fn make_blocks(
     block_starts: &[bool],
     explicit_lr_returns: &HashMap<u32, u32>,
     sw_targets: &BTreeMap<u32, Vec<u32>>,
+    opts: DiscoverOptions,
 ) -> Vec<AotBlock> {
     let mut blocks: Vec<AotBlock> = Vec::with_capacity(img.num_slots / 6);
     let mut cur_start_slot: usize = 0;
     let mut cur_count: usize = 0;
     let mut prev_slot: usize = usize::MAX;
     let mut prev_ends = false;
-    let mut cats: BTreeMap<SemanticCat, usize> = BTreeMap::new();
+    let mut cat_counts = [0usize; 18];
 
     let flush = |blocks: &mut Vec<AotBlock>,
                  cur_start_slot: usize,
                  cur_count: &mut usize,
                  prev_slot: usize,
                  prev_ends: bool,
-                 cats: &mut BTreeMap<SemanticCat, usize>| {
+                 cat_counts: &mut [usize; 18]| {
         if *cur_count == 0 {
             return;
         }
         let start_pc = img.slot_to_pc(cur_start_slot);
         let prev_pc = img.slot_to_pc(prev_slot);
-        let mut h = Sha256::new();
-        h.update(&start_pc.to_le_bytes());
-        let off = cur_start_slot * 4;
-        h.update(&img.bytes[off..off + (*cur_count) * 4]);
-        let digest = h.finalize();
+
+        let categories = if opts.compute_categories {
+            let mut m = BTreeMap::new();
+            for (idx, cnt) in cat_counts.iter_mut().enumerate() {
+                if *cnt > 0 {
+                    m.insert(ALL_SEMANTIC_CATS[idx], *cnt);
+                    *cnt = 0;
+                }
+            }
+            m
+        } else {
+            BTreeMap::new()
+        };
 
         let successors = if !prev_ends {
             vec![AotEdge {
@@ -769,7 +1059,14 @@ fn make_blocks(
                 value: None,
             }]
         } else {
-            compute_successors(img, literal_data, img.decoded[prev_slot], prev_pc, explicit_lr_returns, sw_targets)
+            compute_successors(
+                img,
+                literal_data,
+                img.decoded[prev_slot],
+                prev_pc,
+                explicit_lr_returns,
+                sw_targets,
+            )
         };
 
         let id = blocks.len();
@@ -778,9 +1075,9 @@ fn make_blocks(
             pc: start_pc,
             end_pc: prev_pc.wrapping_add(4),
             instruction_count: *cur_count,
-            categories: std::mem::take(cats),
+            categories,
             successors,
-            body_sha256: digest,
+            body_sha256: [0u8; 32],
         });
         *cur_count = 0;
     };
@@ -790,58 +1087,121 @@ fn make_blocks(
             continue;
         }
         if cur_count > 0 && (slot != prev_slot.wrapping_add(1) || block_starts[slot] || prev_ends) {
-            flush(&mut blocks, cur_start_slot, &mut cur_count, prev_slot, prev_ends, &mut cats);
+            flush(
+                &mut blocks,
+                cur_start_slot,
+                &mut cur_count,
+                prev_slot,
+                prev_ends,
+                &mut cat_counts,
+            );
         }
         if cur_count == 0 {
             cur_start_slot = slot;
         }
         let item = img.decoded[slot];
-        *cats.entry(item.semantic).or_insert(0) += 1;
+        if opts.compute_categories {
+            cat_counts[semantic_cat_index(item.semantic)] += 1;
+        }
         cur_count += 1;
         prev_slot = slot;
         prev_ends = item.ends_block();
     }
-    flush(&mut blocks, cur_start_slot, &mut cur_count, prev_slot, prev_ends, &mut cats);
+    flush(
+        &mut blocks,
+        cur_start_slot,
+        &mut cur_count,
+        prev_slot,
+        prev_ends,
+        &mut cat_counts,
+    );
+
+    if opts.compute_hashes && !blocks.is_empty() {
+        let base = img.base;
+        let bytes = img.bytes;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        if workers <= 1 || blocks.len() < 1024 {
+            for b in &mut blocks {
+                let mut h = Sha256::new();
+                h.update(&b.pc.to_le_bytes());
+                let off = (b.pc.wrapping_sub(base)) as usize;
+                h.update(&bytes[off..off + b.instruction_count * 4]);
+                b.body_sha256 = h.finalize();
+            }
+        } else {
+            let chunk = (blocks.len() + workers - 1) / workers;
+            std::thread::scope(|scope| {
+                for slice in blocks.chunks_mut(chunk) {
+                    scope.spawn(move || {
+                        for b in slice {
+                            let mut h = Sha256::new();
+                            h.update(&b.pc.to_le_bytes());
+                            let off = (b.pc.wrapping_sub(base)) as usize;
+                            h.update(&bytes[off..off + b.instruction_count * 4]);
+                            b.body_sha256 = h.finalize();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     blocks
 }
 
 fn normalize_complementary_branch_chains(
     img: &CodeImage,
     blocks: &mut [AotBlock],
-    protected: &BTreeSet<u32>,
+    is_protected: &[bool],
 ) {
-    // sole_pred[target] = Some((pred_end_pc, pred_cond_idx)) if unique conditional fallthrough predecessor.
-    let mut sole_pred: HashMap<u32, Option<(u32, u8)>> = HashMap::with_capacity(blocks.len());
+    // Dense per-slot sole-predecessor state:
+    //   0 = unseen, 1..=16 = unique cond fallthrough (cond_idx + 1), 255 = ineligible/multi.
+    let mut sole_state = vec![0u8; img.num_slots];
+    let mut sole_end = vec![0u32; img.num_slots];
     for pred in blocks.iter() {
         for edge in &pred.successors {
-            if let Some(tgt) = edge.target {
-                if sole_pred.contains_key(&tgt) {
-                    sole_pred.insert(tgt, None);
-                } else if edge.kind == "fallthrough" {
-                    if let Some(cstr) = edge.condition {
-                        if let Some(ci) = COND_NAMES.iter().position(|&c| c == cstr) {
-                            sole_pred.insert(tgt, Some((pred.end_pc, ci as u8)));
-                        } else {
-                            sole_pred.insert(tgt, None);
-                        }
+            let Some(tgt) = edge.target else { continue };
+            let Some(ts) = img.pc_to_slot(tgt) else {
+                continue;
+            };
+            if sole_state[ts] != 0 {
+                sole_state[ts] = 255;
+            } else if edge.kind == "fallthrough" {
+                if let Some(cstr) = edge.condition {
+                    if let Some(ci) = COND_NAMES.iter().position(|&c| c == cstr) {
+                        sole_state[ts] = (ci as u8) + 1;
+                        sole_end[ts] = pred.end_pc;
                     } else {
-                        sole_pred.insert(tgt, None);
+                        sole_state[ts] = 255;
                     }
                 } else {
-                    sole_pred.insert(tgt, None);
+                    sole_state[ts] = 255;
                 }
+            } else {
+                sole_state[ts] = 255;
             }
         }
     }
 
     for blk in blocks.iter_mut() {
-        let Some(Some((pred_end, pred_cond))) = sole_pred.get(&blk.pc).copied() else {
+        let Some(start_slot) = img.pc_to_slot(blk.pc) else {
             continue;
         };
-        if pred_end != blk.pc || protected.contains(&blk.pc) || blk.instruction_count == 0 {
+        let st = sole_state[start_slot];
+        if st == 0 || st == 255 {
             continue;
         }
-        let Some(exp_cond) = complementary_cond(pred_cond) else { continue };
+        let pred_end = sole_end[start_slot];
+        let pred_cond = st - 1;
+        if pred_end != blk.pc || is_protected[start_slot] || blk.instruction_count == 0 {
+            continue;
+        }
+        let Some(exp_cond) = complementary_cond(pred_cond) else {
+            continue;
+        };
         let exp_str = COND_NAMES[exp_cond as usize];
 
         let mut br_idx = None;
@@ -862,7 +1222,6 @@ fn normalize_complementary_branch_chains(
         if br_edge.condition != Some(exp_str) {
             continue;
         }
-        let start_slot = img.pc_to_slot(blk.pc).unwrap();
         let mut all_match = true;
         let mut writes_flags = false;
         for i in 0..blk.instruction_count {
@@ -900,11 +1259,39 @@ fn normalize_complementary_branch_chains(
     }
 }
 
+struct ClosureScratch {
+    seen: Vec<u32>,
+    gen: u32,
+    stack: Vec<usize>,
+}
+
+impl ClosureScratch {
+    fn new(block_count: usize) -> Self {
+        Self {
+            seen: vec![0u32; block_count],
+            gen: 0,
+            stack: Vec::with_capacity(64),
+        }
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.seen.fill(0);
+            self.gen = 1;
+        }
+        self.gen
+    }
+}
+
 fn function_closure(
     entry: u32,
-    entry_to_block: &HashMap<u32, usize>,
+    base: u32,
+    num_slots: usize,
+    entry_to_block: &[u32],
     blocks: &[AotBlock],
-    function_entries: &BTreeSet<u32>,
+    is_func_entry: &[bool],
+    scratch: &mut ClosureScratch,
 ) -> (
     Vec<usize>,
     Vec<(u32, u32)>,
@@ -913,27 +1300,65 @@ fn function_closure(
     Vec<AotEdge>,
     bool,
 ) {
-    let Some(&start) = entry_to_block.get(&entry) else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
+    #[inline]
+    fn slot_of(pc: u32, base: u32, num_slots: usize) -> Option<usize> {
+        if pc < base || (pc & 3) != 0 {
+            return None;
+        }
+        let s = ((pc - base) >> 2) as usize;
+        if s < num_slots {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    let Some(es) = slot_of(entry, base, num_slots) else {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
     };
-    let mut stack = vec![start];
-    let mut visited: BTreeSet<usize> = BTreeSet::new();
-    let mut direct_calls: BTreeSet<(u32, u32)> = BTreeSet::new();
-    let mut tail_calls: BTreeSet<(u32, u32)> = BTreeSet::new();
-    let mut indirect_sites: BTreeSet<(u32, &'static str)> = BTreeSet::new();
+    let start = entry_to_block[es];
+    if start == u32::MAX {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+    }
+
+    let gen = scratch.next_gen();
+    scratch.stack.clear();
+    scratch.stack.push(start as usize);
+    let mut visited: Vec<usize> = Vec::with_capacity(16);
+    let mut direct_calls: Vec<(u32, u32)> = Vec::new();
+    let mut tail_calls: Vec<(u32, u32)> = Vec::new();
+    let mut indirect_sites: Vec<(u32, &'static str)> = Vec::new();
     let mut unresolved: Vec<AotEdge> = Vec::new();
     let mut closed = true;
 
-    while let Some(bid) = stack.pop() {
-        if !visited.insert(bid) {
+    while let Some(bid) = scratch.stack.pop() {
+        if scratch.seen[bid] == gen {
             continue;
         }
+        scratch.seen[bid] = gen;
+        visited.push(bid);
         for edge in &blocks[bid].successors {
             match edge.kind {
                 "direct_call" => {
                     if let Some(t) = edge.target {
-                        direct_calls.insert((edge.site, t));
-                        if !entry_to_block.contains_key(&t) {
+                        direct_calls.push((edge.site, t));
+                        let ok = slot_of(t, base, num_slots)
+                            .map_or(false, |s| entry_to_block[s] != u32::MAX);
+                        if !ok {
                             unresolved.push(edge.clone());
                             closed = false;
                         }
@@ -943,10 +1368,10 @@ fn function_closure(
                     }
                 }
                 "indirect_call" | "indirect_branch" => {
-                    indirect_sites.insert((edge.site, edge.kind));
+                    indirect_sites.push((edge.site, edge.kind));
                 }
                 "unknown" => {
-                    indirect_sites.insert((edge.site, "unknown"));
+                    indirect_sites.push((edge.site, "unknown"));
                     unresolved.push(edge.clone());
                     closed = false;
                 }
@@ -956,17 +1381,24 @@ fn function_closure(
                         closed = false;
                         continue;
                     };
-                    let Some(&tbid) = entry_to_block.get(&t) else {
+                    let Some(ts) = slot_of(t, base, num_slots) else {
                         unresolved.push(edge.clone());
                         closed = false;
                         continue;
                     };
-                    if edge.kind == "branch" && function_entries.contains(&t) && t != entry {
-                        tail_calls.insert((edge.site, t));
+                    let tbid = entry_to_block[ts];
+                    if tbid == u32::MAX {
+                        unresolved.push(edge.clone());
+                        closed = false;
                         continue;
                     }
-                    if !visited.contains(&tbid) {
-                        stack.push(tbid);
+                    if edge.kind == "branch" && is_func_entry[ts] && t != entry {
+                        tail_calls.push((edge.site, t));
+                        continue;
+                    }
+                    let tbid = tbid as usize;
+                    if scratch.seen[tbid] != gen {
+                        scratch.stack.push(tbid);
                     }
                 }
                 _ => {}
@@ -974,17 +1406,27 @@ fn function_closure(
         }
     }
 
+    visited.sort_unstable();
+    direct_calls.sort_unstable();
+    direct_calls.dedup();
+    tail_calls.sort_unstable();
+    tail_calls.dedup();
+    indirect_sites.sort_unstable();
+    indirect_sites.dedup();
     unresolved.sort_by(|a, b| {
-        (a.site, a.kind, a.target.map(|v| v as i64).unwrap_or(-1))
-            .cmp(&(b.site, b.kind, b.target.map(|v| v as i64).unwrap_or(-1)))
+        (a.site, a.kind, a.target.map(|v| v as i64).unwrap_or(-1)).cmp(&(
+            b.site,
+            b.kind,
+            b.target.map(|v| v as i64).unwrap_or(-1),
+        ))
     });
     unresolved.dedup();
 
     (
-        visited.into_iter().collect(),
-        direct_calls.into_iter().collect(),
-        tail_calls.into_iter().collect(),
-        indirect_sites.into_iter().collect(),
+        visited,
+        direct_calls,
+        tail_calls,
+        indirect_sites,
         unresolved,
         closed,
     )
@@ -999,7 +1441,30 @@ fn body_hash(block_ids: &[usize], blocks: &[AotBlock]) -> [u8; 32] {
 }
 
 /// Top-level 3DS discovery entry point (matches `discover_functions.discover` 100% identically).
-pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(AotProgram, usize), String> {
+pub fn discover_program(
+    code: &[u8],
+    exheader: &[u8],
+    profile: &str,
+) -> Result<(AotProgram, usize), String> {
+    discover_program_with_options(code, exheader, profile, DiscoverOptions::full())
+}
+
+/// Fast discovery entry point for AOT Switch plugin compilation: skips unused per-block/function
+/// SHA-256 hashes and instruction category histograms while producing identical CFG/functions.
+pub fn discover_program_fast(
+    code: &[u8],
+    exheader: &[u8],
+    profile: &str,
+) -> Result<(AotProgram, usize), String> {
+    discover_program_with_options(code, exheader, profile, DiscoverOptions::for_aot())
+}
+
+pub fn discover_program_with_options(
+    code: &[u8],
+    exheader: &[u8],
+    profile: &str,
+    opts: DiscoverOptions,
+) -> Result<(AotProgram, usize), String> {
     let segs = parse_exheader_segments(exheader)?;
     let text_addr = segs.text.address;
     let text_size = segs.text.size as u32;
@@ -1017,50 +1482,88 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         text_addr,
         text_addr + 0x27
     );
-    let audit_csv = "entry,size,name,boundary_kind,body_status,abi_status,classification,evidence,notes\r\n";
+    let audit_csv =
+        "entry,size,name,boundary_kind,body_status,abi_status,classification,evidence,notes\r\n";
 
     let img = CodeImage::new(code, text_addr, text_size);
+    let emb = EmbeddedPrecomp::build(&img);
     raw_seed_roots.extend(data_relative_code_pointers(code, &segs, &img));
-    let mut flow = address_aware_flow(&img, &[text_addr]);
+    let mut flow = address_aware_flow_with_precomp(&img, &emb, &[text_addr]);
 
     let seed_roots: BTreeSet<u32> = raw_seed_roots
         .iter()
         .copied()
         .filter(|&s| {
             img.pc_to_slot(s)
-                .map(|slot| flow.reachable[slot] || (!flow.literal_data[slot] && !flow.unknown_stops[slot]))
+                .map(|slot| {
+                    flow.reachable[slot] || (!flow.literal_data[slot] && !flow.unknown_stops[slot])
+                })
                 .unwrap_or(false)
         })
         .collect();
-    let has_missing_seeds = seed_roots
-        .iter()
-        .any(|&s| img.pc_to_slot(s).map(|slot| !flow.reachable[slot]).unwrap_or(false));
+    let has_missing_seeds = seed_roots.iter().any(|&s| {
+        img.pc_to_slot(s)
+            .map(|slot| !flow.reachable[slot])
+            .unwrap_or(false)
+    });
 
     let mut total_iters = flow.fixed_point_iterations;
     if has_missing_seeds {
         let mut entries = vec![text_addr];
         entries.extend(seed_roots.iter().copied());
-        flow = address_aware_flow(&img, &entries);
+        flow = address_aware_flow_with_precomp(&img, &emb, &entries);
         total_iters += flow.fixed_point_iterations;
+    }
+
+    // Pre-scan `.rodata`/`.data` once for Thumb function pointers (immutable across iterations).
+    let mut data_thumb_ptrs: BTreeSet<u32> = data_relative_thumb_pointers(code, &segs, &img);
+    {
+        let text_start = segs.text.address;
+        let text_end = text_start.wrapping_add(segs.text.size as u32);
+        for seg in [segs.ro, segs.data] {
+            let limit = (seg.offset + seg.size).min(code.len());
+            if limit < seg.offset + 4 {
+                continue;
+            }
+            let aligned_end = seg.offset + ((limit - seg.offset) & !3);
+            for chunk in code[seg.offset..aligned_end].chunks_exact(4) {
+                let val = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if (val & 1) == 0 || val < text_start || val >= text_end {
+                    continue;
+                }
+                let target = val & !1;
+                if thumb_push_lr_at(code, &segs, target) {
+                    data_thumb_ptrs.insert(target);
+                }
+            }
+        }
     }
 
     // ARM functions only Thumb code calls: from BLX <imm> sites in reached ARM code (and
     // Thumb function pointers in data), walk the Thumb code and walk again with the ARM
     // functions it calls, until nothing new is found. Code without Thumb is unchanged.
     let mut thumb_called: BTreeSet<u32> = BTreeSet::new();
-    let thumb_initializers = data_relative_thumb_pointers(code, &segs, &img);
     for _ in 0..8 {
-        let sites = (0..img.num_slots).filter(|&s| flow.reachable[s]).map(|s| (img.slot_to_pc(s), 1usize));
-        let mut report = thumb_interworking_report(code, &segs, sites);
-        // Thumb entries of relative initializer tables in .rodata/.data.
-        report.thumb_function_pointers.extend(thumb_initializers.iter().copied());
-        // Thumb function pointers in literal pools of .text too (the report looks in
-        // .rodata/.data): A Link Between Worlds names a Thumb function that calls seven
-        // ARM-only functions this way.
+        let mut report = ThumbInterworkingReport {
+            blx_immediate_sites: Vec::new(),
+            thumb_function_pointers: data_thumb_ptrs.clone(),
+        };
         for slot in 0..img.num_slots {
-            let value = img.words[slot];
-            if flow.literal_data[slot] && (value & 1) != 0 && thumb_push_lr_at(code, &segs, value & !1) {
-                report.thumb_function_pointers.insert(value & !1);
+            let raw = img.words[slot];
+            if flow.reachable[slot] {
+                if (raw & 0xFE00_0000) == 0xFA00_0000 {
+                    let site = img.slot_to_pc(slot);
+                    let imm24 = (raw & 0x00FF_FFFF) as i32;
+                    let offset = ((imm24 << 8) >> 6) as u32 | ((raw >> 23) & 2);
+                    report
+                        .blx_immediate_sites
+                        .push((site, site.wrapping_add(8).wrapping_add(offset) | 1));
+                }
+            } else if flow.literal_data[slot]
+                && (raw & 1) != 0
+                && thumb_push_lr_at(code, &segs, raw & !1)
+            {
+                report.thumb_function_pointers.insert(raw & !1);
             }
         }
         if report.is_empty() {
@@ -1068,7 +1571,10 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         }
         // A target inside code already reached (a block another function falls into)
         // still becomes a function entry: the BLX enters there.
-        let arm_code = |address: u32| img.pc_to_slot(address).map_or(false, |slot| flow.reachable[slot]);
+        let arm_code = |address: u32| {
+            img.pc_to_slot(address)
+                .map_or(false, |slot| flow.reachable[slot])
+        };
         let new: Vec<u32> = thumb_called_arm_functions(code, &segs, &report, Some(&arm_code))
             .into_iter()
             .filter(|&t| !thumb_called.contains(&t))
@@ -1081,7 +1587,7 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         let mut entries = vec![text_addr];
         entries.extend(seed_roots.iter().copied());
         entries.extend(thumb_called.iter().copied());
-        flow = address_aware_flow(&img, &entries);
+        flow = address_aware_flow_with_precomp(&img, &emb, &entries);
         total_iters += flow.fixed_point_iterations;
     }
 
@@ -1090,7 +1596,7 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         valid[i] = flow.reachable[i] || flow.unknown_stops[i];
     }
 
-    let sw_targets = switch_targets(&img, &flow.literal_sources, &valid);
+    let sw_targets = switch_targets(&img, &emb, &flow.literal_sources, &valid);
     let mut blocks = make_blocks(
         &img,
         &valid,
@@ -1098,18 +1604,25 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         &flow.block_starts,
         &flow.explicit_lr_returns,
         &sw_targets,
+        opts,
     );
-    let mut entry_to_block: HashMap<u32, usize> = HashMap::with_capacity(blocks.len());
+    let mut entry_to_block: Vec<u32> = vec![u32::MAX; img.num_slots];
     for b in &blocks {
-        entry_to_block.insert(b.pc, b.id);
+        if let Some(s) = img.pc_to_slot(b.pc) {
+            entry_to_block[s] = b.id as u32;
+        }
     }
+    let has_block = |pc: u32| -> bool {
+        img.pc_to_slot(pc)
+            .map_or(false, |s| entry_to_block[s] != u32::MAX)
+    };
 
     let mut roots: BTreeSet<u32> = BTreeSet::new();
-    if entry_to_block.contains_key(&text_addr) {
+    if has_block(text_addr) {
         roots.insert(text_addr);
     }
     for &p in &flow.pointer_roots {
-        if entry_to_block.contains_key(&p) {
+        if has_block(p) {
             roots.insert(p);
         }
     }
@@ -1117,7 +1630,7 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         for e in &b.successors {
             if e.kind == "direct_call" {
                 if let Some(t) = e.target {
-                    if entry_to_block.contains_key(&t) {
+                    if has_block(t) {
                         roots.insert(t);
                     }
                 }
@@ -1125,28 +1638,36 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         }
     }
     for &p in &extra_roots {
-        if entry_to_block.contains_key(&p) {
+        if has_block(p) {
             roots.insert(p);
         }
     }
     for &p in &seed_roots {
-        if entry_to_block.contains_key(&p) {
+        if has_block(p) {
             roots.insert(p);
         }
     }
     for &p in &thumb_called {
-        if entry_to_block.contains_key(&p) {
+        if has_block(p) {
             roots.insert(p);
         }
     }
 
-    normalize_complementary_branch_chains(&img, &mut blocks, &roots);
+    let mut is_func_entry = vec![false; img.num_slots];
+    for &r in &roots {
+        if let Some(s) = img.pc_to_slot(r) {
+            is_func_entry[s] = true;
+        }
+    }
 
-    let mut function_entries = roots.clone();
-    let mut claimed = vec![false; blocks.len()];
-    let mut functions: Vec<AotFunction> = Vec::with_capacity(roots.len() + 64);
+    normalize_complementary_branch_chains(&img, &mut blocks, &is_func_entry);
 
-    for &entry in &roots {
+    let root_vec: Vec<u32> = roots.iter().copied().collect();
+    let base = img.base;
+    let num_slots = img.num_slots;
+    let block_count = blocks.len();
+
+    let build_root_fn = |entry: u32, scratch: &mut ClosureScratch| -> AotFunction {
         let (end, name, origin) = if entry == text_addr {
             (Some(text_addr + 0x28), "ctr_entry".to_owned(), "inventory")
         } else if flow.pointer_roots.contains(&entry) {
@@ -1160,13 +1681,21 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         } else {
             (None, format!("direct_target_{entry:08X}"), "direct_target")
         };
-        let (block_ids, calls, tails, indirect, unresolved, closed) =
-            function_closure(entry, &entry_to_block, &blocks, &function_entries);
-        for &bid in &block_ids {
-            claimed[bid] = true;
-        }
-        let bhash = body_hash(&block_ids, &blocks);
-        functions.push(AotFunction {
+        let (block_ids, calls, tails, indirect, unresolved, closed) = function_closure(
+            entry,
+            base,
+            num_slots,
+            &entry_to_block,
+            &blocks,
+            &is_func_entry,
+            scratch,
+        );
+        let bhash = if opts.compute_hashes {
+            body_hash(&block_ids, &blocks)
+        } else {
+            [0u8; 32]
+        };
+        AotFunction {
             entry,
             end,
             name,
@@ -1178,17 +1707,69 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
             unresolved_static_edges: unresolved,
             closed_static_cfg: closed,
             body_sha256: bhash,
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let mut functions: Vec<AotFunction> = if workers <= 1 || root_vec.len() < 512 {
+        let mut scratch = ClosureScratch::new(block_count);
+        root_vec
+            .iter()
+            .map(|&entry| build_root_fn(entry, &mut scratch))
+            .collect()
+    } else {
+        let chunk = (root_vec.len() + workers - 1) / workers;
+        let parts: Vec<Vec<AotFunction>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in root_vec.chunks(chunk) {
+                let build_ref = &build_root_fn;
+                handles.push(scope.spawn(move || {
+                    let mut scratch = ClosureScratch::new(block_count);
+                    let mut out = Vec::with_capacity(slice.len());
+                    for &entry in slice {
+                        out.push(build_ref(entry, &mut scratch));
+                    }
+                    out
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        let mut out = Vec::with_capacity(root_vec.len() + 64);
+        for part in parts {
+            out.extend(part);
+        }
+        out
+    };
+
+    let mut claimed = vec![false; block_count];
+    for f in &functions {
+        for &bid in &f.block_ids {
+            claimed[bid] = true;
+        }
     }
 
+    let mut residue_scratch: Option<ClosureScratch> = None;
     for bid in 0..blocks.len() {
         if claimed[bid] {
             continue;
         }
+        let scratch = residue_scratch.get_or_insert_with(|| ClosureScratch::new(block_count));
         let entry = blocks[bid].pc;
-        function_entries.insert(entry);
-        let (mut block_ids, calls, tails, indirect, unresolved, mut closed) =
-            function_closure(entry, &entry_to_block, &blocks, &function_entries);
+        if let Some(s) = img.pc_to_slot(entry) {
+            is_func_entry[s] = true;
+        }
+        let (mut block_ids, calls, tails, indirect, unresolved, mut closed) = function_closure(
+            entry,
+            base,
+            num_slots,
+            &entry_to_block,
+            &blocks,
+            &is_func_entry,
+            scratch,
+        );
         if block_ids.is_empty() {
             block_ids.push(bid);
             closed = false;
@@ -1196,7 +1777,11 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         for &id in &block_ids {
             claimed[id] = true;
         }
-        let bhash = body_hash(&block_ids, &blocks);
+        let bhash = if opts.compute_hashes {
+            body_hash(&block_ids, &blocks)
+        } else {
+            [0u8; 32]
+        };
         functions.push(AotFunction {
             entry,
             end: None,
@@ -1217,12 +1802,22 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
     let literal_words_count = flow.literal_data.iter().filter(|&&b| b).count();
     let total_ptrs = extra_roots.union(&raw_seed_roots).count();
 
+    let (code_sha256, inventory_sha256, boundary_audit_sha256) = if opts.compute_hashes {
+        (
+            sha256_hex(code),
+            sha256_hex(seed_csv.as_bytes()),
+            sha256_hex(audit_csv.as_bytes()),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+
     let prog = AotProgram {
         base: text_addr,
         executable_size: text_size,
-        code_sha256: sha256_hex(code),
-        inventory_sha256: sha256_hex(seed_csv.as_bytes()),
-        boundary_audit_sha256: sha256_hex(audit_csv.as_bytes()),
+        code_sha256,
+        inventory_sha256,
+        boundary_audit_sha256,
         fixed_point_iterations: total_iters,
         literal_words_count,
         pointer_roots_count: flow.pointer_roots.len(),
