@@ -10,8 +10,9 @@ use starboard_arm32::{
 };
 
 use crate::flow::{
-    add_pc_branch_tables_indexed, address_aware_flow_with_precomp,
-    base_relative_switch_tables_indexed, constant_pc_targets_indexed, CodeImage, EmbeddedPrecomp,
+    add_pc_branch_tables_indexed, address_aware_flow_with_precomp_opts,
+    base_relative_switch_tables_indexed, build_literal_sources, constant_pc_targets_indexed,
+    CodeImage, EmbeddedPrecomp,
 };
 
 pub const PAGE_SIZE: u32 = 0x1000;
@@ -1488,7 +1489,7 @@ pub fn discover_program_with_options(
     let img = CodeImage::new(code, text_addr, text_size);
     let emb = EmbeddedPrecomp::build(&img);
     raw_seed_roots.extend(data_relative_code_pointers(code, &segs, &img));
-    let mut flow = address_aware_flow_with_precomp(&img, &emb, &[text_addr]);
+    let mut flow = address_aware_flow_with_precomp_opts(&img, &emb, &[text_addr], false);
 
     let seed_roots: BTreeSet<u32> = raw_seed_roots
         .iter()
@@ -1511,7 +1512,7 @@ pub fn discover_program_with_options(
     if has_missing_seeds {
         let mut entries = vec![text_addr];
         entries.extend(seed_roots.iter().copied());
-        flow = address_aware_flow_with_precomp(&img, &emb, &entries);
+        flow = address_aware_flow_with_precomp_opts(&img, &emb, &entries, false);
         total_iters += flow.fixed_point_iterations;
     }
 
@@ -1587,7 +1588,7 @@ pub fn discover_program_with_options(
         let mut entries = vec![text_addr];
         entries.extend(seed_roots.iter().copied());
         entries.extend(thumb_called.iter().copied());
-        flow = address_aware_flow_with_precomp(&img, &emb, &entries);
+        flow = address_aware_flow_with_precomp_opts(&img, &emb, &entries, false);
         total_iters += flow.fixed_point_iterations;
     }
 
@@ -1596,7 +1597,8 @@ pub fn discover_program_with_options(
         valid[i] = flow.reachable[i] || flow.unknown_stops[i];
     }
 
-    let sw_targets = switch_targets(&img, &emb, &flow.literal_sources, &valid);
+    let literal_sources = build_literal_sources(&img, &emb, &flow.reachable, &flow.literal_data);
+    let sw_targets = switch_targets(&img, &emb, &literal_sources, &valid);
     let mut blocks = make_blocks(
         &img,
         &valid,
