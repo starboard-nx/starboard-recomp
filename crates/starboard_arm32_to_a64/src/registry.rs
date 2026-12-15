@@ -63,13 +63,33 @@ pub fn build_dispatch_table_data(functions: &[IrFunction]) -> DispatchTableData 
     build_dispatch_table_data_with_reject(functions, &fx_set())
 }
 
+/// Compute deterministic sorted `(entry_pc, owner_fn_entry)` pairs matching
+/// `compute_entry_owners`, avoiding `BTreeMap` node allocations.
+fn compute_entry_owners_sorted(functions: &[IrFunction]) -> Vec<(u32, u32)> {
+    let mut cap = functions.len();
+    for f in functions {
+        cap += f.effective_dispatch_entries().len();
+    }
+    let mut owners = starboard_a64_elf::fxhash::fx_map_cap(cap);
+    for f in functions {
+        owners.insert(f.entry, f.entry);
+    }
+    for f in functions {
+        for &e in f.effective_dispatch_entries() {
+            owners.entry(e).or_insert(f.entry);
+        }
+    }
+    let mut entries: Vec<(u32, u32)> = owners.into_iter().collect();
+    entries.sort_unstable_by_key(|&(pc, _)| pc);
+    entries
+}
+
 /// Build the sorted dispatch table & 4 KiB page directory with CY-1 indirect-rejected entries.
 pub fn build_dispatch_table_data_with_reject(
     functions: &[IrFunction],
     indirect_reject: &FxHashSet<u32>,
 ) -> DispatchTableData {
-    let entry_owners = compute_entry_owners(functions);
-    let entries: Vec<(u32, u32)> = entry_owners.into_iter().collect();
+    let entries = compute_entry_owners_sorted(functions);
     let page_shift: u32 = 12;
     let base_page = entries.first().map(|&(pc, _)| pc >> page_shift).unwrap_or(0);
     let last_page = entries.last().map(|&(pc, _)| pc >> page_shift).unwrap_or(0);

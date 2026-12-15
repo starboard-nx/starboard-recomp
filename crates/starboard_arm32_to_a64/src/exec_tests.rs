@@ -539,7 +539,7 @@ impl Machine {
             funcs,
             &pinfo.indirect_reject_entries,
         );
-        let (mut unit, _) = compile_shard_to_unit(0, funcs, &indices, &ctx, true, Some(&dispatch)).unwrap();
+        let (mut unit, _) = compile_shard_to_unit(0, funcs, &indices, 0, &ctx, true, Some(&dispatch)).unwrap();
         for s in &mut unit.symbols {
             if s.name.starts_with("sm3dl_afast_") && s.sec_idx.is_some() {
                 s.binding = STB_GLOBAL;

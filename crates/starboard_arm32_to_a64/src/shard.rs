@@ -104,11 +104,12 @@ fn compile_shard_to_unit(
     shard_idx: usize,
     functions: &[IrFunction],
     indices: &[usize],
+    estimated_insns: usize,
     ctx: &ShardContext<'_>,
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
 ) -> Result<(CompiledObjectUnit, FxHashSet<u32>), String> {
-    let mut obj = A64ObjectBuilder::new();
+    let mut obj = A64ObjectBuilder::with_capacity_hint(estimated_insns, indices.len());
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
 
@@ -144,7 +145,8 @@ pub fn compile_shard_to_elf(
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
 ) -> Result<(Vec<u8>, FxHashSet<u32>), String> {
-    let mut obj = A64ObjectBuilder::new();
+    let est_insns: usize = indices.iter().map(|&i| functions[i].insn_count()).sum();
+    let mut obj = A64ObjectBuilder::with_capacity_hint(est_insns, indices.len());
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
 
@@ -373,7 +375,9 @@ pub fn compile_program_to_switch_plugin(
         None
     };
 
-    let (callee_flags, program_info) = if opts.jobs > 1 {
+    let shard_count = opts.shard_count.max(1);
+    let native_vfp = cfg.vfp_mode > 0;
+    let (callee_flags, program_info, desc_unit, buckets, shard_weights, order) = if opts.jobs > 1 {
         let cf_jobs = (opts.jobs / 2).max(1);
         let pi_jobs = (opts.jobs - 1).max(1);
         std::thread::scope(|scope| {
@@ -394,27 +398,59 @@ pub fn compile_program_to_switch_plugin(
                 true,
                 pi_jobs,
             );
-            (cf_handle.join().expect("interprocedural flags thread"), pi)
+            // Overlap dispatch-table & shard-partition prep with any remaining liveness tail.
+            let dispatch_data =
+                build_dispatch_table_data_with_reject(functions, &pi.indirect_reject_entries);
+            let desc_res = build_rust_switch_plugin_unit(
+                functions,
+                &dispatch_data,
+                native_vfp,
+                cfg.sample_profile,
+            );
+            let buckets = partition_shards(functions, shard_count);
+            let shard_weights: Vec<usize> = buckets
+                .iter()
+                .map(|b| b.iter().map(|&i| functions[i].insn_count()).sum())
+                .collect();
+            let mut order: Vec<usize> = (0..shard_count).collect();
+            order.sort_by(|&a, &b| shard_weights[b].cmp(&shard_weights[a]).then_with(|| a.cmp(&b)));
+            let cf = cf_handle.join().expect("interprocedural flags thread");
+            (cf, pi, desc_res, buckets, shard_weights, order)
         })
     } else {
-        (
-            compute_interprocedural_flags_with_ext_jobs(
-                functions,
-                &external_set,
-                &opts.external_access,
-                false,
-                1,
-            ),
-            compute_asm_program_info_ex_jobs(
-                functions,
-                &external_set,
-                &opts.external_access,
-                function_entries.clone(),
-                true,
-                1,
-            ),
-        )
+        let cf = compute_interprocedural_flags_with_ext_jobs(
+            functions,
+            &external_set,
+            &opts.external_access,
+            false,
+            1,
+        );
+        let pi = compute_asm_program_info_ex_jobs(
+            functions,
+            &external_set,
+            &opts.external_access,
+            function_entries.clone(),
+            true,
+            1,
+        );
+        let dispatch_data =
+            build_dispatch_table_data_with_reject(functions, &pi.indirect_reject_entries);
+        let desc_res = build_rust_switch_plugin_unit(
+            functions,
+            &dispatch_data,
+            native_vfp,
+            cfg.sample_profile,
+        );
+        let buckets = partition_shards(functions, shard_count);
+        let shard_weights: Vec<usize> = buckets
+            .iter()
+            .map(|b| b.iter().map(|&i| functions[i].insn_count()).sum())
+            .collect();
+        let mut order: Vec<usize> = (0..shard_count).collect();
+        order.sort_by(|&a, &b| shard_weights[b].cmp(&shard_weights[a]).then_with(|| a.cmp(&b)));
+        (cf, pi, desc_res, buckets, shard_weights, order)
     };
+    let desc_unit = desc_unit?;
     if std::env::var_os("SM3DL_AOT_DUMP_IP_STATS").is_some() {
         let n_vfp_pruned = callee_flags.return_live_vfp.values().filter(|&&m| m != 0xFFFF_FFFF).count();
         let n_vfp_zero = callee_flags.return_live_vfp.values().filter(|&&m| m == 0).count();
@@ -494,9 +530,6 @@ pub fn compile_program_to_switch_plugin(
         }
         eprintln!("[ip-stats]   total force_branch_ret={} pres_outliers={}", shown_non_lr, shown_out);
     }
-    let dispatch_data =
-        build_dispatch_table_data_with_reject(functions, &program_info.indirect_reject_entries);
-
     let shard_ctx = ShardContext {
         cfg,
         function_symbols: &function_symbols,
@@ -507,16 +540,6 @@ pub fn compile_program_to_switch_plugin(
         callee_flags: Some(&callee_flags),
         program_info: Some(&program_info),
     };
-
-    let shard_count = opts.shard_count.max(1);
-    let buckets = partition_shards(functions, shard_count);
-
-    let mut order: Vec<usize> = (0..shard_count).collect();
-    order.sort_by(|&a, &b| {
-        let wa: usize = buckets[a].iter().map(|&i| functions[i].insn_count()).sum();
-        let wb: usize = buckets[b].iter().map(|&i| functions[i].insn_count()).sum();
-        wb.cmp(&wa).then_with(|| a.cmp(&b))
-    });
 
     let num_workers = opts.jobs.max(1).min(shard_count);
     let next_task = AtomicUsize::new(0);
@@ -529,6 +552,7 @@ pub fn compile_program_to_switch_plugin(
                 sidx,
                 functions,
                 &buckets[sidx],
+                shard_weights[sidx],
                 &shard_ctx,
                 true,
                 None,
@@ -543,6 +567,7 @@ pub fn compile_program_to_switch_plugin(
         std::thread::scope(|scope| {
             let order_ref = &order;
             let buckets_ref = &buckets;
+            let weights_ref = &shard_weights;
             let ctx_ref = &shard_ctx;
             let next_ref = &next_task;
             let slots_ref = &slot_mutexes;
@@ -557,6 +582,7 @@ pub fn compile_program_to_switch_plugin(
                         sidx,
                         functions,
                         &buckets_ref[sidx],
+                        weights_ref[sidx],
                         ctx_ref,
                         true,
                         None,
@@ -578,9 +604,6 @@ pub fn compile_program_to_switch_plugin(
         folded_set.extend(folded);
     }
 
-    let native_vfp = cfg.vfp_mode > 0;
-    let desc_unit =
-        build_rust_switch_plugin_unit(functions, &dispatch_data, native_vfp, cfg.sample_profile)?;
     units.push(desc_unit);
 
     let (so_bytes, elf_stats) = link_aarch64_et_dyn(&units)?;
@@ -592,7 +615,7 @@ pub fn compile_program_to_switch_plugin(
     }
     write_if_changed(out_path, &so_bytes)?;
 
-    let total_instructions: usize = functions.iter().map(|f| f.insn_count()).sum();
+    let total_instructions: usize = shard_weights.iter().sum();
     Ok(SwitchPluginOutput {
         output_path: out_path.to_path_buf(),
         total_functions: functions.len(),
@@ -694,12 +717,12 @@ pub fn compile_program_to_dir(
     let buckets = partition_shards(functions, shard_count);
 
     // Schedule largest shards first for optimal load balancing across worker threads.
+    let shard_weights: Vec<usize> = buckets
+        .iter()
+        .map(|b| b.iter().map(|&i| functions[i].insn_count()).sum())
+        .collect();
     let mut order: Vec<usize> = (0..shard_count).collect();
-    order.sort_by(|&a, &b| {
-        let wa: usize = buckets[a].iter().map(|&i| functions[i].insn_count()).sum();
-        let wb: usize = buckets[b].iter().map(|&i| functions[i].insn_count()).sum();
-        wb.cmp(&wa).then_with(|| a.cmp(&b))
-    });
+    order.sort_by(|&a, &b| shard_weights[b].cmp(&shard_weights[a]).then_with(|| a.cmp(&b)));
 
     let num_workers = opts.jobs.max(1).min(shard_count);
     let next_task = AtomicUsize::new(0);
@@ -776,7 +799,7 @@ pub fn compile_program_to_dir(
         folded_set.extend(folded);
 
         let entries: Vec<u32> = buckets[sidx].iter().map(|&i| functions[i].entry).collect();
-        let insns: usize = buckets[sidx].iter().map(|&i| functions[i].insn_count()).sum();
+        let insns = shard_weights[sidx];
         total_instructions += insns;
         shard_records.push(ShardManifestRecord {
             file: fname,

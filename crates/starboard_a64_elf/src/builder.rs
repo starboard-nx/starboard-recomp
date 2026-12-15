@@ -100,22 +100,37 @@ pub struct A64ObjectBuilder {
 
 impl A64ObjectBuilder {
     pub fn new() -> Self {
+        Self::with_capacity_hint(0, 0)
+    }
+
+    /// Create a builder with section and table capacities pre-sized for a shard of roughly
+    /// `estimated_insns` guest ARM32 instructions across `estimated_fns` functions.
+    pub fn with_capacity_hint(estimated_insns: usize, estimated_fns: usize) -> Self {
+        let label_cap = estimated_insns.max(4096);
+        let fixup_cap = (estimated_insns.saturating_mul(2)).max(4096);
+        let sym_cap = estimated_fns.saturating_mul(2).saturating_add(256);
+        let sym_fixup_cap = estimated_fns.saturating_mul(8).saturating_add(512);
+        let fde_cap = estimated_fns.saturating_add(128);
+        let text_cap = estimated_insns.saturating_mul(48).max(65536);
         let mut b = Self {
             sections: Vec::with_capacity(8),
             sec_map: fx_map(),
             cur_sec: 0,
-            labels: Vec::with_capacity(4096),
-            local_fixups: Vec::with_capacity(4096),
-            syms: Vec::with_capacity(256),
-            sym_map: fx_map_cap(256),
-            sym_fixups: Vec::with_capacity(512),
-            fdes: Vec::with_capacity(128),
+            labels: Vec::with_capacity(label_cap),
+            local_fixups: Vec::with_capacity(fixup_cap),
+            syms: Vec::with_capacity(sym_cap),
+            sym_map: fx_map_cap(sym_cap),
+            sym_fixups: Vec::with_capacity(sym_fixup_cap),
+            fdes: Vec::with_capacity(fde_cap),
             active_cfi: None,
             sec_map_state: Vec::with_capacity(8),
             mapping_syms: Vec::with_capacity(64),
             resolve_hidden_intra_section: true,
         };
         b.switch_text();
+        if text_cap > b.sections[0].data.capacity() {
+            b.sections[0].data.reserve(text_cap);
+        }
         b
     }
 
