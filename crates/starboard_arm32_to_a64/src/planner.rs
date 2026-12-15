@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use starboard_a64_elf::fxhash::{fx_map, fx_set, FxHashMap, FxHashSet};
+
 use crate::abi::{
     branch_target, is_callee_saved_vfp, is_guarded_vfp_op, is_prefetch, is_vfp_binary64_supported,
     ExternalAccess, VFP_CALLER_SAVED_POOL, VFP_PROMO_POOL,
@@ -19,13 +21,13 @@ pub struct FunctionPlan {
     pub rtab_reg: Option<u8>,       // AArch64 x-reg index (e.g. 22, 19, 25..28)
     pub use_fpscr_cache: bool,
     pub fpscr_bad_reg: Option<u8>,  // AArch64 w-reg index (callee-saved pool)
-    pub loop_pcs: HashSet<u32>,
+    pub loop_pcs: FxHashSet<u32>,
     /// guest r0..r14 -> AArch64 w-reg number (callee-saved 19/22..28 or caller-saved 5..8,15..17)
     pub reg_map: [Option<u8>; 15],
     /// guest s0..s31 -> AArch64 s-reg number (callee-saved 8..15 or caller-saved 16..31, 5..7)
     pub vfp_map: [Option<u8>; 32],
     /// block_pc -> target entry PC of inlined leaf
-    pub inlined_bl_targets: HashMap<u32, u32>,
+    pub inlined_bl_targets: FxHashMap<u32, u32>,
     pub fn_written_gprs: u16,
     pub fn_written_vfp: u32,
     /// AK: Zero-register-pressure write-page cache registers chosen strictly from unused
@@ -77,13 +79,13 @@ pub fn match_stream_postinc_load(raw: u32) -> Option<(u8, u8, u32)> {
 
 fn detect_ro_stream_read_bases(
     func: &IrFunction,
-    loop_pcs: &HashSet<u32>,
+    loop_pcs: &FxHashSet<u32>,
 ) -> [Option<u8>; 2] {
     if loop_pcs.is_empty() {
         return [None, None];
     }
     let n_blks = func.blocks.len();
-    let pc_to_bi: HashMap<u32, usize> = func
+    let pc_to_bi: FxHashMap<u32, usize> = func
         .blocks
         .iter()
         .enumerate()
@@ -306,13 +308,13 @@ pub fn plan_function_resources_ex(
     let mut loop_fpscr_clobber_calls = 0u32;
 
     let blocks = &func.blocks;
-    let fn_block_pcs: HashSet<u32> = blocks.iter().map(|b| b.pc).collect();
+    let fn_block_pcs: FxHashSet<u32> = blocks.iter().map(|b| b.pc).collect();
     let fn_total_insns: usize = blocks.iter().map(|b| b.insns.len()).sum();
 
     // BY5: Merge back-edge ranges by distinct loop header `lo` so multiple back-edges to the
     // same header stay depth 1 while genuinely nested inner loops (e.g. `#2 0x001F9A24` 160-sample
     // DSP loop inside 2-channel outer loop) get higher register-promotion weight than outer loops.
-    let mut loop_header_max_hi: HashMap<u32, u32> = HashMap::new();
+    let mut loop_header_max_hi: FxHashMap<u32, u32> = fx_map();
     for blk in blocks {
         let bpc = blk.pc;
         for e in &blk.successors {
@@ -330,8 +332,8 @@ pub fn plan_function_resources_ex(
         }
     }
     let loop_ranges: Vec<(u32, u32)> = loop_header_max_hi.into_iter().collect();
-    let mut loop_pcs: HashSet<u32> = HashSet::new();
-    let mut loop_depths: HashMap<u32, u32> = HashMap::new();
+    let mut loop_pcs: FxHashSet<u32> = fx_set();
+    let mut loop_depths: FxHashMap<u32, u32> = fx_map();
     if !loop_ranges.is_empty() {
         for blk in blocks {
             let depth = loop_ranges
@@ -356,7 +358,7 @@ pub fn plan_function_resources_ex(
     let mut fn_written_vfp = 0u32;
     let mut reg_block_count = [0u32; 15];
     let mut reg_call_temp = [false; 15];
-    let mut inlined_bl_targets: HashMap<u32, u32> = HashMap::new();
+    let mut inlined_bl_targets: FxHashMap<u32, u32> = fx_map();
     let mut inlined_budget_used = 0usize;
     let has_loops = !loop_pcs.is_empty();
 

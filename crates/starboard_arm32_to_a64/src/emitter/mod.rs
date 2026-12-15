@@ -10,10 +10,13 @@ pub mod frameless;
 pub mod memory;
 pub mod vfp;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap as StdHashMap, HashSet as StdHashSet};
 
 use starboard_a64_elf::builder::{A64ObjectBuilder, LabelId, SymId};
 use starboard_a64_elf::encode::*;
+use starboard_a64_elf::fxhash::{
+    fx_map, fx_map_cap, fx_set, fx_set_cap, FxHashMap as HashMap, FxHashSet as HashSet,
+};
 
 use crate::abi::*;
 use crate::emit_ops::*;
@@ -65,10 +68,10 @@ impl Default for EmitConfig {
 /// Shared immutable context across all functions in a shard.
 pub struct ShardContext<'a> {
     pub cfg: EmitConfig,
-    pub function_symbols: &'a HashMap<u32, String>,
-    pub function_entries: &'a HashSet<u32>,
-    pub external_entries: &'a HashSet<u32>,
-    pub external_access: &'a HashMap<u32, ExternalAccess>,
+    pub function_symbols: &'a StdHashMap<u32, String>,
+    pub function_entries: &'a StdHashSet<u32>,
+    pub external_entries: &'a StdHashSet<u32>,
+    pub external_access: &'a StdHashMap<u32, ExternalAccess>,
     pub literal_image: Option<&'a LiteralImage<'a>>,
     pub callee_flags: Option<&'a InterproceduralFlags>,
     pub program_info: Option<&'a AsmProgramInfo>,
@@ -89,8 +92,8 @@ impl ShardScratch {
             body: ColdBuf::with_capacity(4096),
             cold: ColdBuf::with_capacity(2048),
             helpers: ShardHelperTable::new(),
-            folded_literals: HashSet::new(),
-            sym_cache: HashMap::new(),
+            folded_literals: fx_set(),
+            sym_cache: fx_map(),
         }
     }
 
@@ -422,7 +425,7 @@ fn compute_vfp_recent_useful_pcs(
     insns: &[IrInsn],
     vfp_map: &[Option<u8>; 32],
 ) -> HashSet<u32> {
-    let mut out = HashSet::new();
+    let mut out = fx_set();
     let n = insns.len();
     for i in 0..n.saturating_sub(1) {
         let raw = insns[i].raw;
@@ -853,7 +856,7 @@ fn step_cache_aliases(aliases: &mut [u8; 15], affine: &mut [Option<(u8, i32)>; 1
 /// `LDR/LDRB`, `STR/STRB`, `LDRH/SB/SH/D`, `STRH/D`, `VLDR/VSTR`, `VLDM/VSTM`, and `LDM/STM`
 /// inside one basic block (shared identically by `decode_cache_events` and codegen).
 pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, (u8, i32)> {
-    let mut map = HashMap::new();
+    let mut map = fx_map();
     let mut aliases = [0xFFu8; 15];
     let mut affine: [Option<(u8, i32)>; 15] = [None; 15];
     let mut seen_rd: u16 = 0;
@@ -968,7 +971,7 @@ pub(crate) fn compute_block_const_addrs(
     insns: &[IrInsn],
     lit_img: Option<&crate::ir::LiteralImage>,
 ) -> HashMap<u32, u32> {
-    let mut map = HashMap::new();
+    let mut map = fx_map();
     let mut kconst: [Option<u32>; 15] = [None; 15];
     for insn in insns {
         let raw = insn.raw;
@@ -3013,23 +3016,23 @@ fn compute_known_u5_in(
     blocks: &[IrBlock],
     block_pcs: &HashSet<u32>,
     fn_entry: u32,
-    function_entries: &HashSet<u32>,
-    external_entries: &HashSet<u32>,
+    function_entries: &StdHashSet<u32>,
+    external_entries: &StdHashSet<u32>,
     has_pc_switches: bool,
     block_entry_hooks: bool,
 ) -> HashMap<u32, u16> {
-    let mut u5_in: HashMap<u32, u16> = HashMap::with_capacity(blocks.len());
+    let mut u5_in: HashMap<u32, u16> = fx_map_cap(blocks.len());
     if block_entry_hooks || has_pc_switches || blocks.is_empty() {
         return u5_in;
     }
-    let mut forced_zero: HashSet<u32> = HashSet::new();
+    let mut forced_zero: HashSet<u32> = fx_set();
     forced_zero.insert(fn_entry);
     for blk in blocks {
         if function_entries.contains(&blk.pc) || external_entries.contains(&blk.pc) {
             forced_zero.insert(blk.pc);
         }
     }
-    let mut preds: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+    let mut preds: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
     for blk in blocks {
         for e in &blk.successors {
             if let Some(ti) = e.target {
@@ -3044,7 +3047,7 @@ fn compute_known_u5_in(
         }
     }
     // BFS reachability from entry/dispatch/resume roots so unreachable dead cycles stay 0.
-    let mut reachable: HashSet<u32> = HashSet::with_capacity(blocks.len());
+    let mut reachable: HashSet<u32> = fx_set_cap(blocks.len());
     let mut q: Vec<u32> = forced_zero.iter().copied().filter(|p| block_pcs.contains(p)).collect();
     for &p in &q {
         reachable.insert(p);
@@ -3075,7 +3078,7 @@ fn compute_known_u5_in(
         };
         u5_in.insert(blk.pc, init);
     }
-    let mut u5_out: HashMap<u32, u16> = HashMap::with_capacity(blocks.len());
+    let mut u5_out: HashMap<u32, u16> = fx_map_cap(blocks.len());
     for _ in 0..18 {
         for blk in blocks {
             let mut m = u5_in[&blk.pc];
@@ -3118,7 +3121,7 @@ pub fn scan_block_rcache_seeds_with_excl(
     insns: &[IrInsn],
     wcache_claimed: Option<&HashSet<u32>>,
 ) -> HashSet<u32> {
-    let mut seeds = HashSet::new();
+    let mut seeds = fx_set();
     if insns.len() < 2 {
         return seeds;
     }
@@ -3151,10 +3154,10 @@ fn scan_fn_cache_seeds(
     vfp_mode: u8,
     wcache_claimed: Option<&HashSet<u32>>,
 ) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>, HashSet<u32>) {
-    let mut seeds = HashSet::new();
-    let mut hit_pcs = HashSet::new();
-    let mut verified_loops: HashMap<u32, (u8, i32, bool)> = HashMap::new();
-    let mut locked_blocks: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
+    let mut seeds = fx_set();
+    let mut hit_pcs = fx_set();
+    let mut verified_loops: HashMap<u32, (u8, i32, bool)> = fx_map();
+    let mut locked_blocks: HashMap<u32, (u8, i32, Vec<u32>)> = fx_map();
     let decoded: Vec<Vec<CacheEvent>> = blocks
         .iter()
         .map(|b| decode_cache_events(&b.insns, is_write, wcache_claimed))
@@ -3164,7 +3167,7 @@ fn scan_fn_cache_seeds(
         .enumerate()
         .map(|(i, b)| (b.pc, i))
         .collect();
-    let mut out_slot: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
+    let mut out_slot: HashMap<u32, (u8, i32, Vec<u32>)> = fx_map();
     let join_preds = |preds: &[u32], out_slot: &HashMap<u32, (u8, i32, Vec<u32>)>| -> Option<(u8, i32, Vec<u32>)> {
         let first = out_slot.get(&preds[0])?;
         let (rn, off) = (first.0, first.1);
@@ -3329,8 +3332,8 @@ pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
 }
 
 pub fn scan_block_wcache_seeds_and_claimed(insns: &[IrInsn]) -> (HashSet<u32>, HashSet<u32>) {
-    let mut seeds = HashSet::new();
-    let mut claimed = HashSet::new();
+    let mut seeds = fx_set();
+    let mut claimed = fx_set();
     if insns.len() < 2 {
         return (seeds, claimed);
     }
@@ -3350,14 +3353,14 @@ pub fn scan_fn_wcache_seeds(
     scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode, None)
 }
 
-pub fn scan_block_nz_only_hw_pcs(
+pub fn scan_block_nz_only_hw_pcs<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
     block: &IrBlock,
-    block_pcs: &HashSet<u32>,
-    block_live_in: &HashMap<u32, u8>,
+    block_pcs: &std::collections::HashSet<u32, S1>,
+    block_live_in: &std::collections::HashMap<u32, u8, S2>,
     return_flags_dead: bool,
     block_entry_hooks: bool,
 ) -> HashSet<u32> {
-    let mut nz_only = HashSet::new();
+    let mut nz_only = fx_set();
     if block.insns.is_empty() || block_entry_hooks {
         return nz_only;
     }
@@ -3482,7 +3485,7 @@ pub fn scan_block_nz_ephemeral_hw_pcs(
     block_live_out: &HashMap<u32, u8>,
     block_entry_hooks: bool,
 ) -> HashSet<u32> {
-    let mut ephemeral = HashSet::new();
+    let mut ephemeral = fx_set();
     if block.insns.is_empty() || block_entry_hooks {
         return ephemeral;
     }
@@ -4455,7 +4458,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let self_killing_blocks = if uses_flags {
             find_self_killing_flag_blocks(func, &liveness.required_by_pc)
         } else {
-            HashSet::new()
+            fx_set()
         };
         let return_flags_dead = fast_abi
             && ctx
@@ -4507,8 +4510,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let blocks = &func.blocks;
 
         // Predecessor & call-block analysis
-        let mut pred_non_resume: HashSet<u32> = HashSet::new();
-        let mut uncond_call_blocks: HashSet<u32> = HashSet::new();
+        let mut pred_non_resume: HashSet<u32> = fx_set();
+        let mut uncond_call_blocks: HashSet<u32> = fx_set();
         for blk in blocks {
             let bpc = blk.pc;
             let mut is_uncond_call = false;
@@ -4556,17 +4559,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let hoist_x3_gen = plan.needs_mem_writes
             && !cfg.block_entry_hooks
             && (fast_abi || blocks.first().map_or(false, |b| b.pc == fn_entry));
-        let mut x3_need: HashSet<u32> = HashSet::new();
+        let mut x3_need: HashSet<u32> = fx_set();
 
         // Dirty-flags & clean-passthrough analysis
-        let mut dirty_in: HashMap<u32, bool> = HashMap::new();
-        let mut clean_passthrough: HashSet<u32> = HashSet::new();
+        let mut dirty_in: HashMap<u32, bool> = fx_map();
+        let mut clean_passthrough: HashSet<u32> = fx_set();
         let mut entry_flags_dead = false;
         let mut main_entry_flags_dead = false;
         if uses_flags && !cfg.block_entry_hooks {
-            let mut b_reads: HashMap<u32, bool> = HashMap::with_capacity(blocks.len());
-            let mut b_writes: HashMap<u32, bool> = HashMap::with_capacity(blocks.len());
-            let mut b_succs: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+            let mut b_reads: HashMap<u32, bool> = fx_map_cap(blocks.len());
+            let mut b_writes: HashMap<u32, bool> = fx_map_cap(blocks.len());
+            let mut b_succs: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
             for blk in blocks {
                 let bpc = blk.pc;
                 let mut r_any = false;
@@ -4759,11 +4762,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // disallow cross-block `rcache`/`wcache` propagation (unlike `disallowed_single`, which guards
         // `direct_hw_blim_blocks` hardware NZCV liveness and MUST keep `dispatch_entries`/`resume_entries`).
         let mut pred_counts: HashMap<u32, usize> = blocks.iter().map(|b| (b.pc, 0)).collect();
-        let mut pred_list: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut rcache_disallowed: HashSet<u32> = HashSet::new();
-        let mut non_entry_disallowed: HashSet<u32> = HashSet::new();
+        let mut pred_list: HashMap<u32, Vec<u32>> = fx_map();
+        let mut rcache_disallowed: HashSet<u32> = fx_set();
+        let mut non_entry_disallowed: HashSet<u32> = fx_set();
         rcache_disallowed.insert(fn_entry);
-        let mut disallowed_single: HashSet<u32> = HashSet::new();
+        let mut disallowed_single: HashSet<u32> = fx_set();
         disallowed_single.insert(fn_entry);
         for &e in &func.dispatch_entries { disallowed_single.insert(e); }
         for &e in &func.resume_entries { disallowed_single.insert(e); }
@@ -4816,8 +4819,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .map(|(&bpc, _)| bpc)
             .collect();
         let block_order: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
-        let mut rcache_forward_preds: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut rcache_loop_headers: HashMap<u32, LoopCarryHeader> = HashMap::new();
+        let mut rcache_forward_preds: HashMap<u32, Vec<u32>> = fx_map();
+        let mut rcache_loop_headers: HashMap<u32, LoopCarryHeader> = fx_map();
         for (&bpc, ps) in &pred_list {
             if ps.is_empty() || rcache_disallowed.contains(&bpc) {
                 continue;
@@ -4842,7 +4845,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // AS1b: Reverse DFS from back-edge predecessors stopping at header `bpc`.
             // If every node in the loop body has order >= h_ord and is not in `rcache_disallowed`,
             // then `bpc` is the unique entry into `body` and is always visited first in layout order.
-            let mut body: HashSet<u32> = HashSet::new();
+            let mut body: HashSet<u32> = fx_set();
             body.insert(bpc);
             let mut stack: Vec<u32> = Vec::new();
             for &bp in &back_preds {
@@ -5047,11 +5050,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // (such as `#2 0x00338D80:15a688`). Post-loop write blocks load `x3` lazily once and
         // forward-propagate via `blk_out_x3`, and call-free write loops hoist via `verified_x3_loops`.
         if hoist_x3_gen {
-            let mut direct_writes: HashSet<u32> = HashSet::new();
-            let mut call_blocks: HashSet<u32> = HashSet::new();
-            let mut resume_targets: HashSet<u32> = HashSet::new();
-            let mut x3_succs: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
-            let mut x3_rev_preds: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+            let mut direct_writes: HashSet<u32> = fx_set();
+            let mut call_blocks: HashSet<u32> = fx_set();
+            let mut resume_targets: HashSet<u32> = fx_set();
+            let mut x3_succs: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
+            let mut x3_rev_preds: HashMap<u32, Vec<u32>> = fx_map_cap(blocks.len());
             for blk in blocks {
                 let bpc = blk.pc;
                 let mut writes = blk.insns.iter().any(|i| is_store_insn(i.raw));
@@ -5116,7 +5119,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
 
             // Identify blocks sitting on write-free paths from `(fn_entry ∪ resume_targets)` to a call.
-            let mut fwd_no_write: HashSet<u32> = HashSet::new();
+            let mut fwd_no_write: HashSet<u32> = fx_set();
             let mut q: Vec<u32> = Vec::new();
             if !direct_writes.contains(&fn_entry) {
                 fwd_no_write.insert(fn_entry);
@@ -5137,7 +5140,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
 
-            let mut bwd_to_call_no_write: HashSet<u32> = HashSet::new();
+            let mut bwd_to_call_no_write: HashSet<u32> = fx_set();
             for &cb in &call_blocks {
                 if !direct_writes.contains(&cb) && bwd_to_call_no_write.insert(cb) {
                     q.push(cb);
@@ -5156,7 +5159,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // Forward-close `forbid_x3` from `bad_x3` so `Blocks \ forbid_x3` is backward-closed
             // under non-Resume edges (stopping only at verified call-free write-loop headers whose
             // `loop_fwd_labels` preheader reloads `x3` on forward entry).
-            let mut x3_dis_pre: HashSet<u32> = HashSet::new();
+            let mut x3_dis_pre: HashSet<u32> = fx_set();
             for blk in blocks {
                 for e in &blk.successors {
                     if let Some(ti) = e.target {
@@ -5168,7 +5171,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             }
-            let mut loop_preheader_stops: HashSet<u32> = HashSet::new();
+            let mut loop_preheader_stops: HashSet<u32> = fx_set();
             if !has_pc_switches {
                 for (&hpc, lh) in &rcache_loop_headers {
                     if hpc != fn_entry
@@ -5188,7 +5191,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
 
-            let mut forbid_x3: HashSet<u32> = HashSet::new();
+            let mut forbid_x3: HashSet<u32> = fx_set();
             for &b in &fwd_no_write {
                 if bwd_to_call_no_write.contains(&b) && !loop_preheader_stops.contains(&b) {
                     forbid_x3.insert(b);
@@ -5232,7 +5235,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // crosses a checked backedge target, and indirect jumps are checked), so skipping their
         // `cbz w4, blim; sub w4, w4, #1` + `.cold` blim stub keeps stack depth and loop iterations
         // strictly bounded by `w4` while eliminating ~100k hot checks and ~10-15% of code size.
-        let mut blim_checked_blocks: HashSet<u32> = HashSet::new();
+        let mut blim_checked_blocks: HashSet<u32> = fx_set();
         if cfg.block_entry_hooks || !fast_abi || has_pc_switches {
             for b in blocks {
                 blim_checked_blocks.insert(b.pc);
@@ -5268,8 +5271,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // not clobber `rn` or `rd`. Such loops stream `x15/w16` (rcache) and `fp_c/ptr_c/w17`
         // (wcache) across iterations with `.cold` fast-reseed on 4 KB crossings and poison
         // `w16/w17` once on forward/prologue/resume entry!
-        let mut stream_copy_blocks: HashMap<u32, usize> = HashMap::new();
-        let mut pipelined_copy_blocks: HashMap<u32, crate::emitter::coalesce::PipelinedCopyLoop> = HashMap::new();
+        let mut stream_copy_blocks: HashMap<u32, usize> = fx_map();
+        let mut pipelined_copy_blocks: HashMap<u32, crate::emitter::coalesce::PipelinedCopyLoop> = fx_map();
         let mut stream_copy_entry_poison = false;
         if !cfg.block_entry_hooks
             && !has_pc_switches
@@ -5382,9 +5385,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // post-inc `STR`/`STRB rt, [rn], #+imm` sharing the same base `rn` (e.g. `#2 0x0010C474`
         // Yaz0 outer loop covering both match & literal paths, `memset`, buffer fills) stream
         // `(fp_c, ptr_c, w17)` across the entire loop with a single forward-entry `w17` poison!
-        let mut stream_write_headers: HashSet<u32> = HashSet::new();
-        let mut stream_write_body_blocks: HashSet<u32> = HashSet::new();
-        let mut stream_write_insns: HashSet<u32> = HashSet::new();
+        let mut stream_write_headers: HashSet<u32> = fx_set();
+        let mut stream_write_body_blocks: HashSet<u32> = fx_set();
+        let mut stream_write_insns: HashSet<u32> = fx_set();
         if !cfg.block_entry_hooks
             && !has_pc_switches
             && plan.needs_mem_writes
@@ -5552,7 +5555,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // BS3 + CX-3: Forward dataflow computing exact per-call-site dirty promoted GPR/VFP masks
         // so calls skip flushing promoted regs already clean in `[x21]`/`[x23]` (incl. switch
         // functions like `#3 0x0010AED4`, seeding any in-function jump-table target as dirty).
-        let mut switch_jump_targets: HashSet<u32> = HashSet::new();
+        let mut switch_jump_targets: HashSet<u32> = fx_set();
         let mut has_opaque_infunc_jump = false;
         for blk in blocks {
             if let Some(last) = blk.insns.last() {
@@ -5594,7 +5597,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let mut call_dirty_in: HashMap<u32, (u16, u32)> = HashMap::new();
+        let mut call_dirty_in: HashMap<u32, (u16, u32)> = fx_map();
         if fast_abi
             && !cfg.block_entry_hooks
             && !has_opaque_infunc_jump
@@ -5756,7 +5759,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // BO1: Game-agnostic 8-byte SWAR fast path for read-only leaf `strcmp` (2-block) and
         // `strlen` (1-block) streaming byte loops (e.g. `#1 0x00292308` at 2.56% of guest CPU).
-        let mut swar_read_loops: HashMap<u32, SwarReadLoop> = HashMap::new();
+        let mut swar_read_loops: HashMap<u32, SwarReadLoop> = fx_map();
         if !cfg.block_entry_hooks
             && !has_pc_switches
             && small_function
@@ -5843,7 +5846,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                                     let cmp_swap = rn2 == r_v2;
                                                     let mut exits_need_stream_ptrs = !block_pcs.contains(&zero_pc);
                                                     if !exits_need_stream_ptrs {
-                                                        let mut vis = HashSet::new();
+                                                        let mut vis = fx_set();
                                                         let mut stk = vec![mismatch_pc, zero_pc];
                                                         while let Some(xpc) = stk.pop() {
                                                             if !vis.insert(xpc) {
@@ -5925,7 +5928,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     continue;
                                 }
                                 let mut exits_need_stream_ptrs = false;
-                                let mut vis = HashSet::new();
+                                let mut vis = fx_set();
                                 let mut stk = vec![exit_pc];
                                 while let Some(xpc) = stk.pop() {
                                     if !vis.insert(xpc) {
@@ -5973,12 +5976,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         // Pre-allocate block labels
-        let mut blk_labels = HashMap::with_capacity(blocks.len());
-        let mut blk_body_labels = HashMap::with_capacity(blocks.len());
-        let mut blim_labels = HashMap::with_capacity(blocks.len());
-        let blim_hw_labels = HashMap::new();
-        let mut hook_labels = HashMap::new();
-        let hook_hw_labels = HashMap::new();
+        let mut blk_labels = fx_map_cap(blocks.len());
+        let mut blk_body_labels = fx_map_cap(blocks.len());
+        let mut blim_labels = fx_map_cap(blocks.len());
+        let blim_hw_labels = fx_map();
+        let mut hook_labels = fx_map();
+        let hook_hw_labels = fx_map();
         for b in blocks {
             blk_labels.insert(b.pc, obj.new_label());
             blk_body_labels.insert(b.pc, obj.new_label());
@@ -6007,8 +6010,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // `fn_reg_live_out`) using exact interprocedural `return_live_gprs`/`return_live_vfp`
         // on normal returns. Used for per-register dead-writeback pruning on coalesced copies
         // (BS1a/BT1c) and post-call dead promoted GPR/VFP reload pruning (BT2).
-        let mut fn_reg_live_in: HashMap<u32, u64> = HashMap::new();
-        let mut fn_reg_live_out: HashMap<u32, u64> = HashMap::new();
+        let mut fn_reg_live_in: HashMap<u32, u64> = fx_map();
+        let mut fn_reg_live_out: HashMap<u32, u64> = fx_map();
         if !cfg.block_entry_hooks && fast_abi {
             use crate::liveness::{insn_reg_rw_kills, ALL_GPR_VFP_REGS};
             let n_blk = blocks.len();
@@ -6112,7 +6115,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         let fpscr_nzcv_dead_after_vmrs = if ctx.cfg.block_entry_hooks {
-            HashSet::new()
+            fx_set()
         } else {
             let any_ret_fpscr_live = ctx.callee_flags.map_or(true, |ip| ip.all_returns_live)
                 || ctx
@@ -6171,9 +6174,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             stream_write_headers,
             stream_write_body_blocks,
             stream_write_insns,
-            wtlb_headers: HashMap::new(),
-            wtlb_body_masks: HashMap::new(),
-            wtlb_insns: HashMap::new(),
+            wtlb_headers: fx_map(),
+            wtlb_body_masks: fx_map(),
+            wtlb_insns: fx_map(),
             fn_wtlb_poison_mask: 0,
             cur_wtlb_poison_mask: 0,
             pipelined_copy_blocks,
@@ -6182,9 +6185,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             stream_copy_entry_poison,
             block_order,
             blim_checked_blocks,
-            direct_hw_blim_blocks: HashSet::new(),
-            hw_ft_in_blocks: HashSet::new(),
-            hw_entry_labels: HashMap::new(),
+            direct_hw_blim_blocks: fx_set(),
+            hw_ft_in_blocks: fx_set(),
+            hw_entry_labels: fx_map(),
             pass_hw_nzcv_to_next_block: false,
             needs_memory_reg,
             saved_regs,
@@ -6208,7 +6211,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             has_cs_reload,
             blk_labels,
             blk_body_labels,
-            loop_fwd_labels: HashMap::new(),
+            loop_fwd_labels: fx_map(),
             blim_labels,
             blim_hw_labels,
             hook_labels,
@@ -6250,26 +6253,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             cur_block_pc: 0,
             next_block_pc: None,
             rcache: None,
-            rcache_seed_pcs: HashSet::new(),
+            rcache_seed_pcs: fx_set(),
             wcache: None,
             wcache_gen_stamped: false,
-            wcache_seed_pcs: HashSet::new(),
+            wcache_seed_pcs: fx_set(),
             promoted_host_mask,
-            cache_alias_base: HashMap::new(),
-            block_const_addrs: HashMap::new(),
-            vfp_recent_useful_pcs: HashSet::new(),
-            nz_only_hw_pcs: HashSet::new(),
-            nz_ephemeral_hw_pcs: HashSet::new(),
+            cache_alias_base: fx_map(),
+            block_const_addrs: fx_map(),
+            vfp_recent_useful_pcs: fx_set(),
+            nz_only_hw_pcs: fx_set(),
+            nz_ephemeral_hw_pcs: fx_set(),
             w8_has_fpscr_bad: false,
             cur_in_loop: false,
             skip_vfp_fpscr_guard: false,
             x3_gen_valid: false,
-            sw_deferred_blk_to_hdr: HashMap::new(),
+            sw_deferred_blk_to_hdr: fx_map(),
             sw_exit_thunks: BTreeMap::new(),
             cur_is_sw_block: false,
             cur_sw_deferred_hdr: None,
             skip_cold_sw_flush: false,
-            sign_diamond_fused_joins: HashSet::new(),
+            sign_diamond_fused_joins: fx_set(),
             pending_sign_diamond_fallthrough_join: None,
             flags_dirty_in_block: true,
             hw_entry_targets: BTreeSet::new(),
@@ -6530,7 +6533,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         // Soundness: `w16`/`w17` remain uninitialized along the fast mismatch exit, so ensure
         // no block reachable from `mismatch_pc` executes a streaming post-inc load.
-        let mut vis = HashSet::new();
+        let mut vis = fx_set();
         let mut stk = vec![mismatch_pc];
         while let Some(xpc) = stk.pop() {
             if !vis.insert(xpc) {
@@ -10822,7 +10825,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.ctx.cfg.vfp_mode,
             )
         } else {
-            (HashSet::new(), HashMap::new(), HashSet::new())
+            (fx_set(), fx_map(), fx_set())
         };
         let use_fn_rcache = self.plan.needs_mem_reads
             && !self.has_pc_switches
@@ -10837,7 +10840,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if use_fn_wcache { Some(&fn_wcache_claimed) } else { None },
             )
         } else {
-            (HashSet::new(), HashMap::new())
+            (fx_set(), fx_map())
         };
 
         // CP-1 (v2): Reclaim unused `x15` as `wcache_ptr_reg` ONLY in `wcache`-active functions
@@ -11196,13 +11199,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut used_blim_tail_nf = false;
 
         let check_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
-        let mut out_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
-        let mut active_rc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut out_rcache: HashMap<u32, (u8, i32)> = fx_map();
+        let mut active_rc_locked: HashMap<u32, (u8, i32)> = fx_map();
         let mut active_rc_headers: Vec<(u32, (u8, i32))> = Vec::new();
-        let mut out_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
-        let mut out_wcache_stamped: HashMap<u32, bool> = HashMap::new();
-        let mut active_wc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
-        let mut active_wc_stamped_locked: HashSet<u32> = HashSet::new();
+        let mut out_wcache: HashMap<u32, (u8, i32)> = fx_map();
+        let mut out_wcache_stamped: HashMap<u32, bool> = fx_map();
+        let mut active_wc_locked: HashMap<u32, (u8, i32)> = fx_map();
+        let mut active_wc_stamped_locked: HashSet<u32> = fx_set();
         let mut active_wc_headers: Vec<(u32, (u8, i32))> = Vec::new();
         let mut active_wc_stamped_headers: Vec<u32> = Vec::new();
         // AT1b: Allocate forward-entry poison labels for every Case-B loop header before emitting
@@ -11239,8 +11242,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && self.plan.use_fpscr_cache
             && self.plan.fpscr_bad_reg.is_none()
             && !self.has_pc_switches;
-        let mut w8_preds: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut w8_disallowed: HashSet<u32> = HashSet::new();
+        let mut w8_preds: HashMap<u32, Vec<u32>> = fx_map();
+        let mut w8_disallowed: HashSet<u32> = fx_set();
         if can_prop_w8 {
             for blk in blocks {
                 for e in &blk.successors {
@@ -11258,7 +11261,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // AU1a: Pre-verify natural loops that preserve `w8_has_fpscr_bad` and contain at least
         // one guarded VFP op; allocate a forward-entry label when the loop has forward predecessors
         // so even loops preceded by a `BL` call or helper reload `w8` once before the loop.
-        let mut verified_w8_loops: HashSet<u32> = HashSet::new();
+        let mut verified_w8_loops: HashSet<u32> = fx_set();
         if can_prop_w8 {
             let vfp_mode = self.ctx.cfg.vfp_mode;
             for blk in blocks {
@@ -11293,15 +11296,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let mut blk_out_w8: HashMap<u32, bool> = HashMap::new();
-        let mut active_w8_locked: HashSet<u32> = HashSet::new();
+        let mut blk_out_w8: HashMap<u32, bool> = fx_map();
+        let mut active_w8_locked: HashSet<u32> = fx_set();
         let mut active_w8_headers: Vec<u32> = Vec::new();
         // DA-4c: Forward `x3 = mRangeGeneration` propagation + call-free write-loop hoisting
         // (mirrors `verified_w8_loops`, loading `x3` once on `loop_fwd_labels[hpc]` instead of
         // speculatively reloading `x3` after every call in write-free loops).
         let can_prop_x3 = self.hoist_x3_gen && !self.has_pc_switches;
-        let mut x3_preds: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut x3_disallowed: HashSet<u32> = HashSet::new();
+        let mut x3_preds: HashMap<u32, Vec<u32>> = fx_map();
+        let mut x3_disallowed: HashSet<u32> = fx_set();
         if can_prop_x3 {
             for blk in blocks {
                 for e in &blk.successors {
@@ -11316,7 +11319,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let mut verified_x3_loops: HashSet<u32> = HashSet::new();
+        let mut verified_x3_loops: HashSet<u32> = fx_set();
         if can_prop_x3 {
             for blk in blocks {
                 let hpc = blk.pc;
@@ -11350,8 +11353,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let mut blk_out_x3: HashMap<u32, bool> = HashMap::new();
-        let mut active_x3_locked: HashSet<u32> = HashSet::new();
+        let mut blk_out_x3: HashMap<u32, bool> = fx_map();
+        let mut active_x3_locked: HashSet<u32> = fx_set();
         let mut active_x3_headers: Vec<u32> = Vec::new();
         let known_u5_in = compute_known_u5_in(
             blocks,
@@ -11377,7 +11380,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && self.plan.wcache_fp_reg.is_some()
             && self.plan.wcache_ptr_reg.is_some()
         {
-            let mut wc_loop_blocks: HashSet<u32> = HashSet::new();
+            let mut wc_loop_blocks: HashSet<u32> = fx_set();
             for &whpc in verified_wc_loops.keys() {
                 if let Some(lh) = self.rcache_loop_headers.get(&whpc) {
                     wc_loop_blocks.extend(lh.body.iter().copied());
@@ -11457,9 +11460,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.sign_diamond_fused_joins.clear();
         self.pending_sign_diamond_fallthrough_join = None;
         let mut sign_diamond_deferred_arms: Vec<usize> = Vec::new();
-        let mut sign_diamond_deferred_set: HashSet<u32> = HashSet::new();
+        let mut sign_diamond_deferred_set: HashSet<u32> = fx_set();
         if !self.ctx.cfg.block_entry_hooks && self.small_function {
-            let mut in_preds: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut in_preds: HashMap<u32, Vec<u32>> = fx_map();
             for blk in blocks {
                 for e in &blk.successors {
                     if let Some(t) = e.target {
@@ -11783,18 +11786,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.wcache_gen_stamped = false;
             }
             let (wc_seeds, wc_claimed) = if wc_locked || is_sw_block {
-                (HashSet::new(), None)
+                (fx_set(), None)
             } else if use_fn_wcache {
                 (fn_wcache_seeds.clone(), None)
             } else if self.plan.wcache_fp_reg.is_some() {
                 let (s, c) = scan_block_wcache_seeds_and_claimed(&block.insns);
                 (s, Some(c))
             } else {
-                (HashSet::new(), None)
+                (fx_set(), None)
             };
             self.wcache_seed_pcs = wc_seeds;
             self.rcache_seed_pcs = if rc_locked {
-                HashSet::new()
+                fx_set()
             } else if use_fn_rcache {
                 fn_rcache_seeds.clone()
             } else if self.plan.needs_mem_reads
@@ -11803,7 +11806,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             {
                 scan_block_rcache_seeds_with_excl(&block.insns, wc_claimed.as_ref())
             } else {
-                HashSet::new()
+                fx_set()
             };
             self.cache_alias_base = compute_block_cache_aliases(&block.insns);
             let cp3_lit_img = if self.ctx.cfg.fold_literals { self.ctx.literal_image } else { None };
@@ -11811,13 +11814,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.vfp_recent_useful_pcs = if self.plan.needs_guest && self.ctx.cfg.vfp_mode != 0 {
                 compute_vfp_recent_useful_pcs(&block.insns, &self.plan.vfp_map)
             } else {
-                HashSet::new()
+                fx_set()
             };
             self.nz_only_hw_pcs = if self.uses_flags && !self.ctx.cfg.block_entry_hooks {
                 // BH1a: Exact CFG+interprocedural C/V deadness from `live_after_by_pc` (passes
                 // through LDR/STR/LDM/STM/VLDR/VSTR/POP/BL transparently).
                 const FLAG_CV: u8 = crate::liveness::FLAG_C | crate::liveness::FLAG_V;
-                let mut set = HashSet::new();
+                let mut set = fx_set();
                 for insn in &block.insns {
                     if (self.live_after_by_pc.get(&insn.pc).copied().unwrap_or(0xF) & FLAG_CV) != 0 {
                         continue;
@@ -11848,7 +11851,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 set
             } else {
-                HashSet::new()
+                fx_set()
             };
             self.nz_ephemeral_hw_pcs = if self.uses_flags {
                 scan_block_nz_ephemeral_hw_pcs(
@@ -11857,7 +11860,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.ctx.cfg.block_entry_hooks,
                 )
             } else {
-                HashSet::new()
+                fx_set()
             };
             if self.hw_nzcv_valid {
                 if self.nzcv_in_hw_only {

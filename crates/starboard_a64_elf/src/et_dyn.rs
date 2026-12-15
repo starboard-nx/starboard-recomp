@@ -13,7 +13,8 @@
 //! - Unified PC-relative `.eh_frame` with a 4-byte zero CIE terminator so libgcc's
 //!   `__register_frame_info` unwinds C++ exceptions across plugin frames cleanly.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use crate::fxhash::{fx_map, fx_map_cap, FxHashMap};
 
 use crate::builder::CompiledObjectUnit;
 use crate::eh_frame::{build_eh_frame, FdeRecord};
@@ -75,9 +76,9 @@ fn far_branch_targets(
     units: &[CompiledObjectUnit],
     exec_secs: &[(usize, usize)],
     sec_vaddr: &[Vec<u64>],
-    local_defs: &[HashMap<String, (usize, u64)>],
-    global_defs: &HashMap<String, GlobalDef>,
-    plt_idx_map: &HashMap<String, usize>,
+    local_defs: &[FxHashMap<String, (usize, u64)>],
+    global_defs: &FxHashMap<String, GlobalDef>,
+    plt_idx_map: &FxHashMap<String, usize>,
     plt_vaddr: u64,
 ) -> Result<BTreeSet<u64>, String> {
     let mut far = BTreeSet::new();
@@ -149,12 +150,12 @@ pub struct LinkedEtDynStats {
 
 struct StrTab {
     buf: Vec<u8>,
-    map: HashMap<String, u32>,
+    map: FxHashMap<String, u32>,
 }
 
 impl StrTab {
     fn new() -> Self {
-        Self { buf: vec![0u8], map: HashMap::new() }
+        Self { buf: vec![0u8], map: fx_map() }
     }
 
     fn add(&mut self, s: &str) -> u32 {
@@ -230,12 +231,13 @@ pub fn link_aarch64_et_dyn(
     }
 
     // 1. Collect all defined local & global symbols.
-    let mut global_defs: HashMap<String, GlobalDef> = HashMap::new();
-    let mut local_defs: Vec<HashMap<String, (usize, u64)>> =
+    let total_syms: usize = units.iter().map(|u| u.symbols.len()).sum();
+    let mut global_defs: FxHashMap<String, GlobalDef> = fx_map_cap(total_syms);
+    let mut local_defs: Vec<FxHashMap<String, (usize, u64)>> =
         Vec::with_capacity(units.len());
 
     for (u_idx, unit) in units.iter().enumerate() {
-        let mut lmap: HashMap<String, (usize, u64)> = HashMap::new();
+        let mut lmap: FxHashMap<String, (usize, u64)> = fx_map();
         for sym in &unit.symbols {
             let Some(sec_idx) = sym.sec_idx else {
                 continue;
@@ -371,8 +373,8 @@ pub fn link_aarch64_et_dyn(
         export_name_offs.push(dynstr.add(name));
     }
     let mut import_name_offs: Vec<u32> = Vec::with_capacity(all_imports.len());
-    let mut import_sym_idx: HashMap<String, u32> = HashMap::with_capacity(all_imports.len());
-    let mut plt_idx_map: HashMap<String, usize> = HashMap::with_capacity(plt_imports.len());
+    let mut import_sym_idx: FxHashMap<String, u32> = fx_map_cap(all_imports.len());
+    let mut plt_idx_map: FxHashMap<String, usize> = fx_map_cap(plt_imports.len());
     for (i, name) in all_imports.iter().enumerate() {
         let sym_i = (1 + export_names.len() + i) as u32;
         import_name_offs.push(dynstr.add(name));
@@ -603,7 +605,7 @@ pub fn link_aarch64_et_dyn(
     let rw_mem_end = rw_mem_cur;
 
     // 6. Build global symbol vaddr lookup and .dynsym table.
-    let mut global_vaddrs: HashMap<&str, u64> = HashMap::with_capacity(global_defs.len());
+    let mut global_vaddrs: FxHashMap<&str, u64> = fx_map_cap(global_defs.len());
     for (name, def) in &global_defs {
         global_vaddrs.insert(name.as_str(), sec_vaddr[def.unit_idx][def.sec_idx] + def.value);
     }

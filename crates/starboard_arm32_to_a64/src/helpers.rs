@@ -6,7 +6,9 @@
 //!
 //! All emitted directly into `A64ObjectBuilder` with full DWARF `.cfi_*` unwinding.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use starboard_a64_elf::fxhash::{fx_map, FxHashMap};
 
 use starboard_a64_elf::builder::{A64ObjectBuilder, LabelId, SymId};
 use starboard_a64_elf::elf64::{SHF_ALLOC, SHF_EXECINSTR};
@@ -128,7 +130,7 @@ impl ShardHelper {
 pub struct ShardHelperTable {
     pub labels: BTreeMap<ShardHelper, LabelId>,
     pub hi16_labels: BTreeMap<(ShardHelper, u16), LabelId>,
-    sym_cache: HashMap<&'static str, SymId>,
+    sym_cache: FxHashMap<&'static str, SymId>,
 }
 
 impl ShardHelperTable {
@@ -136,7 +138,7 @@ impl ShardHelperTable {
         Self {
             labels: BTreeMap::new(),
             hi16_labels: BTreeMap::new(),
-            sym_cache: HashMap::new(),
+            sym_cache: fx_map(),
         }
     }
 

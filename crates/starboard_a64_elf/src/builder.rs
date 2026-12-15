@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use crate::fxhash::{fx_map, fx_map_cap, FxHashMap};
 
 use crate::eh_frame::{build_eh_frame, CfiOp, FdeRecord};
 use crate::elf64::{
@@ -83,12 +83,12 @@ struct ActiveCfi {
 /// High-speed in-memory AArch64 object builder.
 pub struct A64ObjectBuilder {
     sections: Vec<ElfSection>,
-    sec_map: HashMap<String, usize>,
+    sec_map: FxHashMap<String, usize>,
     cur_sec: usize,
     labels: Vec<LabelDef>,
     local_fixups: Vec<LocalFixup>,
     syms: Vec<SymEntry>,
-    sym_map: HashMap<String, SymId>,
+    sym_map: FxHashMap<String, SymId>,
     sym_fixups: Vec<(usize, usize, SymId, u32, i64)>, // (sec_idx, offset, sym_id, r_type, addend)
     fdes: Vec<FdeRecord>,
     active_cfi: Option<ActiveCfi>,
@@ -102,12 +102,12 @@ impl A64ObjectBuilder {
     pub fn new() -> Self {
         let mut b = Self {
             sections: Vec::with_capacity(8),
-            sec_map: HashMap::new(),
+            sec_map: fx_map(),
             cur_sec: 0,
             labels: Vec::with_capacity(4096),
             local_fixups: Vec::with_capacity(4096),
             syms: Vec::with_capacity(256),
-            sym_map: HashMap::with_capacity(256),
+            sym_map: fx_map_cap(256),
             sym_fixups: Vec::with_capacity(512),
             fdes: Vec::with_capacity(128),
             active_cfi: None,

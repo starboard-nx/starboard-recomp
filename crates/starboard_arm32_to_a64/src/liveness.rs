@@ -3,7 +3,9 @@
 //!
 //! Runs in ~10ms on 13,000+ functions in Rust with zero heap churn.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use starboard_a64_elf::fxhash::{fx_map, fx_map_cap, fx_set, FxHashMap, FxHashSet};
 
 use crate::abi::ExternalAccess;
 use crate::ir::{EdgeKind, IrBlock, IrFunction};
@@ -549,7 +551,7 @@ fn block_last_is_stack_pop_return(blk: &IrBlock) -> bool {
 /// tail-branching externally either has `lr` untouched or restores `lr` from `sp`.
 fn function_lr_scratch_is_frame_balanced(
     f: &IrFunction,
-    idx_of: &HashMap<u32, usize>,
+    idx_of: &FxHashMap<u32, usize>,
     entry_idx: i32,
 ) -> bool {
     let n = f.blocks.len();
@@ -736,22 +738,22 @@ pub(crate) const fn insn_reg_rw_kills(raw: u32) -> (u64, u64) {
 
 /// Whole-program interprocedural flag & register liveness results.
 pub struct InterproceduralFlags {
-    pub entry_live: HashMap<u32, u8>,
-    pub returns_live: HashMap<u32, u8>,
-    pub entry_reads: HashMap<u32, u8>,
+    pub entry_live: FxHashMap<u32, u8>,
+    pub returns_live: FxHashMap<u32, u8>,
+    pub entry_reads: FxHashMap<u32, u8>,
     /// BI1b: Flags live into an `IndirectCall` (`BLX rN`) with an internal resume block.
     pub indirect_call_flags: u8,
     /// BI1b: Flags live into an `IndirectBranch` (`BX rN`) tail transfer.
     pub indirect_tail_flags: u8,
     /// BN2: GPRs (`r0..r14`, bit `13` always set) live upon normal return (`kind == 0`).
-    pub return_live_gprs: HashMap<u32, u16>,
+    pub return_live_gprs: FxHashMap<u32, u16>,
     /// BN2: VFP single-precision lanes (`s0..s31`) live upon normal return (`kind == 0`).
-    pub return_live_vfp: HashMap<u32, u32>,
+    pub return_live_vfp: FxHashMap<u32, u32>,
     /// BO2: True when caller requested conservative all-returns-live parity mode.
     pub all_returns_live: bool,
     /// BX2: Flags unconditionally overwritten on every path from entry to return for
     /// `!may_return_elsewhere` functions (missing entry means `may_return_elsewhere` or external).
-    pub must_kill_flags: HashMap<u32, u8>,
+    pub must_kill_flags: FxHashMap<u32, u8>,
 }
 
 /// Exact port of `compute_interprocedural_flags` in `whole_aot_optimization_ir.py`.
@@ -770,8 +772,28 @@ pub fn compute_interprocedural_flags_with_ext(
     external_access: &HashMap<u32, ExternalAccess>,
     all_returns_live: bool,
 ) -> InterproceduralFlags {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(12);
+    compute_interprocedural_flags_with_ext_jobs(
+        functions,
+        external_call_targets,
+        external_access,
+        all_returns_live,
+        workers,
+    )
+}
+
+pub fn compute_interprocedural_flags_with_ext_jobs(
+    functions: &[IrFunction],
+    external_call_targets: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+    all_returns_live: bool,
+    jobs: usize,
+) -> InterproceduralFlags {
     let n_fns = functions.len();
-    let mut entry_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n_fns);
+    let mut entry_to_idx: FxHashMap<u32, usize> = fx_map_cap(n_fns);
     for (i, f) in functions.iter().enumerate() {
         entry_to_idx.insert(f.entry, i);
     }
@@ -786,7 +808,7 @@ pub fn compute_interprocedural_flags_with_ext(
         x
     }
 
-    let mut first_owner: HashMap<u32, usize> = HashMap::new();
+    let mut first_owner: FxHashMap<u32, usize> = fx_map_cap(n_fns * 4);
     let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
     let mut call_resumes: Vec<Vec<(Option<usize>, i32)>> = vec![Vec::new(); n_fns];
     let mut tail_targets: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
@@ -832,30 +854,43 @@ pub fn compute_interprocedural_flags_with_ext(
         reg_live_in: Vec<u64>,
     }
 
-    let mut compiled: Vec<CompiledFn> = Vec::with_capacity(n_fns);
+    struct PerFnBuild {
+        compiled: CompiledFn,
+        called_cis: Vec<usize>,
+        call_resumes: Vec<(Option<usize>, i32)>,
+        tail_targets: Vec<usize>,
+        untracked_tail: bool,
+        may_return_elsewhere: bool,
+    }
 
-    for (fi, f) in functions.iter().enumerate() {
+    let build_one = |f: &IrFunction| -> PerFnBuild {
         let blocks = &f.blocks;
         let n = blocks.len();
         if n == 0 {
-            compiled.push(CompiledFn {
-                n: 0, entry_idx: -1, gens: Vec::new(), nkills: Vec::new(),
-                succ_idxs: Vec::new(), static_exits: Vec::new(),
-                dyn_ret_idxs: Vec::new(), dyn_call_er_blocks: Vec::new(),
-                dyn_call_el_blocks: Vec::new(), dyn_tail_blocks: Vec::new(),
-                dyn_ind_call_idxs: Vec::new(),
-                dyn_ind_tail_idxs: Vec::new(), live_in: Vec::new(),
-                reg_gens: Vec::new(), reg_nkills: Vec::new(),
-                reg_static_exits: Vec::new(), reg_dyn_ret_idxs: Vec::new(),
-                reg_dyn_call_er_blocks: Vec::new(), reg_dyn_call_el_blocks: Vec::new(),
-                reg_dyn_tail_blocks: Vec::new(),
-                reg_dyn_ind_call_idxs: Vec::new(), reg_dyn_ind_tail_idxs: Vec::new(),
-                uncond_direct_callee: Vec::new(), has_other_ext_exit: Vec::new(),
-                direct_tail_callees: Vec::new(), reg_live_in: Vec::new(),
-            });
-            continue;
+            return PerFnBuild {
+                compiled: CompiledFn {
+                    n: 0, entry_idx: -1, gens: Vec::new(), nkills: Vec::new(),
+                    succ_idxs: Vec::new(), static_exits: Vec::new(),
+                    dyn_ret_idxs: Vec::new(), dyn_call_er_blocks: Vec::new(),
+                    dyn_call_el_blocks: Vec::new(), dyn_tail_blocks: Vec::new(),
+                    dyn_ind_call_idxs: Vec::new(),
+                    dyn_ind_tail_idxs: Vec::new(), live_in: Vec::new(),
+                    reg_gens: Vec::new(), reg_nkills: Vec::new(),
+                    reg_static_exits: Vec::new(), reg_dyn_ret_idxs: Vec::new(),
+                    reg_dyn_call_er_blocks: Vec::new(), reg_dyn_call_el_blocks: Vec::new(),
+                    reg_dyn_tail_blocks: Vec::new(),
+                    reg_dyn_ind_call_idxs: Vec::new(), reg_dyn_ind_tail_idxs: Vec::new(),
+                    uncond_direct_callee: Vec::new(), has_other_ext_exit: Vec::new(),
+                    direct_tail_callees: Vec::new(), reg_live_in: Vec::new(),
+                },
+                called_cis: Vec::new(),
+                call_resumes: Vec::new(),
+                tail_targets: Vec::new(),
+                untracked_tail: false,
+                may_return_elsewhere: false,
+            };
         }
-        let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(n);
+        let mut idx_of: FxHashMap<u32, usize> = fx_map_cap(n);
         let mut gens = vec![0u8; n];
         let mut nkills = vec![0xFFu8; n];
         let mut reg_gens = vec![0u64; n];
@@ -864,14 +899,6 @@ pub fn compute_interprocedural_flags_with_ext(
         let mut lr_bad = false;
         for (bi, blk) in blocks.iter().enumerate() {
             idx_of.insert(blk.pc, bi);
-            let other = *first_owner.entry(blk.pc).or_insert(fi);
-            if other != fi {
-                let a = uf_find(&mut parent, other);
-                let b = uf_find(&mut parent, fi);
-                if a != b {
-                    parent[b] = a;
-                }
-            }
             let mut gen = 0u8;
             let mut kill = 0u8;
             let mut rgen = 0u64;
@@ -904,8 +931,13 @@ pub fn compute_interprocedural_flags_with_ext(
             }
         }
         let entry_idx = idx_of.get(&f.entry).map_or(-1, |&x| x as i32);
-        may_return_elsewhere[fi] = sp_bad
+        let mre = sp_bad
             || (lr_bad && !function_lr_scratch_is_frame_balanced(f, &idx_of, entry_idx));
+
+        let mut called_cis: Vec<usize> = Vec::new();
+        let mut fn_call_resumes: Vec<(Option<usize>, i32)> = Vec::new();
+        let mut fn_tail_targets: Vec<usize> = Vec::new();
+        let mut fn_untracked_tail = false;
 
         let mut succ_idxs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut static_exits = vec![0u8; n];
@@ -1008,23 +1040,23 @@ pub fn compute_interprocedural_flags_with_ext(
                         ));
                     if transfer_call {
                         if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
-                            callers_of[ci].push(fi);
+                            called_cis.push(ci);
                             for &r_idx in &resumes {
-                                call_resumes[fi].push((Some(ci), r_idx));
+                                fn_call_resumes.push((Some(ci), r_idx));
                             }
                         } else if !e.target.map_or(false, |t| external_access.contains_key(&t)) {
                             // AZ1: Known leaf external overrides return directly to their caller
                             // and never dispatch to another compiled function.
                             for &r_idx in &resumes {
-                                call_resumes[fi].push((None, r_idx));
+                                fn_call_resumes.push((None, r_idx));
                             }
                         }
                     } else if target_idx.is_none() {
                         if eff_kind == EdgeKind::Branch {
                             if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
-                                callers_of[ci].push(fi);
-                                if !tail_targets[fi].contains(&ci) {
-                                    tail_targets[fi].push(ci);
+                                called_cis.push(ci);
+                                if !fn_tail_targets.contains(&ci) {
+                                    fn_tail_targets.push(ci);
                                 }
                                 if !direct_tail_callees[bi].contains(&ci) {
                                     direct_tail_callees[bi].push(ci);
@@ -1032,10 +1064,10 @@ pub fn compute_interprocedural_flags_with_ext(
                             } else if !e.target.and_then(|t| external_access.get(&t))
                                 .map_or(false, |ext| !ext.in_flags && !ext.out_flags)
                             {
-                                untracked_tail[fi] = true;
+                                fn_untracked_tail = true;
                             }
                         } else {
-                            untracked_tail[fi] = true;
+                            fn_untracked_tail = true;
                         }
                     }
                 }
@@ -1208,34 +1240,92 @@ pub fn compute_interprocedural_flags_with_ext(
             }
         }
 
-        compiled.push(CompiledFn {
-            n,
-            entry_idx,
-            gens,
-            nkills,
-            succ_idxs,
-            static_exits,
-            dyn_ret_idxs,
-            dyn_call_er_blocks,
-            dyn_call_el_blocks,
-            dyn_tail_blocks,
-            dyn_ind_call_idxs,
-            dyn_ind_tail_idxs,
-            live_in: if n > 1 { vec![0u8; n] } else { Vec::new() },
-            reg_gens,
-            reg_nkills,
-            reg_static_exits,
-            reg_dyn_ret_idxs,
-            reg_dyn_call_er_blocks,
-            reg_dyn_call_el_blocks,
-            reg_dyn_tail_blocks,
-            reg_dyn_ind_call_idxs,
-            reg_dyn_ind_tail_idxs,
-            uncond_direct_callee,
-            has_other_ext_exit,
-            direct_tail_callees,
-            reg_live_in: if n > 1 { vec![0u64; n] } else { Vec::new() },
+        PerFnBuild {
+            compiled: CompiledFn {
+                n,
+                entry_idx,
+                gens,
+                nkills,
+                succ_idxs,
+                static_exits,
+                dyn_ret_idxs,
+                dyn_call_er_blocks,
+                dyn_call_el_blocks,
+                dyn_tail_blocks,
+                dyn_ind_call_idxs,
+                dyn_ind_tail_idxs,
+                live_in: if n > 1 { vec![0u8; n] } else { Vec::new() },
+                reg_gens,
+                reg_nkills,
+                reg_static_exits,
+                reg_dyn_ret_idxs,
+                reg_dyn_call_er_blocks,
+                reg_dyn_call_el_blocks,
+                reg_dyn_tail_blocks,
+                reg_dyn_ind_call_idxs,
+                reg_dyn_ind_tail_idxs,
+                uncond_direct_callee,
+                has_other_ext_exit,
+                direct_tail_callees,
+                reg_live_in: if n > 1 { vec![0u64; n] } else { Vec::new() },
+            },
+            called_cis,
+            call_resumes: fn_call_resumes,
+            tail_targets: fn_tail_targets,
+            untracked_tail: fn_untracked_tail,
+            may_return_elsewhere: mre,
+        }
+    };
+
+    let per_fn: Vec<PerFnBuild> = if jobs > 1 && n_fns >= 256 {
+        let workers = jobs.min(n_fns);
+        let chunk_size = (n_fns + workers - 1) / workers;
+        let parts: Vec<Vec<PerFnBuild>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in functions.chunks(chunk_size) {
+                let build_ref = &build_one;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for f in slice {
+                        out.push(build_ref(f));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("interprocedural liveness worker"))
+                .collect()
         });
+        let mut flat = Vec::with_capacity(n_fns);
+        for p in parts {
+            flat.extend(p);
+        }
+        flat
+    } else {
+        functions.iter().map(build_one).collect()
+    };
+
+    let mut compiled: Vec<CompiledFn> = Vec::with_capacity(n_fns);
+    for (fi, item) in per_fn.into_iter().enumerate() {
+        for blk in &functions[fi].blocks {
+            let other = *first_owner.entry(blk.pc).or_insert(fi);
+            if other != fi {
+                let a = uf_find(&mut parent, other);
+                let b = uf_find(&mut parent, fi);
+                if a != b {
+                    parent[b] = a;
+                }
+            }
+        }
+        for ci in item.called_cis {
+            callers_of[ci].push(fi);
+        }
+        call_resumes[fi] = item.call_resumes;
+        tail_targets[fi] = item.tail_targets;
+        untracked_tail[fi] = item.untracked_tail;
+        may_return_elsewhere[fi] = item.may_return_elsewhere;
+        compiled.push(item.compiled);
     }
 
     for c in &mut callers_of {
@@ -1259,12 +1349,12 @@ pub fn compute_interprocedural_flags_with_ext(
     // `must_kill_flags[ci]` = flags in `FLAG_NZCV` unconditionally overwritten on EVERY path from
     // `ci.entry` to every return/exit of `ci` (only populated when `!may_return_elsewhere[ci]`).
     let mut must_kill_flags = vec![0u8; n_fns];
-    let mut worklist: Vec<usize> = (0..n_fns).collect();
+    let mut worklist: VecDeque<usize> = (0..n_fns).collect();
     let mut queued = vec![true; n_fns];
     if !all_returns_live {
         let mut mk_in_buf: Vec<u8> = Vec::new();
         let mut mk_reach_buf: Vec<bool> = Vec::new();
-        while let Some(fi) = worklist.pop() {
+        while let Some(fi) = worklist.pop_front() {
             queued[fi] = false;
             if may_return_elsewhere[fi] {
                 continue;
@@ -1367,7 +1457,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &caller in &callers_of[fi] {
                     if !queued[caller] {
                         queued[caller] = true;
-                        worklist.push(caller);
+                        worklist.push_back(caller);
                     }
                 }
             }
@@ -1385,7 +1475,7 @@ pub fn compute_interprocedural_flags_with_ext(
     worklist.extend(0..n_fns);
     queued.fill(true);
     let mut exits_buf: Vec<u8> = Vec::new();
-    while let Some(fi) = worklist.pop() {
+    while let Some(fi) = worklist.pop_front() {
         queued[fi] = false;
         let c = &mut compiled[fi];
         let new_r = if c.n == 0 {
@@ -1472,7 +1562,7 @@ pub fn compute_interprocedural_flags_with_ext(
             for &caller in &callers_of[fi] {
                 if !queued[caller] {
                     queued[caller] = true;
-                    worklist.push(caller);
+                    worklist.push_back(caller);
                 }
             }
             if functions[fi].can_be_indirect_target && (new_r & !shared_entry_reads) != 0 {
@@ -1480,7 +1570,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &dep in &ind_any_deps {
                     if !queued[dep] {
                         queued[dep] = true;
-                        worklist.push(dep);
+                        worklist.push_back(dep);
                     }
                 }
             }
@@ -1524,7 +1614,7 @@ pub fn compute_interprocedural_flags_with_ext(
     worklist.extend(0..n_fns);
     queued.fill(true);
 
-    while let Some(fi) = worklist.pop() {
+    while let Some(fi) = worklist.pop_front() {
         queued[fi] = false;
         let r = root_of[fi];
         let own_returns = if all_returns_live {
@@ -1640,7 +1730,7 @@ pub fn compute_interprocedural_flags_with_ext(
             for &caller in &callers_of[fi] {
                 if !queued[caller] {
                     queued[caller] = true;
-                    worklist.push(caller);
+                    worklist.push_back(caller);
                 }
             }
             if functions[fi].can_be_indirect_target
@@ -1651,7 +1741,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &dep in &ind_any_deps {
                     if !queued[dep] {
                         queued[dep] = true;
-                        worklist.push(dep);
+                        worklist.push_back(dep);
                     }
                 }
             }
@@ -1680,7 +1770,7 @@ pub fn compute_interprocedural_flags_with_ext(
                         for &m in &members[g] {
                             if !queued[m] {
                                 queued[m] = true;
-                                worklist.push(m);
+                                worklist.push_back(m);
                             }
                         }
                     }
@@ -1694,7 +1784,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &m in &members[g] {
                     if !queued[m] {
                         queued[m] = true;
-                        worklist.push(m);
+                        worklist.push_back(m);
                     }
                 }
             }
@@ -1707,7 +1797,7 @@ pub fn compute_interprocedural_flags_with_ext(
             for &other in &shared_dependents {
                 if !queued[other] {
                     queued[other] = true;
-                    worklist.push(other);
+                    worklist.push_back(other);
                 }
             }
         }
@@ -1727,7 +1817,7 @@ pub fn compute_interprocedural_flags_with_ext(
         queued.fill(true);
         let mut mw_in_buf: Vec<u64> = Vec::new();
         let mut mw_reach_buf: Vec<bool> = Vec::new();
-        while let Some(fi) = worklist.pop() {
+        while let Some(fi) = worklist.pop_front() {
             queued[fi] = false;
             if may_return_elsewhere[fi] {
                 continue;
@@ -1830,7 +1920,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &caller in &callers_of[fi] {
                     if !queued[caller] {
                         queued[caller] = true;
-                        worklist.push(caller);
+                        worklist.push_back(caller);
                     }
                 }
             }
@@ -1848,7 +1938,7 @@ pub fn compute_interprocedural_flags_with_ext(
         worklist.clear();
         worklist.extend(0..n_fns);
         queued.fill(true);
-        while let Some(fi) = worklist.pop() {
+        while let Some(fi) = worklist.pop_front() {
             queued[fi] = false;
             let c = &mut compiled[fi];
             let new_r = if c.n == 0 {
@@ -1935,7 +2025,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &caller in &callers_of[fi] {
                     if !queued[caller] {
                         queued[caller] = true;
-                        worklist.push(caller);
+                        worklist.push_back(caller);
                     }
                 }
                 if functions[fi].can_be_indirect_target && (new_r & !reg_shared_entry_reads) != 0 {
@@ -1943,7 +2033,7 @@ pub fn compute_interprocedural_flags_with_ext(
                     for &dep in &reg_ind_any_deps {
                         if !queued[dep] {
                             queued[dep] = true;
-                            worklist.push(dep);
+                            worklist.push_back(dep);
                         }
                     }
                 }
@@ -1985,7 +2075,7 @@ pub fn compute_interprocedural_flags_with_ext(
         worklist.extend(0..n_fns);
         queued.fill(true);
 
-        while let Some(fi) = worklist.pop() {
+        while let Some(fi) = worklist.pop_front() {
             queued[fi] = false;
             let r = root_of[fi];
             let own_returns = reg_returns[r] | if group_can_be_indirect[r] { reg_shared } else { 0 };
@@ -2109,7 +2199,7 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &caller in &callers_of[fi] {
                     if !queued[caller] {
                         queued[caller] = true;
-                        worklist.push(caller);
+                        worklist.push_back(caller);
                     }
                 }
                 if functions[fi].can_be_indirect_target
@@ -2120,7 +2210,7 @@ pub fn compute_interprocedural_flags_with_ext(
                     for &dep in &reg_ind_any_deps {
                         if !queued[dep] {
                             queued[dep] = true;
-                            worklist.push(dep);
+                            worklist.push_back(dep);
                         }
                     }
                 }
@@ -2147,7 +2237,7 @@ pub fn compute_interprocedural_flags_with_ext(
                             for &m in &members[g] {
                                 if !queued[m] {
                                     queued[m] = true;
-                                    worklist.push(m);
+                                    worklist.push_back(m);
                                 }
                             }
                         }
@@ -2161,7 +2251,7 @@ pub fn compute_interprocedural_flags_with_ext(
                     for &m in &members[g] {
                         if !queued[m] {
                             queued[m] = true;
-                            worklist.push(m);
+                            worklist.push_back(m);
                         }
                     }
                 }
@@ -2174,19 +2264,19 @@ pub fn compute_interprocedural_flags_with_ext(
                 for &other in &reg_shared_dependents {
                     if !queued[other] {
                         queued[other] = true;
-                        worklist.push(other);
+                        worklist.push_back(other);
                     }
                 }
             }
         }
     }
 
-    let mut el_map = HashMap::with_capacity(n_fns);
-    let mut ret_map = HashMap::with_capacity(n_fns);
-    let mut er_map = HashMap::with_capacity(n_fns + external_access.len());
-    let mut ret_gpr_map = HashMap::with_capacity(n_fns);
-    let mut ret_vfp_map = HashMap::with_capacity(n_fns);
-    let mut mk_map = HashMap::with_capacity(n_fns);
+    let mut el_map = fx_map_cap(n_fns);
+    let mut ret_map = fx_map_cap(n_fns);
+    let mut er_map = fx_map_cap(n_fns + external_access.len());
+    let mut ret_gpr_map = fx_map_cap(n_fns);
+    let mut ret_vfp_map = fx_map_cap(n_fns);
+    let mut mk_map = fx_map_cap(n_fns);
     for (fi, f) in functions.iter().enumerate() {
         let r = root_of[fi];
         let fn_ret = if all_returns_live {
@@ -2235,10 +2325,10 @@ pub fn compute_interprocedural_flags_with_ext(
 pub struct FunctionLiveness {
     pub promoted_gprs: u16,
     pub promoted_flags: u8,
-    pub required_by_pc: HashMap<u32, u8>,
-    pub live_after_by_pc: HashMap<u32, u8>,
-    pub block_live_in: HashMap<u32, u8>,
-    pub block_live_out: HashMap<u32, u8>,
+    pub required_by_pc: FxHashMap<u32, u8>,
+    pub live_after_by_pc: FxHashMap<u32, u8>,
+    pub block_live_in: FxHashMap<u32, u8>,
+    pub block_live_out: FxHashMap<u32, u8>,
 }
 
 /// Exact port of `analyze_function_liveness_blocks_int`.
@@ -2253,16 +2343,18 @@ pub fn analyze_function_liveness(
         return FunctionLiveness {
             promoted_gprs: 0,
             promoted_flags: 0,
-            required_by_pc: HashMap::new(),
-            live_after_by_pc: HashMap::new(),
-            block_live_in: HashMap::new(),
-            block_live_out: HashMap::new(),
+            required_by_pc: fx_map(),
+            live_after_by_pc: fx_map(),
+            block_live_in: fx_map(),
+            block_live_out: fx_map(),
         };
     }
 
-    let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut idx_of: FxHashMap<u32, usize> = fx_map_cap(n);
+    let mut total_insns = 0usize;
     for (i, b) in blocks.iter().enumerate() {
         idx_of.insert(b.pc, i);
+        total_insns += b.insns.len();
     }
     let ip_ret_flags = ip
         .and_then(|p| p.returns_live.get(&func.entry).copied())
@@ -2417,9 +2509,9 @@ pub fn analyze_function_liveness(
         }
     }
 
-    let mut required_by_pc = HashMap::new();
-    let mut live_after_by_pc = HashMap::new();
-    let mut block_live_out = HashMap::with_capacity(n);
+    let mut required_by_pc = fx_map_cap(total_insns);
+    let mut live_after_by_pc = fx_map_cap(total_insns);
+    let mut block_live_out = fx_map_cap(n);
     let mut promoted_gprs = 0u16;
     let mut promoted_flags = 0u8;
     for (bi, blk) in blocks.iter().enumerate() {
@@ -2442,7 +2534,7 @@ pub fn analyze_function_liveness(
         }
     }
 
-    let mut block_live_in = HashMap::with_capacity(n);
+    let mut block_live_in = fx_map_cap(n);
     for (bi, blk) in blocks.iter().enumerate() {
         block_live_in.insert(blk.pc, live_in[bi]);
     }
@@ -2461,9 +2553,11 @@ pub fn analyze_function_liveness(
 /// every `EdgeKind::Return`.
 pub fn compute_inline_leaf_liveness(blocks: &[IrBlock], ret_flags_live: u8) -> FunctionLiveness {
     let n = blocks.len();
-    let mut pc_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut pc_to_idx: FxHashMap<u32, usize> = fx_map_cap(n);
+    let mut total_insns = 0usize;
     for (i, blk) in blocks.iter().enumerate() {
         pc_to_idx.insert(blk.pc, i);
+        total_insns += blk.insns.len();
     }
     let mut gens = vec![0u8; n];
     let mut nkills = vec![FLAG_NZCV; n];
@@ -2521,10 +2615,10 @@ pub fn compute_inline_leaf_liveness(blocks: &[IrBlock], ret_flags_live: u8) -> F
         }
     }
 
-    let mut required_by_pc = HashMap::new();
-    let mut live_after_by_pc = HashMap::new();
-    let mut block_live_out = HashMap::with_capacity(n);
-    let mut block_live_in = HashMap::with_capacity(n);
+    let mut required_by_pc = fx_map_cap(total_insns);
+    let mut live_after_by_pc = fx_map_cap(total_insns);
+    let mut block_live_out = fx_map_cap(n);
+    let mut block_live_in = fx_map_cap(n);
     let mut promoted_gprs = 0u16;
     let mut promoted_flags = 0u8;
     for (bi, blk) in blocks.iter().enumerate() {
@@ -2560,9 +2654,9 @@ pub fn compute_inline_leaf_liveness(blocks: &[IrBlock], ret_flags_live: u8) -> F
 /// Exact port of `find_self_killing_flag_blocks`.
 pub fn find_self_killing_flag_blocks(
     func: &IrFunction,
-    required_by_pc: &HashMap<u32, u8>,
-) -> HashSet<u32> {
-    let mut res = HashSet::new();
+    required_by_pc: &FxHashMap<u32, u8>,
+) -> FxHashSet<u32> {
+    let mut res = fx_set();
     for blk in &func.blocks {
         for insn in &blk.insns {
             let eff = instruction_effects_raw(insn.raw);
@@ -2627,8 +2721,8 @@ pub(crate) fn fpscr_nzcv_step_rev(
 pub fn compute_dead_fpscr_nzcv_after_vmrs(
     func: &IrFunction,
     any_return_fpscr_nzcv_live: bool,
-) -> HashSet<u32> {
-    let mut dead = HashSet::new();
+) -> FxHashSet<u32> {
+    let mut dead = fx_set();
     let nb = func.blocks.len();
     if nb == 0 {
         return dead;
@@ -2643,7 +2737,7 @@ pub fn compute_dead_fpscr_nzcv_after_vmrs(
     if !has_vmrs_apsr {
         return dead;
     }
-    let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(nb);
+    let mut idx_of: FxHashMap<u32, usize> = fx_map_cap(nb);
     for (bi, blk) in func.blocks.iter().enumerate() {
         idx_of.insert(blk.pc, bi);
     }

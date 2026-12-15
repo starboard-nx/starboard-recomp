@@ -1,7 +1,7 @@
 //! Control-flow, call/return, inline-leaf BL expansion, PC switch,
 //! cold resume switch, and C++ helper call emission for `FnEmitter`.
 
-use std::collections::HashMap;
+use starboard_a64_elf::fxhash::{fx_map_cap, fx_set, FxHashMap, FxHashSet};
 
 use starboard_a64_elf::builder::LabelId;
 use starboard_a64_elf::encode::ShiftKind;
@@ -1816,13 +1816,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let inl_done_lbl = self.new_label();
         let mut need_done_lbl = false;
-        let mut lb_labels: HashMap<u32, LabelId> = HashMap::with_capacity(n_lb);
+        let mut lb_labels: FxHashMap<u32, LabelId> = fx_map_cap(n_lb);
         for lb in l_blocks {
             lb_labels.insert(lb.pc, self.new_label());
         }
 
         let pre_dirty = self.flags_dirty_in_block;
-        let mut inl_dirty_in: HashMap<u32, bool> = l_blocks.iter().map(|lb| (lb.pc, false)).collect();
+        let mut inl_dirty_in: FxHashMap<u32, bool> = l_blocks.iter().map(|lb| (lb.pc, false)).collect();
         inl_dirty_in.insert(l_blocks[0].pc, pre_dirty);
         let mut post_dirty = false;
         for lb in l_blocks {
@@ -1860,8 +1860,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // CL-1: Only emit `inlblim` on intra-leaf backedge targets (acyclic inlined leaves
         // cannot loop or recurse, so skipping `cbz w4; sub w4, #1` + 44 B cold stub per call
         // site saves hot branches and code size while keeping termination bounds intact).
-        let lb_ord: HashMap<u32, usize> = l_blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
-        let mut leaf_blim_checked: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let lb_ord: FxHashMap<u32, usize> = l_blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
+        let mut leaf_blim_checked: FxHashSet<u32> = fx_set();
         if self.ctx.cfg.block_entry_hooks || !self.fast_abi {
             for lb in l_blocks {
                 leaf_blim_checked.insert(lb.pc);

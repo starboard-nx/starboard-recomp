@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use starboard_a64_elf::fxhash::{fx_map, fx_map_cap, fx_set, fx_set_cap, FxHashMap, FxHashSet};
+
 use crate::abi::{branch_target, is_prefetch, ExternalAccess};
 use crate::ir::{EdgeKind, IrBlock, IrFunction};
 use crate::liveness::instruction_effects_raw;
@@ -48,17 +50,17 @@ pub struct CalleeSummary {
 }
 
 pub struct AsmProgramInfo {
-    pub inline_leaves: HashMap<u32, InlineLeafInfo>,
-    pub callee_summaries: HashMap<u32, CalleeSummary>,
-    pub asm_entries: HashSet<u32>,
+    pub inline_leaves: FxHashMap<u32, InlineLeafInfo>,
+    pub callee_summaries: FxHashMap<u32, CalleeSummary>,
+    pub asm_entries: FxHashSet<u32>,
     /// AZ2: Fast-ABI entries that have >= 1 extra dispatch (resume) entry != `func.entry`
     /// and therefore inspect `w0` (`is_resume`) in their prologue.
-    pub has_resume_entries: HashSet<u32>,
+    pub has_resume_entries: FxHashSet<u32>,
     /// AZ3 + CB2 + CF1: Compiled entries provably guaranteed to produce `Sm3dlWholeAotFlowKind::Returned`
     /// (kind == 0) ONLY with `pc == entry_lr` (either never modifying `lr` or verified stack-saved
     /// `PUSH/STR lr` -> `POP/LDR pc` with `epi_abn_lbl` guarding abnormal call exits). Direct `BL`
     /// callers check `cbnz w0`.
-    pub returns_entry_lr: HashSet<u32>,
+    pub returns_entry_lr: FxHashSet<u32>,
     /// CF1: True iff every compiled fast-ABI main entry in `asm_entries` is in `returns_entry_lr`.
     pub all_compiled_returns_entry_lr: bool,
     /// BY2: True if any `can_be_indirect_target` compiled function (or any external entry not
@@ -81,7 +83,7 @@ pub struct AsmProgramInfo {
     /// table `OwnerEntry` tagged `entry ^ 1` so `sm3dl_afast_indirect`/`sm3dl_afast_tail_indirect`
     /// reject them to `FlowKind::Branch` (unwinding through `sm3dl_afast_run_loop`) while direct
     /// `BL` calls still invoke them at full speed using their exact `CalleeSummary`.
-    pub indirect_reject_entries: HashSet<u32>,
+    pub indirect_reject_entries: FxHashSet<u32>,
 }
 
 /// Conservative `(vfp_reads_mask, vfp_writes_mask)` over `s0..s31` for a `top == 3` insn.
@@ -543,7 +545,7 @@ pub const fn insn_writes_fpscr_mode(raw: u32) -> bool {
     (raw >> 28) != 0xF && (raw & 0x0FFF_0FFF) == 0x0EE1_0A10
 }
 
-fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> Option<InlineLeafInfo> {
+fn classify_inline_leaf(func: &IrFunction, external_entries: &FxHashSet<u32>) -> Option<InlineLeafInfo> {
     let n_blocks = func.blocks.len();
     if n_blocks == 0 || n_blocks > 4 || external_entries.contains(&func.entry) || !func.direct_calls.is_empty() {
         return None;
@@ -553,7 +555,7 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
     if leaf_blocks[0].pc != func.entry {
         return None;
     }
-    let block_pcs: HashSet<u32> = leaf_blocks.iter().map(|b| b.pc).collect();
+    let block_pcs: FxHashSet<u32> = leaf_blocks.iter().map(|b| b.pc).collect();
 
     let mut reads_mem = false;
     let mut writes_mem = false;
@@ -1050,14 +1052,38 @@ pub fn compute_asm_program_info_ex(
     asm_entries: HashSet<u32>,
     fast_indirect: bool,
 ) -> AsmProgramInfo {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(12);
+    compute_asm_program_info_ex_jobs(
+        functions,
+        external_entries,
+        external_access,
+        asm_entries,
+        fast_indirect,
+        workers,
+    )
+}
+
+pub fn compute_asm_program_info_ex_jobs(
+    functions: &[IrFunction],
+    external_entries: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+    asm_entries: HashSet<u32>,
+    fast_indirect: bool,
+    jobs: usize,
+) -> AsmProgramInfo {
     let n = functions.len();
-    let mut entry_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut entry_to_idx: FxHashMap<u32, usize> = fx_map_cap(n);
     for (i, f) in functions.iter().enumerate() {
         entry_to_idx.insert(f.entry, i);
     }
+    let ext_entries_fx: FxHashSet<u32> = external_entries.iter().copied().collect();
+    let asm_entries: FxHashSet<u32> = asm_entries.into_iter().collect();
 
-    let mut inline_leaves: HashMap<u32, InlineLeafInfo> = HashMap::new();
-    let mut has_resume_entries: HashSet<u32> = HashSet::new();
+    let mut inline_leaves: FxHashMap<u32, InlineLeafInfo> = fx_map();
+    let mut has_resume_entries: FxHashSet<u32> = fx_set();
     let mut gpr_r = vec![0u16; n];
     let mut gpr_w = vec![0u16; n];
     let mut vfp_r = vec![0u32; n];
@@ -1079,24 +1105,42 @@ pub fn compute_asm_program_info_ex(
     let mut stack_ret_lr = vec![false; n];
     let mut stack_lr_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
 
-    for (fi, func) in functions.iter().enumerate() {
-        if let Some(leaf) = classify_inline_leaf(func, external_entries) {
-            inline_leaves.insert(func.entry, leaf);
-        }
-        if func.effective_dispatch_entries().iter().any(|&e| e != func.entry) {
-            has_resume_entries.insert(func.entry);
-        }
-        let lr_info = verify_returns_entry_lr(func, external_entries, &entry_to_idx);
-        stack_ret_lr[fi] = lr_info.verified;
-        stack_lr_tail_deps[fi] = lr_info.tail_deps;
+    struct PerFnInfo {
+        inline_leaf: Option<InlineLeafInfo>,
+        has_resume: bool,
+        stack_ret_lr: bool,
+        stack_lr_tail_deps: Vec<usize>,
+        local_gpr_w: u16,
+        local_vfp_w: u32,
+        local_ext_clobber_g: u16,
+        local_ext_clobber_v: u32,
+        local_no_unknown: bool,
+        local_unt_ok: bool,
+        gpr_r: u16,
+        gpr_w: u16,
+        vfp_r: u32,
+        vfp_w: u32,
+        may_throw: bool,
+        writes_fpscr: bool,
+        has_ind_transfer: bool,
+        lr_ok: bool,
+        push_pop_lr_ok: bool,
+        cset: Vec<usize>,
+        lr_tails: Vec<usize>,
+    }
+
+    let analyze_one = |func: &IrFunction| -> PerFnInfo {
+        let inline_leaf = classify_inline_leaf(func, &ext_entries_fx);
+        let has_resume = func.effective_dispatch_entries().iter().any(|&e| e != func.entry);
+        let lr_info = verify_returns_entry_lr(func, &ext_entries_fx, &entry_to_idx);
 
         let mut gr = 0u16;
         let mut gw = 0u16;
         let mut vr = 0u32;
         let mut vw = 0u32;
-        let mut mt = external_entries.contains(&func.entry);
+        let mut mt = ext_entries_fx.contains(&func.entry);
         let mut unt_bad = mt;
-        let mut wf = external_entries.contains(&func.entry)
+        let mut wf = ext_entries_fx.contains(&func.entry)
             && external_access.get(&func.entry).map_or(true, |ext| ext.touches_vfp);
         let mut ind_xfer = false;
         let mut lr_ok = !mt && !func.blocks.is_empty();
@@ -1104,7 +1148,10 @@ pub fn compute_asm_program_info_ex(
         let mut ext_cv = 0u32;
         let mut lgw = 0u16;
         let mut lvw = 0u32;
-        let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
+        let mut block_pcs: FxHashSet<u32> = fx_set_cap(func.blocks.len());
+        for b in &func.blocks {
+            block_pcs.insert(b.pc);
+        }
         let mut cset: Vec<usize> = Vec::new();
         let mut lr_tails: Vec<usize> = Vec::new();
 
@@ -1157,7 +1204,7 @@ pub fn compute_asm_program_info_ex(
                             }
                             Some(t) if !block_pcs.contains(&t) => {
                                 push_pop_lr_ok = false;
-                                if !external_entries.contains(&t) {
+                                if !ext_entries_fx.contains(&t) {
                                     if let Some(&ti) = entry_to_idx.get(&t) {
                                         if !cset.contains(&ti) {
                                             cset.push(ti);
@@ -1207,7 +1254,7 @@ pub fn compute_asm_program_info_ex(
                         lr_ok = false;
                         push_pop_lr_ok = false;
                         if let Some(t) = e.target {
-                            if !external_entries.contains(&t) {
+                            if !ext_entries_fx.contains(&t) {
                                 if let Some(&ti) = entry_to_idx.get(&t) {
                                     if !cset.contains(&ti) {
                                         cset.push(ti);
@@ -1350,40 +1397,104 @@ pub fn compute_asm_program_info_ex(
             }
         }
 
-        local_gpr_w[fi] = lgw;
-        local_vfp_w[fi] = lvw;
-        local_ext_clobber_g[fi] = ext_cg;
-        local_ext_clobber_v[fi] = ext_cv;
-        local_no_unknown[fi] = !mt && !func.blocks.is_empty();
-        local_unt_ok[fi] = !unt_bad && !func.blocks.is_empty() && (fast_indirect || !ind_xfer);
         if mt {
             gr = 0x7FFF;
             gw = 0x7FFF;
             vr = 0xFFFF_FFFF;
             vw = 0xFFFF_FFFF;
         }
-        gpr_r[fi] = gr;
-        gpr_w[fi] = gw;
-        vfp_r[fi] = vr;
-        vfp_w[fi] = vw;
-        may_throw[fi] = mt;
-        writes_fpscr[fi] = wf;
-        has_ind_transfer[fi] = ind_xfer;
+        PerFnInfo {
+            inline_leaf,
+            has_resume,
+            stack_ret_lr: lr_info.verified,
+            stack_lr_tail_deps: lr_info.tail_deps,
+            local_gpr_w: lgw,
+            local_vfp_w: lvw,
+            local_ext_clobber_g: ext_cg,
+            local_ext_clobber_v: ext_cv,
+            local_no_unknown: !mt && !func.blocks.is_empty(),
+            local_unt_ok: !unt_bad && !func.blocks.is_empty() && (fast_indirect || !ind_xfer),
+            gpr_r: gr,
+            gpr_w: gw,
+            vfp_r: vr,
+            vfp_w: vw,
+            may_throw: mt,
+            writes_fpscr: wf,
+            has_ind_transfer: ind_xfer,
+            lr_ok,
+            push_pop_lr_ok,
+            cset,
+            lr_tails,
+        }
+    };
+
+    let per_fn_info: Vec<PerFnInfo> = if jobs > 1 && n >= 256 {
+        let workers = jobs.min(n);
+        let chunk_size = (n + workers - 1) / workers;
+        let parts: Vec<Vec<PerFnInfo>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in functions.chunks(chunk_size) {
+                let analyze_ref = &analyze_one;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for f in slice {
+                        out.push(analyze_ref(f));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("program_info scan worker"))
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(n);
+        for p in parts {
+            flat.extend(p);
+        }
+        flat
+    } else {
+        functions.iter().map(analyze_one).collect()
+    };
+
+    for (fi, info) in per_fn_info.into_iter().enumerate() {
+        let entry = functions[fi].entry;
+        if let Some(leaf) = info.inline_leaf {
+            inline_leaves.insert(entry, leaf);
+        }
+        if info.has_resume {
+            has_resume_entries.insert(entry);
+        }
+        stack_ret_lr[fi] = info.stack_ret_lr;
+        stack_lr_tail_deps[fi] = info.stack_lr_tail_deps;
+        local_gpr_w[fi] = info.local_gpr_w;
+        local_vfp_w[fi] = info.local_vfp_w;
+        local_ext_clobber_g[fi] = info.local_ext_clobber_g;
+        local_ext_clobber_v[fi] = info.local_ext_clobber_v;
+        local_no_unknown[fi] = info.local_no_unknown;
+        local_unt_ok[fi] = info.local_unt_ok;
+        gpr_r[fi] = info.gpr_r;
+        gpr_w[fi] = info.gpr_w;
+        vfp_r[fi] = info.vfp_r;
+        vfp_w[fi] = info.vfp_w;
+        may_throw[fi] = info.may_throw;
+        writes_fpscr[fi] = info.writes_fpscr;
+        has_ind_transfer[fi] = info.has_ind_transfer;
         // CF1: `epi_abn_lbl` converts any abnormal `Returned(0)` exit from a callee (e.g. BLX,
         // external call, or non-returns_entry_lr BL) into `Branch(1)`, so verified stack-saved LR
         // functions (`stack_ret_lr[fi]`) only depend on their direct tail-call targets (`stack_tail_deps[fi]`).
         let stack_lr_cand = stack_ret_lr[fi];
-        ret_lr_ok[fi] = lr_ok || push_pop_lr_ok || stack_lr_cand;
-        for &ti in &cset {
+        ret_lr_ok[fi] = info.lr_ok || info.push_pop_lr_ok || stack_lr_cand;
+        for &ti in &info.cset {
             callers[ti].push(fi);
         }
-        all_callees[fi] = cset;
-        if stack_lr_cand && !lr_ok && !push_pop_lr_ok {
+        all_callees[fi] = info.cset;
+        if stack_lr_cand && !info.lr_ok && !info.push_pop_lr_ok {
             for &ti in &stack_lr_tail_deps[fi] {
                 ret_lr_tail_callers[ti].push(fi);
             }
-        } else if lr_ok {
-            for ti in lr_tails {
+        } else if info.lr_ok {
+            for ti in info.lr_tails {
                 ret_lr_tail_callers[ti].push(fi);
             }
         }
@@ -1467,7 +1578,7 @@ pub fn compute_asm_program_info_ex(
             }
         }
     }
-    let mut returns_entry_lr: HashSet<u32> = HashSet::new();
+    let mut returns_entry_lr: FxHashSet<u32> = fx_set_cap(n);
     for (fi, f) in functions.iter().enumerate() {
         if ret_lr_ok[fi] {
             returns_entry_lr.insert(f.entry);
@@ -1490,16 +1601,59 @@ pub fn compute_asm_program_info_ex(
     let mut stack_has_ind_call_dep = vec![false; n];
     let mut stack_pres_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut stack_call_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (fi, func) in functions.iter().enumerate() {
-        let sp_info = analyze_stack_preserved_regs(
-            func,
-            external_entries,
-            external_access,
-            &entry_to_idx,
-            &asm_entries,
-            &returns_entry_lr,
-            ind_pres_enabled,
-        );
+    let sp_infos: Vec<StackPreservedInfo> = if jobs > 1 && n >= 256 {
+        let workers = jobs.min(n);
+        let chunk_size = (n + workers - 1) / workers;
+        let ext_ref = &ext_entries_fx;
+        let idx_ref = &entry_to_idx;
+        let asm_ref = &asm_entries;
+        let ret_ref = &returns_entry_lr;
+        let parts: Vec<Vec<StackPreservedInfo>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in functions.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for func in slice {
+                        out.push(analyze_stack_preserved_regs(
+                            func,
+                            ext_ref,
+                            external_access,
+                            idx_ref,
+                            asm_ref,
+                            ret_ref,
+                            ind_pres_enabled,
+                        ));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("stack_preserved_regs worker"))
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(n);
+        for p in parts {
+            flat.extend(p);
+        }
+        flat
+    } else {
+        functions
+            .iter()
+            .map(|func| {
+                analyze_stack_preserved_regs(
+                    func,
+                    &ext_entries_fx,
+                    external_access,
+                    &entry_to_idx,
+                    &asm_entries,
+                    &returns_entry_lr,
+                    ind_pres_enabled,
+                )
+            })
+            .collect()
+    };
+    for (fi, sp_info) in sp_infos.into_iter().enumerate() {
         stack_pres_g[fi] = sp_info.gprs;
         stack_pres_v[fi] = sp_info.vfp;
         stack_cdep_g[fi] = sp_info.call_dep_gprs;
@@ -1629,7 +1783,7 @@ pub fn compute_asm_program_info_ex(
     // even under full AAPCS indirect targets. When small (`<= max(8, 10%)`), tag their dispatch
     // `OwnerEntry` with `entry ^ 1` so `sm3dl_afast_indirect`/`sm3dl_afast_tail_indirect` reject
     // them via `FlowKind::Branch`, keeping indirect preservation 100% full and sound.
-    let mut indirect_reject_entries: HashSet<u32> = HashSet::new();
+    let mut indirect_reject_entries: FxHashSet<u32> = fx_set();
     if ind_pres_enabled && !ind_target_idxs.is_empty() {
         let mut c_pres_g = pres_g.clone();
         let mut c_pres_v = pres_v.clone();
@@ -1648,7 +1802,7 @@ pub fn compute_asm_program_info_ex(
                 }
             }
         }
-        let mut cand_reject: HashSet<u32> = HashSet::new();
+        let mut cand_reject: FxHashSet<u32> = fx_set();
         for &ti in &ind_target_idxs {
             if c_pres_g[ti] != 0x2FF0 || c_pres_v[ti] != 0xFFFF_0000 {
                 cand_reject.insert(functions[ti].entry);
@@ -1701,7 +1855,7 @@ pub fn compute_asm_program_info_ex(
         }
     }
 
-    let mut callee_summaries = HashMap::with_capacity(n);
+    let mut callee_summaries = fx_map_cap(n);
     for (fi, f) in functions.iter().enumerate() {
         callee_summaries.insert(
             f.entry,
@@ -1742,7 +1896,7 @@ pub fn compute_asm_program_info_ex(
                 continue;
             }
             let nb = f.blocks.len();
-            let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(nb);
+            let mut idx_of: FxHashMap<u32, usize> = fx_map_cap(nb);
             for (bi, blk) in f.blocks.iter().enumerate() {
                 idx_of.insert(blk.pc, bi);
             }
@@ -1959,11 +2113,11 @@ fn check_sp_read_against_slot(raw: u32, sp_delta: i32, slot_off: i32) -> bool {
 /// `SVC`s, and direct/fallthrough tail calls.
 fn analyze_stack_preserved_regs(
     func: &IrFunction,
-    external_entries: &HashSet<u32>,
+    external_entries: &FxHashSet<u32>,
     external_access: &HashMap<u32, ExternalAccess>,
-    entry_to_idx: &HashMap<u32, usize>,
-    asm_entries: &HashSet<u32>,
-    returns_entry_lr: &HashSet<u32>,
+    entry_to_idx: &FxHashMap<u32, usize>,
+    asm_entries: &FxHashSet<u32>,
+    returns_entry_lr: &FxHashSet<u32>,
     ind_pres_enabled: bool,
 ) -> StackPreservedInfo {
     let empty = || StackPreservedInfo {
@@ -1980,7 +2134,7 @@ fn analyze_stack_preserved_regs(
         return empty();
     }
     let nb = func.blocks.len();
-    let mut pc_to_bi: HashMap<u32, usize> = HashMap::with_capacity(nb);
+    let mut pc_to_bi: FxHashMap<u32, usize> = fx_map_cap(nb);
     for (bi, blk) in func.blocks.iter().enumerate() {
         pc_to_bi.insert(blk.pc, bi);
     }
@@ -3027,8 +3181,8 @@ struct LrVerifyInfo {
 /// tail calls.
 fn verify_returns_entry_lr(
     func: &IrFunction,
-    external_entries: &HashSet<u32>,
-    entry_to_idx: &HashMap<u32, usize>,
+    external_entries: &FxHashSet<u32>,
+    entry_to_idx: &FxHashMap<u32, usize>,
 ) -> LrVerifyInfo {
     let fail = || LrVerifyInfo {
         verified: false,
@@ -3038,7 +3192,7 @@ fn verify_returns_entry_lr(
         return fail();
     }
     let nb = func.blocks.len();
-    let mut pc_to_bi: HashMap<u32, usize> = HashMap::with_capacity(nb);
+    let mut pc_to_bi: FxHashMap<u32, usize> = fx_map_cap(nb);
     for (bi, blk) in func.blocks.iter().enumerate() {
         pc_to_bi.insert(blk.pc, bi);
     }

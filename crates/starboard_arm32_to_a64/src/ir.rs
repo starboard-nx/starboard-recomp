@@ -5,6 +5,8 @@
 
 use std::collections::HashSet;
 
+use starboard_a64_elf::fxhash::{fx_set, fx_set_cap, FxHashSet};
+
 use starboard_ctr_discover::{AotEdge, AotProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,13 +206,13 @@ pub fn build_ir_from_program(
 
     let convert_one = |f: &starboard_ctr_discover::AotFunction| -> IrFunction {
         let mut blocks = Vec::with_capacity(f.block_ids.len());
-        let mut block_pcs: HashSet<u32> = HashSet::with_capacity(f.block_ids.len());
+        let mut block_pcs: FxHashSet<u32> = fx_set_cap(f.block_ids.len());
         for &bid in &f.block_ids {
             let b = &prog.blocks[bid];
             block_pcs.insert(b.pc);
         }
 
-        let mut resumes: HashSet<u32> = HashSet::new();
+        let mut resumes: FxHashSet<u32> = fx_set();
         for &(site, _) in &f.direct_calls {
             let r = site.wrapping_add(4);
             if r != f.entry && block_pcs.contains(&r) {

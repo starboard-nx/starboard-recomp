@@ -9,6 +9,7 @@ pub mod eh_frame;
 pub mod elf64;
 pub mod encode;
 pub mod et_dyn;
+pub mod fxhash;
 pub mod gas_parser;
 
 pub use builder::{A64ObjectBuilder, CompiledObjectUnit, LabelId, SymId};

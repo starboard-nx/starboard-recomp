@@ -3,7 +3,7 @@
 //! Zero dependencies. Produces standard `ET_REL` / `EM_AARCH64` objects
 //! accepted directly by GNU `ld.bfd`, `lld`, `readelf`, and `objdump`.
 
-use std::collections::HashMap;
+use crate::fxhash::{fx_map, fx_map_cap, FxHashMap};
 
 pub const EM_AARCH64: u16 = 183;
 pub const ET_REL: u16 = 1;
@@ -105,12 +105,12 @@ pub struct ElfSymbol {
 
 struct StrTab {
     buf: Vec<u8>,
-    map: HashMap<String, u32>,
+    map: FxHashMap<String, u32>,
 }
 
 impl StrTab {
     fn new() -> Self {
-        Self { buf: vec![0u8], map: HashMap::new() }
+        Self { buf: vec![0u8], map: fx_map() }
     }
 
     fn add(&mut self, s: &str) -> u32 {
@@ -206,7 +206,7 @@ pub fn write_elf64(sections: &[ElfSection], symbols: &[ElfSymbol]) -> Vec<u8> {
         });
     }
 
-    let mut sym_name_to_idx: HashMap<String, u32> = HashMap::with_capacity(symbols.len() * 2);
+    let mut sym_name_to_idx: FxHashMap<String, u32> = fx_map_cap(symbols.len() * 2);
 
     // Local symbols first.
     for sym in symbols.iter().filter(|s| s.binding == STB_LOCAL) {

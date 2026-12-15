@@ -2,10 +2,11 @@
 //! matching `whole_aot_cpp.py` 100% for both `fast_dispatch=true` (release /
 //! no-hooks / lean-stats) and `fast_dispatch=false` (hooks-enabled / C++ wrapper).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use starboard_a64_elf::builder::{A64ObjectBuilder, SymId};
+use starboard_a64_elf::fxhash::{fx_map_cap, fx_set, FxHashMap, FxHashSet};
 
 use crate::abi::{fast_execute_symbol, mangle_execute_symbol};
 use crate::ir::IrFunction;
@@ -21,7 +22,7 @@ pub const MANIFEST_NAME: &str = "whole_aot_cpp_manifest.json";
 #[derive(Debug, Clone)]
 pub struct DispatchTableData {
     pub entries: Vec<(u32, u32)>,
-    pub indirect_reject: HashSet<u32>,
+    pub indirect_reject: FxHashSet<u32>,
     pub page_shift: u32,
     pub base_page: u32,
     pub last_page: u32,
@@ -59,13 +60,13 @@ pub fn compute_entry_owners(functions: &[IrFunction]) -> BTreeMap<u32, u32> {
 
 /// Build the sorted dispatch table & 4 KiB page directory once per program.
 pub fn build_dispatch_table_data(functions: &[IrFunction]) -> DispatchTableData {
-    build_dispatch_table_data_with_reject(functions, &HashSet::new())
+    build_dispatch_table_data_with_reject(functions, &fx_set())
 }
 
 /// Build the sorted dispatch table & 4 KiB page directory with CY-1 indirect-rejected entries.
 pub fn build_dispatch_table_data_with_reject(
     functions: &[IrFunction],
-    indirect_reject: &HashSet<u32>,
+    indirect_reject: &FxHashSet<u32>,
 ) -> DispatchTableData {
     let entry_owners = compute_entry_owners(functions);
     let entries: Vec<(u32, u32)> = entry_owners.into_iter().collect();
@@ -106,7 +107,7 @@ pub fn emit_dispatch_tables_elf(
     data: &DispatchTableData,
     fast_dispatch: bool,
 ) {
-    let fn_symbols: HashMap<u32, &str> = functions
+    let fn_symbols: FxHashMap<u32, &str> = functions
         .iter()
         .map(|f| (f.entry, f.symbol.as_str()))
         .collect();
@@ -120,7 +121,7 @@ pub fn emit_dispatch_tables_elf(
         obj.emit_u64(0);
         obj.emit_u64(0);
     } else {
-        let mut owner_syms: HashMap<u32, SymId> = HashMap::with_capacity(functions.len());
+        let mut owner_syms: FxHashMap<u32, SymId> = fx_map_cap(functions.len());
         for &(pc, owner) in &data.entries {
             let target_sym = *owner_syms.entry(owner).or_insert_with(|| {
                 let name = if fast_dispatch {

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use starboard_a64_elf::builder::{A64ObjectBuilder, CompiledObjectUnit};
 use starboard_a64_elf::et_dyn::{link_aarch64_et_dyn, LinkedEtDynStats};
+use starboard_a64_elf::fxhash::{fx_map_cap, fx_set, FxHashMap, FxHashSet};
 use starboard_arm32::sha256::sha256_hex;
 
 use crate::abi::{fast_execute_symbol, sm3dl_default_external_access, ExternalAccess};
@@ -19,8 +20,10 @@ use crate::emit_ops::{A64EmitExt, CC_NE, XZR};
 use crate::emitter::{EmitConfig, FnEmitter, ShardContext, ShardScratch};
 use crate::helpers::emit_fast_dispatch_helpers;
 use crate::ir::{IrFunction, LiteralImage};
+use crate::liveness::compute_interprocedural_flags_with_ext_jobs;
+use crate::program_info::compute_asm_program_info_ex_jobs;
+#[cfg(test)]
 use crate::liveness::compute_interprocedural_flags_with_ext;
-use crate::program_info::compute_asm_program_info_ex;
 #[cfg(test)]
 use crate::program_info::compute_asm_program_info_with_ext;
 use crate::registry::{
@@ -104,7 +107,7 @@ fn compile_shard_to_unit(
     ctx: &ShardContext<'_>,
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
-) -> Result<(CompiledObjectUnit, HashSet<u32>), String> {
+) -> Result<(CompiledObjectUnit, FxHashSet<u32>), String> {
     let mut obj = A64ObjectBuilder::new();
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
@@ -140,7 +143,7 @@ pub fn compile_shard_to_elf(
     ctx: &ShardContext<'_>,
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
-) -> Result<(Vec<u8>, HashSet<u32>), String> {
+) -> Result<(Vec<u8>, FxHashSet<u32>), String> {
     let mut obj = A64ObjectBuilder::new();
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
@@ -231,7 +234,7 @@ fn build_rust_switch_plugin_unit(
         obj.emit_data_u32(0);
         obj.emit_data_u32(0);
     } else {
-        let mut owner_syms = HashMap::with_capacity(functions.len());
+        let mut owner_syms: FxHashMap<u32, _> = fx_map_cap(functions.len());
         for &(pc, owner) in &data.entries {
             let target_sym = *owner_syms
                 .entry(owner)
@@ -371,38 +374,44 @@ pub fn compile_program_to_switch_plugin(
     };
 
     let (callee_flags, program_info) = if opts.jobs > 1 {
+        let cf_jobs = (opts.jobs / 2).max(1);
+        let pi_jobs = (opts.jobs - 1).max(1);
         std::thread::scope(|scope| {
             let cf_handle = scope.spawn(|| {
-                compute_interprocedural_flags_with_ext(
+                compute_interprocedural_flags_with_ext_jobs(
                     functions,
                     &external_set,
                     &opts.external_access,
                     false,
+                    cf_jobs,
                 )
             });
-            let pi = compute_asm_program_info_ex(
+            let pi = compute_asm_program_info_ex_jobs(
                 functions,
                 &external_set,
                 &opts.external_access,
                 function_entries.clone(),
                 true,
+                pi_jobs,
             );
             (cf_handle.join().expect("interprocedural flags thread"), pi)
         })
     } else {
         (
-            compute_interprocedural_flags_with_ext(
+            compute_interprocedural_flags_with_ext_jobs(
                 functions,
                 &external_set,
                 &opts.external_access,
                 false,
+                1,
             ),
-            compute_asm_program_info_ex(
+            compute_asm_program_info_ex_jobs(
                 functions,
                 &external_set,
                 &opts.external_access,
                 function_entries.clone(),
                 true,
+                1,
             ),
         )
     };
@@ -511,7 +520,7 @@ pub fn compile_program_to_switch_plugin(
 
     let num_workers = opts.jobs.max(1).min(shard_count);
     let next_task = AtomicUsize::new(0);
-    let mut shard_results: Vec<Option<Result<(CompiledObjectUnit, HashSet<u32>), String>>> =
+    let mut shard_results: Vec<Option<Result<(CompiledObjectUnit, FxHashSet<u32>), String>>> =
         (0..shard_count).map(|_| None).collect();
 
     if num_workers == 1 {
@@ -527,7 +536,7 @@ pub fn compile_program_to_switch_plugin(
         }
     } else {
         let slot_mutexes: Vec<
-            std::sync::Mutex<Option<Result<(CompiledObjectUnit, HashSet<u32>), String>>>,
+            std::sync::Mutex<Option<Result<(CompiledObjectUnit, FxHashSet<u32>), String>>>,
         > = (0..shard_count)
             .map(|_| std::sync::Mutex::new(None))
             .collect();
@@ -562,7 +571,7 @@ pub fn compile_program_to_switch_plugin(
     }
 
     let mut units: Vec<CompiledObjectUnit> = Vec::with_capacity(shard_count + 1);
-    let mut folded_set: HashSet<u32> = HashSet::new();
+    let mut folded_set: FxHashSet<u32> = fx_set();
     for sidx in 0..shard_count {
         let (unit, folded) = shard_results[sidx].take().unwrap()?;
         units.push(unit);
@@ -626,38 +635,44 @@ pub fn compile_program_to_dir(
 
     // Global interprocedural flag liveness, program info, and sorted dispatch table.
     let (callee_flags, program_info) = if opts.jobs > 1 {
+        let cf_jobs = (opts.jobs / 2).max(1);
+        let pi_jobs = (opts.jobs - 1).max(1);
         std::thread::scope(|scope| {
             let cf_handle = scope.spawn(|| {
-                compute_interprocedural_flags_with_ext(
+                compute_interprocedural_flags_with_ext_jobs(
                     functions,
                     &external_set,
                     &opts.external_access,
                     cfg.block_entry_hooks,
+                    cf_jobs,
                 )
             });
-            let pi = compute_asm_program_info_ex(
+            let pi = compute_asm_program_info_ex_jobs(
                 functions,
                 &external_set,
                 &opts.external_access,
                 function_entries.clone(),
                 fast_dispatch,
+                pi_jobs,
             );
             (cf_handle.join().expect("interprocedural flags thread"), pi)
         })
     } else {
         (
-            compute_interprocedural_flags_with_ext(
+            compute_interprocedural_flags_with_ext_jobs(
                 functions,
                 &external_set,
                 &opts.external_access,
                 cfg.block_entry_hooks,
+                1,
             ),
-            compute_asm_program_info_ex(
+            compute_asm_program_info_ex_jobs(
                 functions,
                 &external_set,
                 &opts.external_access,
                 function_entries.clone(),
                 fast_dispatch,
+                1,
             ),
         )
     };
@@ -688,7 +703,7 @@ pub fn compile_program_to_dir(
 
     let num_workers = opts.jobs.max(1).min(shard_count);
     let next_task = AtomicUsize::new(0);
-    let mut shard_results: Vec<Option<Result<(Vec<u8>, HashSet<u32>), String>>> =
+    let mut shard_results: Vec<Option<Result<(Vec<u8>, FxHashSet<u32>), String>>> =
         (0..shard_count).map(|_| None).collect();
 
     if num_workers == 1 {
@@ -703,7 +718,7 @@ pub fn compile_program_to_dir(
             ));
         }
     } else {
-        let slot_mutexes: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, HashSet<u32>), String>>>> =
+        let slot_mutexes: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, FxHashSet<u32>), String>>>> =
             (0..shard_count).map(|_| std::sync::Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             let order_ref = &order;
@@ -741,7 +756,7 @@ pub fn compile_program_to_dir(
     let mut shard_records: Vec<ShardManifestRecord> = Vec::with_capacity(shard_count);
     let mut shard_files: Vec<PathBuf> = Vec::with_capacity(shard_count);
     let mut total_elf_bytes = 0usize;
-    let mut folded_set: HashSet<u32> = HashSet::new();
+    let mut folded_set: FxHashSet<u32> = fx_set();
     let mut total_instructions = 0usize;
 
     let width = shard_count.saturating_sub(1).to_string().len().max(2);
