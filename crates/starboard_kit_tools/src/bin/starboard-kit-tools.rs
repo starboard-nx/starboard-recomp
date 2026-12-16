@@ -254,6 +254,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut game_config_path: Option<PathBuf> = None;
     let mut supported_path: Option<PathBuf> = None;
+    let mut ips_patch_path: Option<PathBuf> = None;
     let mut allow_any = false;
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
@@ -277,6 +278,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--ips" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
@@ -319,6 +321,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         out_sd_root,
         game_config_path,
         supported_path,
+        ips_patch_path,
         allow_any,
         jobs,
         sample_profile,

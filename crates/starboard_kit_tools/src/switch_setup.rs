@@ -30,8 +30,9 @@ use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOpt
 use starboard_ctr_discover::{discover_program_fast, parse_exheader_segments};
 
 use crate::ctr_extract::{
-    load_supported_versions, prepare_dump_for_setup, SupportedVersion,
+    load_supported_versions, prepare_dump_for_setup, program_id_from_exheader, SupportedVersion,
 };
+use crate::ips::{apply_ips_patch, find_code_ips_patch, IpsPatchStats};
 use crate::manifest::build_process_manifest;
 use crate::shader_pack::{
     build_precompile_stamp, compile_shader_bundle_coordinated, existing_pack_entry_count,
@@ -56,6 +57,7 @@ pub struct SwitchSetupOptions {
     pub out_sd_root: PathBuf,
     pub game_config_path: Option<PathBuf>,
     pub supported_path: Option<PathBuf>,
+    pub ips_patch_path: Option<PathBuf>,
     pub allow_any: bool,
     pub jobs: usize,
     pub sample_profile: bool,
@@ -73,6 +75,7 @@ pub struct SwitchSetupSummary {
     pub plugin_bytes: usize,
     pub nro_copied: bool,
     pub icon_patched: bool,
+    pub ips_patch_applied: Option<(String, usize)>,
     pub total_functions: usize,
     pub shaders_compiled: usize,
     pub shaders_reused: bool,
@@ -654,9 +657,41 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     }
 
     let pending_io = prepared.pending;
-    let code_bytes = &prepared.code_bytes;
+    let mut code_bytes_buf = prepared.code_bytes;
     let ex_bytes = &prepared.exheader_bytes;
+    // Keep the unpatched code SHA-256 so region-specific AOT tables still match
+    // even when a user supplies an optional code.ips patch.
     let code_hash = &prepared.code_hash;
+
+    // Optional Luma3DS-compatible IPS / IPS32 code patch (explicit --ips or
+    // auto-discovered <TITLE_ID>.ips / luma/titles/<TITLE_ID>/code.ips / code.ips).
+    let resolved_ips_path = match opts.ips_patch_path {
+        Some(ref explicit) => {
+            if !explicit.is_file() {
+                return Err(format!("IPS code patch not found: {}", explicit.display()));
+            }
+            Some(explicit.clone())
+        }
+        None => find_code_ips_patch(&opts.dump_path, program_id_from_exheader(ex_bytes)),
+    };
+    let applied_ips: Option<(String, IpsPatchStats, String)> = if let Some(ref ips_path) = resolved_ips_path {
+        let ips_bytes = fs::read(ips_path)
+            .map_err(|e| format!("read IPS patch {}: {e}", ips_path.display()))?;
+        let stats = apply_ips_patch(&mut code_bytes_buf, &ips_bytes)
+            .map_err(|e| format!("apply IPS patch {}: {e}", ips_path.display()))?;
+        fs::write(&code_path, &code_bytes_buf)
+            .map_err(|e| format!("write patched code.bin: {e}"))?;
+        let label = ips_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ips_path.display().to_string());
+        let ips_sha = starboard_arm32::sha256::sha256_hex(&ips_bytes);
+        Some((label, stats, ips_sha))
+    } else {
+        None
+    };
+
+    let code_bytes: &[u8] = &code_bytes_buf;
     let code_size = code_bytes.len() as u64;
 
     if theme.supports_live_progress() {
@@ -884,6 +919,16 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             } else {
                 prepared.info.version_name.clone()
             });
+            if let Some((ref ips_name, ref ips_stats, _)) = applied_ips {
+                theme.print_detail(&format!(
+                    "Applied {} code patch: {} ({} {}, {} bytes)",
+                    ips_stats.format,
+                    ips_name,
+                    ips_stats.records,
+                    if ips_stats.records == 1 { "record" } else { "records" },
+                    ips_stats.bytes_written,
+                ));
+            }
             theme.print_step_done(
                 2,
                 total_steps,
@@ -1033,7 +1078,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     fs::write(sm3dl_dir.join("version.txt"), format!("{version_str}\n").as_bytes())
         .map_err(|e| format!("write version.txt: {e}"))?;
 
-    let build_info = format!(
+    let mut build_info = format!(
         "version: {version_str}\n\
          game: {} ({})\n\
          game code: AOT Switch plugin ({})\n\
@@ -1046,6 +1091,12 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         plugin_out.elf_stats.total_bytes,
         plugin_out.elf_stats.import_count,
     );
+    if let Some((ref ips_name, ref ips_stats, ref ips_sha)) = applied_ips {
+        build_info.push_str(&format!(
+            "code patch: {ips_name} ({}, {} records, {} bytes, sha256={ips_sha})\n",
+            ips_stats.format, ips_stats.records, ips_stats.bytes_written,
+        ));
+    }
     fs::write(logs_dir.join("build-info.txt"), build_info.as_bytes())
         .map_err(|e| format!("write logs/build-info.txt: {e}"))?;
 
@@ -1077,6 +1128,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         plugin_bytes: plugin_out.elf_stats.total_bytes,
         nro_copied,
         icon_patched,
+        ips_patch_applied: applied_ips.map(|(name, stats, _)| (name, stats.records)),
         total_functions: plugin_out.total_functions,
         shaders_compiled,
         shaders_reused,

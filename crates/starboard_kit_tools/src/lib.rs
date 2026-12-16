@@ -3,6 +3,7 @@
 pub mod ctr_extract;
 pub mod dev_checks;
 pub mod fingerprint;
+pub mod ips;
 pub mod jpeg;
 pub mod log_tools;
 pub mod manifest;
@@ -175,6 +176,110 @@ mod tests {
         assert!(out_any.join("icon.jpg").is_file());
         // Second call hits the reuse stamp cleanly.
         ctr_extract::extract_dump_opt(&cxi_path, &out_any, None).expect("extract_dump_opt reuse");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_setup_auto_discovers_and_reverts_code_ips_patch() {
+        let dir = tmp_dir("ips_e2e");
+        // Single ARM32 function at 0x00100000: MOV R0, #0; BX LR
+        let mut code = vec![0u8; 0x3000];
+        code[0..4].copy_from_slice(&0xE3A0_0000u32.to_le_bytes()); // MOV R0, #0
+        code[4..8].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes()); // BX LR
+
+        let mut exheader = vec![0u8; 0x800];
+        exheader[0x00..0x06].copy_from_slice(b"Demo3D");
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&8u32.to_le_bytes());
+        exheader[0x1C..0x20].copy_from_slice(&0x4000u32.to_le_bytes());
+        exheader[0x20..0x24].copy_from_slice(&0x0010_1000u32.to_le_bytes());
+        exheader[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x28..0x2C].copy_from_slice(&4u32.to_le_bytes());
+        exheader[0x30..0x34].copy_from_slice(&0x0010_2000u32.to_le_bytes());
+        exheader[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x38..0x3C].copy_from_slice(&4u32.to_le_bytes());
+        // Access control program ID at 0x200: 0x0004000000054000
+        exheader[0x200..0x208].copy_from_slice(&0x0004_0000_0005_4000u64.to_le_bytes());
+
+        let mut romfs = vec![0u8; 0x1200];
+        romfs[0..4].copy_from_slice(b"IVFC");
+        romfs[0x1000..0x1004].copy_from_slice(&0x28u32.to_le_bytes());
+
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+
+        let code_sha = starboard_arm32::sha256::sha256_hex(&code);
+        let exh_sha = starboard_arm32::sha256::sha256_hex(&exheader);
+        let game_cfg_path = dir.join("starboard-game.json");
+        fs::write(
+            &game_cfg_path,
+            format!(
+                r#"{{
+  "slug": "demo",
+  "display_name": "Demo Game",
+  "sd_dir": "switch/demo",
+  "nro_name": "demo.nro",
+  "plugin_name": "demo_title_aot.so",
+  "process_manifest_name": "demo_process_manifest.json",
+  "supported_versions": [
+    {{"name": "Demo v0", "code_sha256": "{code_sha}", "exheader_sha256": "{exh_sha}"}}
+  ],
+  "default_config": {{}}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let sd_root = dir.join("sd");
+        let run_once = || {
+            switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+                dump_path: cxi_path.clone(),
+                nro_path: None,
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                supported_path: None,
+                ips_patch_path: None,
+                allow_any: false,
+                jobs: 1,
+                sample_profile: false,
+                version_override: Some("0.2.0".to_string()),
+                shader_pack_tool: None,
+                skip_shaders: true,
+            })
+        };
+
+        // 1. Unpatched run
+        let s1 = run_once().expect("unpatched setup");
+        assert_eq!(s1.ips_patch_applied, None);
+        let code_out = sd_root.join("switch/demo/game/code.bin");
+        assert_eq!(&fs::read(&code_out).unwrap()[0..4], &0xE3A0_0000u32.to_le_bytes());
+        let plugin_unpatched = fs::read(&s1.plugin_path).unwrap();
+
+        // 2. Drop <TITLE_ID>.ips next to game.cxi: patch MOV R0, #0 -> MOV R0, #42
+        let ips_path = dir.join("0004000000054000.ips");
+        let mut ips = Vec::new();
+        ips.extend_from_slice(b"PATCH");
+        ips.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x04]);
+        ips.extend_from_slice(&0xE3A0_002Au32.to_le_bytes()); // MOV R0, #42
+        ips.extend_from_slice(b"EOF");
+        fs::write(&ips_path, &ips).unwrap();
+
+        let s2 = run_once().expect("patched setup");
+        assert_eq!(s2.ips_patch_applied, Some(("0004000000054000.ips".to_string(), 1)));
+        assert_eq!(&fs::read(&code_out).unwrap()[0..4], &0xE3A0_002Au32.to_le_bytes());
+        let plugin_patched = fs::read(&s2.plugin_path).unwrap();
+        assert_ne!(plugin_patched, plugin_unpatched, "patched AOT plugin must reflect IPS edit");
+        let build_info = fs::read_to_string(sd_root.join("switch/demo/logs/build-info.txt")).unwrap();
+        assert!(build_info.contains("code patch: 0004000000054000.ips (IPS, 1 records, 4 bytes"), "{build_info}");
+
+        // 3. Remove the IPS file and re-run: must cleanly restore unpatched code.bin & plugin.
+        fs::remove_file(&ips_path).unwrap();
+        let s3 = run_once().expect("reverted setup");
+        assert_eq!(s3.ips_patch_applied, None);
+        assert_eq!(&fs::read(&code_out).unwrap()[0..4], &0xE3A0_0000u32.to_le_bytes());
+        assert_eq!(fs::read(&s3.plugin_path).unwrap(), plugin_unpatched);
 
         let _ = fs::remove_dir_all(&dir);
     }

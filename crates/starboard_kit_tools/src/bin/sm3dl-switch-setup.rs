@@ -69,6 +69,8 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20                      was found next to this tool)\n\
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
+         \x20 --ips PATH           Apply a Luma3DS code.ips/IPS32 patch before recompilation\n\
+         \x20                      (auto-detected if code.ips or <TITLE_ID>.ips sits next to dump)\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
          \x20 --jobs N             Parallel worker threads (default: available CPUs)\n\
          \x20 --shader-pack-tool P Path to starboard-shader-pack helper (auto-detected if present)\n\
@@ -98,6 +100,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     let mut out_dir: Option<PathBuf> = None;
     let mut game_config_path: Option<PathBuf> = None;
     let mut supported_path: Option<PathBuf> = None;
+    let mut ips_patch_path: Option<PathBuf> = None;
     let mut allow_any = false;
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
@@ -121,6 +124,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--ips" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
@@ -174,6 +178,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         out_sd_root: out_sd_root.clone(),
         game_config_path,
         supported_path,
+        ips_patch_path,
         allow_any,
         jobs,
         sample_profile,
@@ -184,6 +189,15 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
 
     let theme = Theme::for_stdout();
     theme.print_ready(&format!("Ready in {:.2}s", summary.elapsed_secs));
+    if let Some((ref patch_name, records)) = summary.ips_patch_applied {
+        theme.print_kv(
+            "Code patch",
+            &format!(
+                "{patch_name} ({records} {})",
+                if records == 1 { "record" } else { "records" },
+            ),
+        );
+    }
     theme.print_kv(
         "Functions",
         &format!("{} compiled", format_count(summary.total_functions)),
