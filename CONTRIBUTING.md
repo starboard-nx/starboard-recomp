@@ -57,4 +57,4 @@ Every end user provides their own legally dumped, decrypted copy locally on thei
 
 ## Licensing
 
-Respect the license headers and third-party notices in `LICENSES/` and `SOURCE_OFFER.md`. Combined Switch releases that statically link third-party components (such as the GPL [Azahar](https://github.com/azahar-emu/azahar) audio/PICA core, or [UAM](https://github.com/devkitPro/uam) under zlib and MIT) must continue to ship matching `LICENSES/` and `SOURCE_OFFER.md` notices.
+Respect the licence headers and third-party notices in `LICENSES/` and `SOURCE_OFFER.md`. Combined Switch releases that statically link third-party components (such as the GPL [Azahar](https://github.com/azahar-emu/azahar) audio/PICA core, or [UAM](https://github.com/devkitPro/uam) under zlib and MIT) must continue to ship matching `LICENSES/` and `SOURCE_OFFER.md` notices.
