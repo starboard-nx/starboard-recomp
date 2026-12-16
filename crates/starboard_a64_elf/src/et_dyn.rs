@@ -969,7 +969,7 @@ pub fn link_aarch64_et_dyn(
 
     debug_assert_eq!(rela_dyn.len(), rela_dyn_count);
 
-    // 9. Serialize .dynsym, .dynstr, .rela.dyn, .rela.plt, .dynamic into `out`.
+    // 9. Serialise .dynsym, .dynstr, .rela.dyn, .rela.plt, .dynamic into `out`.
     {
         let mut p = dynsym_vaddr as usize;
         for s in &dynsyms {

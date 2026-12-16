@@ -1,6 +1,6 @@
 //! Fast, deterministic, zero-dependency FxHash collections for internal compiler maps.
 //!
-//! Avoids cryptographic SipHash-1-3 and `RandomState` initialization overhead on
+//! Avoids cryptographic SipHash-1-3 and `RandomState` initialisation overhead on
 //! trusted compiler-internal keys (`u32` guest addresses, symbol names, block indices).
 
 use std::collections::{HashMap, HashSet};

@@ -3466,7 +3466,7 @@ mod tests {
                     successors: vec![IrEdge { kind: EdgeKind::Return, site: b3 + 0x08, target: None, has_cond: false }],
                 },
             ],
-            // Every block in dispatch_entries & resume_entries (exact real-ROM behavior!)
+            // Every block in dispatch_entries & resume_entries (exact real-ROM behaviour!)
             resume_entries: vec![b0, b1, b2, b3, b3 + 0x08],
             dispatch_entries: vec![b0, b1, b2, b3, b3 + 0x08],
             direct_calls: vec![(b3 + 0x04, 0x0016_1000)],

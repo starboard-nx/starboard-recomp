@@ -686,7 +686,7 @@ mod tests {
             .find(|f| f.entry == 0x0010_002C)
             .expect("the ARM function B calls");
         assert_eq!(f.origin, "thumb_call");
-        // Without the neighbor walk only A is walked.
+        // Without the neighbour walk only A is walked.
         let segs = parse_exheader_segments(&exheader).unwrap();
         let report = thumb_interworking_report(&code, &segs, [(0x0010_0000u32, 3usize)]);
         assert!(thumb_called_arm_functions(&code, &segs, &report, None).is_empty());

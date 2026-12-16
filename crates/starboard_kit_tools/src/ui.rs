@@ -3,7 +3,7 @@
 //! Zero-dependency ANSI formatting aligned with the Starboard brand palette:
 //! - Port / Joy-Con Red:      `#FF3B4E` (left horizon segment, errors)
 //! - Starboard / Joy-Con Cyan:`#00C3E3` (right horizon segment, step badges)
-//! - Sail White:              `#F8FAFC` (center horizon segment, headings)
+//! - Sail White:              `#F8FAFC` (centre horizon segment, headings)
 //! - Lantern / Star Gold:     `#FACC15` (`✦` star mark, warnings, timings)
 //! - Ocean Blue:              `#38BDF8` (title/product accent)
 //! - Slate:                   `#64748B` (borders, muted hints)
@@ -169,14 +169,14 @@ fn detect_unicode() -> bool {
 }
 
 impl Theme {
-    /// Auto-detect color & Unicode capability for stdout.
+    /// Auto-detect colour & Unicode capability for stdout.
     pub fn for_stdout() -> Self {
         let color = detect_color_for_tty(io::stdout().is_terminal());
         let unicode = color != ColorMode::Plain && detect_unicode();
         Self { color, unicode }
     }
 
-    /// Auto-detect color & Unicode capability for stderr.
+    /// Auto-detect colour & Unicode capability for stderr.
     pub fn for_stderr() -> Self {
         let color = detect_color_for_tty(io::stderr().is_terminal());
         let unicode = color != ColorMode::Plain && detect_unicode();

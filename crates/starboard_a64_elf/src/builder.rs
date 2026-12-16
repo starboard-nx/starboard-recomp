@@ -20,7 +20,7 @@ use crate::elf64::{
 };
 use crate::encode::*;
 
-/// Finalized in-memory object unit ready for either ELF64 `.o` emission or
+/// Finalised in-memory object unit ready for either ELF64 `.o` emission or
 /// pure-Rust `ET_DYN` shared-object linking without round-tripping through disk.
 #[derive(Debug, Clone)]
 pub struct CompiledObjectUnit {
@@ -277,7 +277,7 @@ impl A64ObjectBuilder {
 
     /// Insert a slice of pre-encoded instructions at `byte_offset` in the current section
     /// (used for deferred prologue insertion after discovering saved register count).
-    /// Note: only safe before any labels or fixups after `byte_offset` are finalized —
+    /// Note: only safe before any labels or fixups after `byte_offset` are finalised;
     /// shifts all label/fixup/symbol/CFI offsets >= `byte_offset` in `cur_sec` automatically!
     pub fn insert_words_at(&mut self, byte_offset: usize, words: &[u32]) {
         if words.is_empty() {
@@ -675,7 +675,7 @@ impl A64ObjectBuilder {
 
     /// Resolve all local fixups + intra-section hidden symbol calls and return
     /// an in-memory `CompiledObjectUnit` suitable for direct `ET_DYN` linking or
-    /// `.o` serialization.
+    /// `.o` serialisation.
     pub fn into_compiled_unit(mut self) -> Result<CompiledObjectUnit, String> {
         for fx in self.local_fixups {
             let tdef = self.labels[fx.target.0 as usize];

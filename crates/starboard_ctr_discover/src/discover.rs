@@ -1,5 +1,5 @@
 //! 3DS ExHeader segment parser, `.rodata`/`.data` & PC-relative code-pointer
-//! scanners, basic-block builder, complementary-branch normalization, and
+//! scanners, basic-block builder, complementary-branch normalisation, and
 //! function-closure recovery (matching `discover_functions.py` & `whole_aot_program.py`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

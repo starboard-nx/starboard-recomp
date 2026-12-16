@@ -148,7 +148,7 @@ fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-/// Serialize sections and symbols into a valid ELF64 AArch64 `.o` byte vector.
+/// Serialise sections and symbols into a valid ELF64 AArch64 `.o` byte vector.
 pub fn write_elf64(sections: &[ElfSection], symbols: &[ElfSymbol]) -> Vec<u8> {
     let mut shstrtab = StrTab::new();
     let mut strtab = StrTab::new();

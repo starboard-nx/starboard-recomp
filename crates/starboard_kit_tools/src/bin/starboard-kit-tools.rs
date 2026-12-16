@@ -35,9 +35,9 @@ fn print_usage() {
          \x20 check-menu-defaults [FILE]                         Static check settings menu off-values\n\
          \x20 check-pica-shaders [PATHS...]                      Verify PICA shader inventory hashes\n\
          \x20 check-legacy-names [REPO_DIR]                      Verify 0 legacy project names outside LICENSES/\n\
-         \x20 console-log-summary <LOGDIR>                       Summarize Switch perf.txt + deko3d.txt\n\
-         \x20 soak-summary <LOGDIR> [LABEL]                      Summarize long soak perf/deko3d/hang\n\
-         \x20 abcycle-summary <LOGDIR|PERF> [FIELD ...]          Summarize config/ab_cycle comparisons\n\
+         \x20 console-log-summary <LOGDIR>                       Summarise Switch perf.txt + deko3d.txt\n\
+         \x20 soak-summary <LOGDIR> [LABEL]                      Summarise long soak perf/deko3d/hang\n\
+         \x20 abcycle-summary <LOGDIR|PERF> [FIELD ...]          Summarise config/ab_cycle comparisons\n\
          \x20 held-split <PERF> [PERF ...]                       Split pica_submit in held vs even windows\n\
          \x20 hang-symbols <REPORT> <ELF> [--module M] ...       Symbolize hang.txt / Atmosphere crashes\n\
          \x20 runs-table <LOGDIR>                                Per-run table for perf-split folders\n\
@@ -47,7 +47,7 @@ fn print_usage() {
          \x20 deko3d-shader-pack [--src D] [--glsl D] -o PACK    Compile/merge deko3d DKP1 shader packs\n\
          \x20 pack-check <PACK> <SRCDIR>...                      Check PGS1 .src shader keys against DKP1 pack\n\
          \x20 fast-shader-texts <SRC_DIR> <OUT_DIR>              Derive fast-math fragment GLSL texts\n\
-         \x20 perf-threads <FLAT.txt> [N] [MS]                   Summarize perf script flat samples per thread\n\
+         \x20 perf-threads <FLAT.txt> [N] [MS]                   Summarise perf script flat samples per thread\n\
          \x20 save-window-summary <LABEL>...                     Late pictures in save window (frames 2420..2700)\n\
          \x20 pm-callers <TAG> <LEAF> [N]                        Non-libc callers of LEAF in perf-cg-TAG.data\n\
          \x20 pm-inclusive <TAG> <ROLEKEY> <PAT>...              Inclusive share in perf-cg-TAG.data\n\

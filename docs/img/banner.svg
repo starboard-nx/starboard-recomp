@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 204" role="img" aria-label="Symmetrical pixel CPU streaming data through a centered recompiler conveyor into a freestanding black Switch game cartridge">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 204" role="img" aria-label="Symmetrical pixel CPU streaming data through a centred recompiler conveyor into a freestanding black Switch game cartridge">
   <defs>
     <clipPath id="clip"><rect x="1.5" y="1.5" width="897" height="201" rx="16"/></clipPath>
-    <!-- Belt clip centered strictly on x=150 (x=85..215, width=130) -->
+    <!-- Belt clip centred strictly on x=150 (x=85..215, width=130) -->
     <clipPath id="clip-items"><rect x="85" y="33" width="130" height="10"/></clipPath>
     <clipPath id="clip-top-belt"><rect x="87" y="43" width="126" height="4"/></clipPath>
     <clipPath id="clip-bot-belt"><rect x="87" y="48" width="126" height="3"/></clipPath>
@@ -116,7 +116,7 @@
         <!-- Pin-1 corner dimple -->
         <rect x="7" y="7" width="2" height="2" fill="#0F172A"/>
         <rect x="7" y="7" width="1" height="1" fill="#64748B"/>
-        <!-- Centered glowing quad-core amber/gold silicon die (20x20 inside 32x32) -->
+        <!-- Centred glowing quad-core amber/gold silicon die (20x20 inside 32x32) -->
         <rect x="10" y="10" width="20" height="20" fill="#92400E"/>
         <rect x="11" y="11" width="18" height="18" fill="#D97706"/>
         <rect x="12" y="12" width="16" height="16" fill="#F59E0B"/>
@@ -137,7 +137,7 @@
       <g class="p-in1"><rect x="55" y="38" width="3" height="2" fill="#FACC15"/><rect x="57" y="38" width="1" height="2" fill="#FEF9C3"/></g>
       <g class="p-in2"><rect x="55" y="42" width="3" height="1" fill="#38BDF8"/><rect x="57" y="42" width="1" height="1" fill="#E0F2FE"/></g>
 
-      <!-- === CENTER: STANDALONE RECOMPILER CONVEYOR FACTORY (x=69..231, EXACT CENTER = 150) === -->
+      <!-- === CENTRE: STANDALONE RECOMPILER CONVEYOR FACTORY (x=69..231, EXACT CENTRE = 150) === -->
       <!-- Central Scanner Arch BACK pillar (x=142..158) -->
       <rect x="142" y="25" width="16" height="29" fill="#0F172A"/>
       <rect x="143" y="25" width="14" height="29" fill="#162033"/>
@@ -155,7 +155,7 @@
       <rect x="82" y="34" width="7" height="13" fill="#070B14"/>
       <rect x="211" y="34" width="7" height="13" fill="#070B14"/>
 
-      <!-- Conveyor bed chassis (x=86..214, width=128, center=150) -->
+      <!-- Conveyor bed chassis (x=86..214, width=128, centre=150) -->
       <rect x="86" y="43" width="128" height="8" fill="#1E293B"/>
       <rect x="86" y="43" width="128" height="1" fill="#334155"/>
       <rect x="86" y="47" width="128" height="1" fill="#0F172A"/>
@@ -206,7 +206,7 @@
         </g>
       </g>
 
-      <!-- Scanner Arch FRONT hood + beam (exact center x=150: x=139..161) -->
+      <!-- Scanner Arch FRONT hood + beam (exact centre x=150: x=139..161) -->
       <g class="beam">
         <rect x="148" y="28" width="4" height="15" fill="#38BDF8" opacity="0.45"/>
         <rect x="149" y="28" width="2" height="15" fill="#E0F2FE" opacity="0.8"/>

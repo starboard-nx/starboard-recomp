@@ -13281,7 +13281,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         // Shared blim_tail stubs are emitted directly to `self.obj` after `omit_fp_lr` /
-        // `zero_frame_leaf` are finalized (via `ShardHelper::Blim`).
+        // `zero_frame_leaf` are finalised (via `ShardHelper::Blim`).
 
         // CK-3: Cold exit-flush thunks for deferred `stream_write` natural loops.
         self.cur_sw_deferred_hdr = None;

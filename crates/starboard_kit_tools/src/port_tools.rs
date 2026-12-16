@@ -468,7 +468,7 @@ pub fn run_save_craft(
     Ok(format!("wrote {} crc {crc:08x}\n", out_dir.display()))
 }
 
-/// Port of `port/perf-threads.py`: summarize `perf script -F tid,ip,sym` per thread (>2%).
+/// Port of `port/perf-threads.py`: summarise `perf script -F tid,ip,sym` per thread (>2%).
 pub fn format_perf_threads(path: &Path, top_n: usize, sample_ms: f64) -> Result<String, String> {
     let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&raw);

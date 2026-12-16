@@ -184,7 +184,7 @@ pub fn sanitize_symbol(entry: u32, name: &str) -> String {
 }
 
 /// Convert a Crate 2 `AotProgram` + code bytes directly into `Vec<IrFunction>`
-/// (zero JSON serialization/parsing overhead!).
+/// (zero JSON serialisation/parsing overhead!).
 pub fn build_ir_from_program(
     prog: &AotProgram,
     code_bytes: &[u8],

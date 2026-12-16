@@ -12,7 +12,7 @@ Static ARM32-to-AArch64 recompiler and packaging tools for Nintendo Switch ports
 | --- | --- |
 | `starboard_arm32` | ARMv6K / ARM32 and VFPv2 instruction decoder |
 | `starboard_ctr_discover` | 3DS ExHeader parser, CFG discovery, and jump-table recovery |
-| `starboard_arm32_to_a64` | ARM32-to-AArch64 code generator and optimizer |
+| `starboard_arm32_to_a64` | ARM32-to-AArch64 code generator and optimiser |
 | `starboard_a64_elf` | AArch64 assembler, ELF64 object emitter, and Switch module linker |
 | `starboard_kit_tools` | Title extractor, icon/packaging helpers, multi-core shader pack orchestration, and end-user setup CLI |
 

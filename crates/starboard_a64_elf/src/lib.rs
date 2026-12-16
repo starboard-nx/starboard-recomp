@@ -397,7 +397,7 @@ sample_fn:
             u32::from_le_bytes(so[resolved as usize..resolved as usize + 4].try_into().unwrap());
         assert_eq!(magic, 0xDEAD_BEEF, "ADRP+ADD local label must resolve to table");
 
-        // Also confirm ELF64 .o serialization preserves the relocations cleanly.
+        // Also confirm ELF64 .o serialisation preserves the relocations cleanly.
         let mut b2 = A64ObjectBuilder::new();
         b2.switch_text();
         let tab2 = b2.new_label();
