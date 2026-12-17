@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use starboard_arm32::{hex_digest, SemanticCat};
 
-use crate::discover::{AotEdge, AotProgram};
+use crate::discover::{AotEdge, AotProgram, ALL_SEMANTIC_CATS, NUM_SEMANTIC_CATS};
 
 pub const PROGRAM_FORMAT: &str = "sm3dl_whole_aot_program_v1";
 pub const SELECTION_FORMAT: &str = "sm3dl_whole_aot_function_selection_v1";
@@ -51,12 +51,12 @@ fn write_edge_compact(out: &mut String, e: &AotEdge) {
 
 /// Render `aot_program.json` (compact `separators=(",",":")`, matching `discover_functions.py` line 225).
 pub fn render_program_manifest_json(prog: &AotProgram) -> String {
-    let mut cat_totals: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut cat_totals = [0usize; NUM_SEMANTIC_CATS];
     let mut total_insns = 0usize;
     for blk in &prog.blocks {
         total_insns += blk.instruction_count;
-        for (&cat, &cnt) in &blk.categories {
-            *cat_totals.entry(cat.as_str()).or_insert(0) += cnt;
+        for (idx, &cnt) in blk.categories.iter().enumerate() {
+            cat_totals[idx] += cnt as usize;
         }
     }
 
@@ -89,17 +89,15 @@ pub fn render_program_manifest_json(prog: &AotProgram) -> String {
         }
         let bhex = hex_digest(&blk.body_sha256);
         let _ = write!(out, "{{\"body_sha256\":\"{bhex}\",\"categories\":{{");
-        let mut sorted_cats: Vec<(&'static str, usize)> = blk
-            .categories
-            .iter()
-            .map(|(k, &v)| (k.as_str(), v))
-            .collect();
-        sorted_cats.sort_unstable_by_key(|&(k, _)| k);
-        for (ci, (k, v)) in sorted_cats.iter().enumerate() {
-            if ci > 0 {
-                out.push(',');
+        let mut first_cat = true;
+        for (idx, &cnt) in blk.categories.iter().enumerate() {
+            if cnt > 0 {
+                if !first_cat {
+                    out.push(',');
+                }
+                first_cat = false;
+                let _ = write!(out, "\"{}\":{cnt}", ALL_SEMANTIC_CATS[idx].as_str());
             }
-            let _ = write!(out, "\"{k}\":{v}");
         }
         let _ = write!(
             out,
@@ -195,11 +193,15 @@ pub fn render_program_manifest_json(prog: &AotProgram) -> String {
         "],\"inputs\":{{\"boundary_audit_sha256\":\"{}\",\"inventory_sha256\":\"{}\"}},\"instruction_categories\":{{",
         prog.boundary_audit_sha256, prog.inventory_sha256
     );
-    for (i, (k, v)) in cat_totals.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let mut first_cat = true;
+    for (idx, &cnt) in cat_totals.iter().enumerate() {
+        if cnt > 0 {
+            if !first_cat {
+                out.push(',');
+            }
+            first_cat = false;
+            let _ = write!(out, "\"{}\":{cnt}", ALL_SEMANTIC_CATS[idx].as_str());
         }
-        let _ = write!(out, "\"{k}\":{v}");
     }
     out.push_str("},\"unclaimed_blocks\":[");
     for (i, &u) in prog.unclaimed_blocks.iter().enumerate() {

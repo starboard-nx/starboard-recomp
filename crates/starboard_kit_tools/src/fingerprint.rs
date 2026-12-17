@@ -12,6 +12,7 @@ pub const RUNTIME_FINGERPRINT_ROOTS: &[&str] = &[
     "CMakeLists.txt",
     "CMake/runtime-cvars.cmake",
     "CMake/sm3dl_target_defaults.cmake",
+    "CMake/starboard_ctr_runtime.cmake",
     "CMake/Utils.cmake",
     "CMake/sm3dl",
     "kit/Containerfile",
@@ -164,4 +165,29 @@ pub fn compute_generated_digest(dir: &Path) -> Result<String, String> {
         hasher.update(&data);
     }
     Ok(to_hex(&hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn fingerprint_roots_include_starboard_ctr_runtime_cmake() {
+        assert!(RUNTIME_FINGERPRINT_ROOTS.contains(&"CMake/starboard_ctr_runtime.cmake"));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sb_fp_test_{nanos}"));
+        let cmake_dir = dir.join("CMake");
+        fs::create_dir_all(&cmake_dir).unwrap();
+        let target = cmake_dir.join("starboard_ctr_runtime.cmake");
+        fs::write(&target, b"# initial\n").unwrap();
+        let fp1 = compute_runtime_fingerprint(&dir).unwrap();
+        fs::write(&target, b"# modified\n").unwrap();
+        let fp2 = compute_runtime_fingerprint(&dir).unwrap();
+        assert_ne!(fp1, fp2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

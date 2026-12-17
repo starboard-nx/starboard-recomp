@@ -15,7 +15,7 @@ use starboard_a64_elf::et_dyn::{link_aarch64_et_dyn, LinkedEtDynStats};
 use starboard_a64_elf::fxhash::{fx_map_cap, fx_set, FxHashMap, FxHashSet};
 use starboard_arm32::sha256::sha256_hex;
 
-use crate::abi::{fast_execute_symbol, sm3dl_default_external_access, ExternalAccess};
+use crate::abi::{fast_execute_symbol, ExternalAccess};
 use crate::emit_ops::{A64EmitExt, CC_NE, XZR};
 use crate::emitter::{EmitConfig, FnEmitter, ShardContext, ShardScratch};
 use crate::helpers::emit_fast_dispatch_helpers;
@@ -57,7 +57,7 @@ pub struct CompileOptions {
     pub shard_count: usize,
     pub jobs: usize,
     pub emit: EmitConfig,
-    /// Optional game-specific external function access summaries (defaults to SM3DL).
+    /// Optional game-specific external function access summaries (empty by default).
     pub external_access: HashMap<u32, ExternalAccess>,
     /// Optional `(start, length)` excluded literal ranges (e.g., host-patched text words).
     pub excluded_literal_ranges: Vec<(u32, u32)>,
@@ -71,7 +71,7 @@ impl Default for CompileOptions {
             shard_count: 16,
             jobs: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
             emit: EmitConfig::default(),
-            external_access: sm3dl_default_external_access(),
+            external_access: HashMap::new(),
             excluded_literal_ranges: Vec::new(),
             code_base: 0x0010_0000,
         }
@@ -888,9 +888,17 @@ mod exec_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::sm3dl_default_external_access;
     use crate::ir::{EdgeKind, IrBlock, IrEdge, IrInsn};
     use crate::liveness::compute_interprocedural_flags;
     use crate::program_info::compute_asm_program_info;
+
+    #[test]
+    fn compile_options_default_has_no_title_specific_tables() {
+        let opts = CompileOptions::default();
+        assert!(opts.external_access.is_empty());
+        assert!(opts.excluded_literal_ranges.is_empty());
+    }
 
     /// Discovers `code` at 0x100000 and runs IR building and both emitters: `None` when one
     /// of them panicked, else whether the C++ emitter compiled the program (an error is

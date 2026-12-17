@@ -240,10 +240,17 @@ fn run() -> Result<(), String> {
         opts.excluded_literal_ranges = excluded;
     } else {
         if use_sm3dl_defaults {
-            eprintln!(
-                "sm3dl-aot-gen: no --game-config and code.bin is not Super Mario 3D Land: \
-                 no external-access table or excluded literal ranges applied"
-            );
+            if code_bytes.is_empty() {
+                eprintln!(
+                    "sm3dl-aot-gen: no --game-config and no --code provided: \
+                     no external-access table or excluded literal ranges applied"
+                );
+            } else {
+                eprintln!(
+                    "sm3dl-aot-gen: no --game-config and code.bin is not Super Mario 3D Land: \
+                     no external-access table or excluded literal ranges applied"
+                );
+            }
         }
         opts.external_access.clear();
         opts.excluded_literal_ranges.clear();

@@ -148,8 +148,8 @@ pub const SM3DL_US_V3_CODE_SHA256: &str =
     "c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9";
 
 /// The external-access table and excluded literal ranges to use when no
-/// `starboard-game.json` is given: SM3DL's built-in tables for SM3DL's code
-/// (or when no code is given at all, as before), and none for any other code.
+/// `starboard-game.json` is given: SM3DL's built-in tables when `code` matches
+/// a known SM3DL `code.bin` SHA-256, and `None` for empty or unrecognized `code`.
 /// The tables name SM3DL guest addresses: on another game's code they would
 /// mark unrelated functions external and keep unrelated words out of literal
 /// folding.
@@ -157,7 +157,7 @@ pub fn builtin_title_tables_for_code(
     code: &[u8],
 ) -> Option<(HashMap<u32, ExternalAccess>, Vec<(u32, u32)>)> {
     if code.is_empty() {
-        return Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()));
+        return None;
     }
     builtin_title_tables_for_sha256(&starboard_arm32::sha256::sha256_hex(code))
 }
@@ -461,9 +461,7 @@ mod tests {
         let other_code: Vec<u8> = (0u32..4096).flat_map(|i| (0xE1A0_0000u32 | i).to_le_bytes()).collect();
         assert!(builtin_title_tables_for_code(&other_code).is_none());
 
-        // Without code the tool keeps its earlier behaviour (the SM3DL tables).
-        let (external, excluded) = builtin_title_tables_for_code(&[]).expect("no code: built-in tables");
-        assert_eq!(external.len(), sm3dl_default_external_access().len());
-        assert_eq!(excluded, sm3dl_default_excluded_literal_ranges());
+        // Empty code must not silently fall back to SM3DL addresses.
+        assert!(builtin_title_tables_for_code(&[]).is_none());
     }
 }

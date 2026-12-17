@@ -489,7 +489,8 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
                 pc.wrapping_sub(imm)
             };
             let rd = (word >> 12) & 15;
-            let mut targets = vec![target];
+            let mut targets = [target, 0];
+            let mut n_targets = 1usize;
             let next_off = (idx + 1) << 2;
             if next_off + 4 <= aligned_end {
                 let next = u32::from_le_bytes(code[next_off..next_off + 4].try_into().unwrap());
@@ -499,14 +500,15 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
                     && (next >> 12) & 15 == rd
                 {
                     let imm2 = (next & 0xFF).rotate_right(((next >> 8) & 15) * 2);
-                    targets.push(if add {
+                    targets[1] = if add {
                         target.wrapping_add(imm2)
                     } else {
                         target.wrapping_sub(imm2)
-                    });
+                    };
+                    n_targets = 2;
                 }
             }
-            for target in targets {
+            for &target in &targets[..n_targets] {
                 if target >= text_addr && target < text_end && (target & 3) == 0 {
                     let off = (target - text_addr) as usize;
                     if off + 4 <= aligned_end {
@@ -575,7 +577,7 @@ pub struct AotBlock {
     pub pc: u32,
     pub end_pc: u32,
     pub instruction_count: usize,
-    pub categories: BTreeMap<SemanticCat, usize>,
+    pub categories: [u32; NUM_SEMANTIC_CATS],
     pub successors: Vec<AotEdge>,
     pub body_sha256: [u8; 32],
 }
@@ -641,8 +643,8 @@ fn switch_targets(
     emb: &EmbeddedPrecomp,
     literal_sources: &BTreeMap<u32, Vec<u32>>,
     valid_pcs: &[bool],
-) -> BTreeMap<u32, Vec<u32>> {
-    let mut mutable: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+) -> HashMap<u32, Vec<u32>> {
+    let mut mutable: HashMap<u32, BTreeSet<u32>> = HashMap::new();
     for (src, tgt) in
         constant_pc_targets_indexed(img, valid_pcs, Some(valid_pcs), &emb.const_pc_candidates)
     {
@@ -707,7 +709,7 @@ fn compute_successors(
     item: DecodedArm,
     pc: u32,
     explicit_lr_returns: &HashMap<u32, u32>,
-    sw_targets: &BTreeMap<u32, Vec<u32>>,
+    sw_targets: &HashMap<u32, Vec<u32>>,
 ) -> Vec<AotEdge> {
     let fallthrough = pc.wrapping_add(4);
     let cond = cond_str_opt(item.cond);
@@ -964,7 +966,11 @@ fn compute_successors(
     }
 }
 
-const ALL_SEMANTIC_CATS: [SemanticCat; 18] = [
+pub const NUM_SEMANTIC_CATS: usize = 18;
+
+/// All `SemanticCat` variants in strict ascending `as_str()` alphabetical order so
+/// fixed-array histograms serialize identically to sorted maps without allocation or sorting.
+pub const ALL_SEMANTIC_CATS: [SemanticCat; NUM_SEMANTIC_CATS] = [
     SemanticCat::Control,
     SemanticCat::CoreAlu,
     SemanticCat::CoreMemory,
@@ -986,7 +992,7 @@ const ALL_SEMANTIC_CATS: [SemanticCat; 18] = [
 ];
 
 #[inline]
-const fn semantic_cat_index(cat: SemanticCat) -> usize {
+pub const fn semantic_cat_index(cat: SemanticCat) -> usize {
     match cat {
         SemanticCat::Control => 0,
         SemanticCat::CoreAlu => 1,
@@ -1015,7 +1021,7 @@ fn make_blocks(
     literal_data: &[bool],
     block_starts: &[bool],
     explicit_lr_returns: &HashMap<u32, u32>,
-    sw_targets: &BTreeMap<u32, Vec<u32>>,
+    sw_targets: &HashMap<u32, Vec<u32>>,
     opts: DiscoverOptions,
 ) -> Vec<AotBlock> {
     let mut blocks: Vec<AotBlock> = Vec::with_capacity(img.num_slots / 6);
@@ -1023,14 +1029,14 @@ fn make_blocks(
     let mut cur_count: usize = 0;
     let mut prev_slot: usize = usize::MAX;
     let mut prev_ends = false;
-    let mut cat_counts = [0usize; 18];
+    let mut cat_counts = [0u32; NUM_SEMANTIC_CATS];
 
     let flush = |blocks: &mut Vec<AotBlock>,
                  cur_start_slot: usize,
                  cur_count: &mut usize,
                  prev_slot: usize,
                  prev_ends: bool,
-                 cat_counts: &mut [usize; 18]| {
+                 cat_counts: &mut [u32; NUM_SEMANTIC_CATS]| {
         if *cur_count == 0 {
             return;
         }
@@ -1038,16 +1044,11 @@ fn make_blocks(
         let prev_pc = img.slot_to_pc(prev_slot);
 
         let categories = if opts.compute_categories {
-            let mut m = BTreeMap::new();
-            for (idx, cnt) in cat_counts.iter_mut().enumerate() {
-                if *cnt > 0 {
-                    m.insert(ALL_SEMANTIC_CATS[idx], *cnt);
-                    *cnt = 0;
-                }
-            }
-            m
+            let out = *cat_counts;
+            *cat_counts = [0; NUM_SEMANTIC_CATS];
+            out
         } else {
-            BTreeMap::new()
+            [0; NUM_SEMANTIC_CATS]
         };
 
         let successors = if !prev_ends {

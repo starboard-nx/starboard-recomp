@@ -106,50 +106,81 @@ fn parse_ascii_u32_prefix(bytes: &[u8]) -> Option<(u32, usize)> {
     Some((val, n))
 }
 
-/// Extract `(title_plugin_abi, memory_write_obs_abi)` from embedded markers in NRO/ELF bytes.
-pub fn extract_embedded_abi_versions(data: &[u8]) -> Result<Option<(u32, u32)>, String> {
+/// Parse `SM3DL_SWITCH_ABI=<p>/<o>` at the start of `rest`.
+fn parse_pat1_abi(rest: &[u8]) -> Option<(u32, u32)> {
+    const PAT1: &[u8] = b"SM3DL_SWITCH_ABI=";
+    let tail = rest.strip_prefix(PAT1)?;
+    let (plugin_abi, n1) = parse_ascii_u32_prefix(tail)?;
+    let after_slash = tail.get(n1..)?.strip_prefix(b"/")?;
+    let (obs_abi, _) = parse_ascii_u32_prefix(after_slash)?;
+    Some((plugin_abi, obs_abi))
+}
+
+/// Parse `ABI v<p> / memory observation v<o> required` at the start of `rest`.
+fn parse_pat2_abi(rest: &[u8]) -> Option<(u32, u32)> {
+    const PAT2A: &[u8] = b"ABI v";
+    const PAT2B: &[u8] = b" / memory observation v";
+    const PAT2C: &[u8] = b" required";
+    let tail = rest.strip_prefix(PAT2A)?;
+    let (plugin_abi, n1) = parse_ascii_u32_prefix(tail)?;
+    let after_b = tail.get(n1..)?.strip_prefix(PAT2B)?;
+    let (obs_abi, n2) = parse_ascii_u32_prefix(after_b)?;
+    after_b.get(n2..)?.strip_prefix(PAT2C)?;
+    Some((plugin_abi, obs_abi))
+}
+
+/// Single linear pass scanning binary bytes for embedded ABI markers and (when `check_forbidden`
+/// is true) all `FORBIDDEN_ELF_SYMBOL_MARKERS`.
+fn scan_binary_markers(
+    data: &[u8],
+    check_forbidden: bool,
+) -> (Option<&'static [u8]>, Result<Option<(u32, u32)>, String>) {
+    let mut forbidden_mask: u8 = 0;
     let mut found: BTreeSet<(u32, u32)> = BTreeSet::new();
 
-    // Pattern 1: SM3DL_SWITCH_ABI=<p>/<o>
-    let pat1 = b"SM3DL_SWITCH_ABI=";
-    let mut pos = 0usize;
-    while let Some(idx) = find_bytes(data, pat1, pos) {
-        let mut p = idx + pat1.len();
-        if let Some((plugin_abi, n1)) = parse_ascii_u32_prefix(&data[p..]) {
-            p += n1;
-            if p < data.len() && data[p] == b'/' {
-                p += 1;
-                if let Some((obs_abi, _)) = parse_ascii_u32_prefix(&data[p..]) {
-                    found.insert((plugin_abi, obs_abi));
+    for (i, &b) in data.iter().enumerate() {
+        match b {
+            b'A' => {
+                if let Some(pair) = parse_pat2_abi(&data[i..]) {
+                    found.insert(pair);
                 }
             }
-        }
-        pos = idx + 1;
-    }
-
-    // Pattern 2: ABI v<p> / memory observation v<o> required
-    let pat2a = b"ABI v";
-    let pat2b = b" / memory observation v";
-    let pat2c = b" required";
-    pos = 0;
-    while let Some(idx) = find_bytes(data, pat2a, pos) {
-        let mut p = idx + pat2a.len();
-        if let Some((plugin_abi, n1)) = parse_ascii_u32_prefix(&data[p..]) {
-            p += n1;
-            if data[p..].starts_with(pat2b) {
-                p += pat2b.len();
-                if let Some((obs_abi, n2)) = parse_ascii_u32_prefix(&data[p..]) {
-                    p += n2;
-                    if data[p..].starts_with(pat2c) {
-                        found.insert((plugin_abi, obs_abi));
+            b'S' => {
+                let rest = &data[i..];
+                if let Some(pair) = parse_pat1_abi(rest) {
+                    found.insert(pair);
+                }
+                if check_forbidden && rest.starts_with(FORBIDDEN_ELF_SYMBOL_MARKERS[1]) {
+                    forbidden_mask |= 1 << 1;
+                }
+            }
+            b's' if check_forbidden => {
+                if data[i..].starts_with(FORBIDDEN_ELF_SYMBOL_MARKERS[0]) {
+                    forbidden_mask |= 1 << 0;
+                }
+            }
+            b'E' if check_forbidden => {
+                let rest = &data[i..];
+                if rest.len() >= 12 && rest.starts_with(b"Execute_00") {
+                    match &rest[10..12] {
+                        b"10" => forbidden_mask |= 1 << 2,
+                        b"20" => forbidden_mask |= 1 << 3,
+                        b"30" => forbidden_mask |= 1 << 4,
+                        _ => {}
                     }
                 }
             }
+            _ => {}
         }
-        pos = idx + 1;
     }
 
-    match found.len() {
+    let first_forbidden = if forbidden_mask != 0 {
+        Some(FORBIDDEN_ELF_SYMBOL_MARKERS[forbidden_mask.trailing_zeros() as usize])
+    } else {
+        None
+    };
+
+    let abi_res = match found.len() {
         0 => Ok(None),
         1 => Ok(found.into_iter().next()),
         _ => {
@@ -159,7 +190,14 @@ pub fn extract_embedded_abi_versions(data: &[u8]) -> Result<Option<(u32, u32)>, 
                 ordered.join(", ")
             ))
         }
-    }
+    };
+
+    (first_forbidden, abi_res)
+}
+
+/// Extract `(title_plugin_abi, memory_write_obs_abi)` from embedded markers in NRO/ELF bytes.
+pub fn extract_embedded_abi_versions(data: &[u8]) -> Result<Option<(u32, u32)>, String> {
+    scan_binary_markers(data, false).1
 }
 
 fn is_ident_char(b: u8) -> bool {
@@ -378,20 +416,19 @@ pub fn audit_dump_free_elf(elf_path: &Path, check_gcs: bool) -> Result<Option<(u
     if raw.len() < 4 || &raw[..4] != b"\x7fELF" {
         return Err(format!("not an ELF file: {}", elf_path.display()));
     }
-    for marker in FORBIDDEN_ELF_SYMBOL_MARKERS {
-        if find_bytes(&raw, marker, 0).is_some() {
-            let m = std::str::from_utf8(marker).unwrap_or("?");
-            return Err(format!(
-                "ELF {} contains forbidden generated title marker '{m}'; refusing to emit a public Switch release manifest",
-                elf_path.display()
-            ));
-        }
+    let (forbidden, abi_res) = scan_binary_markers(&raw, true);
+    if let Some(marker) = forbidden {
+        let m = std::str::from_utf8(marker).unwrap_or("?");
+        return Err(format!(
+            "ELF {} contains forbidden generated title marker '{m}'; refusing to emit a public Switch release manifest",
+            elf_path.display()
+        ));
     }
     if check_gcs && raw.len() >= 64 && raw[4] == 2 {
         crate::unwind::check_elf_file(elf_path)
             .map_err(|e| format!("FEAT_GCS unwind check failed for {}: {e}", elf_path.display()))?;
     }
-    extract_embedded_abi_versions(&raw)
+    abi_res
 }
 
 fn utc_now_iso8601() -> String {
@@ -953,6 +990,15 @@ mod tests {
         cbytes.extend_from_slice(b"Sm3dlSwitchRuntimeOnly\0");
         fs::write(&clean_elf, &cbytes).unwrap();
         assert_eq!(audit_dump_free_elf(&clean_elf, false).unwrap(), None);
+
+        // Multi-marker precedence matches FORBIDDEN_ELF_SYMBOL_MARKERS slice order.
+        let multi_elf = dir.join("multi.elf");
+        let mut mbytes = b"\x7fELF".to_vec();
+        mbytes.extend_from_slice(&[0u8; 64]);
+        mbytes.extend_from_slice(b"Execute_0030\0Sm3dlWholeAotDispatchTable\0sm3dl_whole_aot_generated_foo\0");
+        fs::write(&multi_elf, &mbytes).unwrap();
+        let err_multi = audit_dump_free_elf(&multi_elf, false).unwrap_err();
+        assert!(err_multi.contains("sm3dl_whole_aot_generated_"), "{err_multi}");
         let _ = fs::remove_dir_all(&dir);
     }
 

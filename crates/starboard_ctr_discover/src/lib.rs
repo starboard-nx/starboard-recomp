@@ -1008,7 +1008,7 @@ mod tests {
                 (b.id, b.pc, b.end_pc, b.instruction_count, &b.successors)
             );
             assert_eq!(b.body_sha256, [0u8; 32]);
-            assert!(b.categories.is_empty());
+            assert_eq!(b.categories, [0; discover::NUM_SEMANTIC_CATS]);
         }
         assert_eq!(full.functions.len(), fast.functions.len());
         for (a, b) in full.functions.iter().zip(fast.functions.iter()) {
@@ -1037,6 +1037,21 @@ mod tests {
                     &b.unresolved_static_edges,
                     b.closed_static_cfg
                 ),
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_category_table_is_sorted_and_indexed_consistently() {
+        for (idx, &cat) in discover::ALL_SEMANTIC_CATS.iter().enumerate() {
+            assert_eq!(discover::semantic_cat_index(cat), idx);
+        }
+        for pair in discover::ALL_SEMANTIC_CATS.windows(2) {
+            assert!(
+                pair[0].as_str() < pair[1].as_str(),
+                "{} is not sorted before {}",
+                pair[0].as_str(),
+                pair[1].as_str()
             );
         }
     }
