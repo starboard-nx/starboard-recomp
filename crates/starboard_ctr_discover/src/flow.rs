@@ -203,10 +203,10 @@ fn static_register_before(
 
 /// The return address a call at `pc` set up in `lr`. There is none when an instruction
 /// uses `lr` as an operand or an address between its last write and `pc`: then `lr` holds
-/// data. Kid Icarus: Uprising keeps a string pointer in `lr` (`add lr, pc, #468;
-/// mov r0, lr`) and loops back with `bne`; taken as a call, the string became a block and
-/// its function was left out. A store of `lr` does not count: the same game pushes the
-/// return address it set (`add lr, pc, #12; push {r4, r5, r6, r11, r12, lr}; b ...`).
+/// data (e.g. keeping a string pointer in `lr` via `add lr, pc, #468; mov r0, lr` and
+/// looping back with `bne`; taken as a call, the string became a block and its function
+/// was left out). A store of `lr` does not count (e.g. pushing the return address it set:
+/// `add lr, pc, #12; push {r4, r5, r6, r11, r12, lr}; b ...`).
 fn static_return_address_before(
     img: &CodeImage,
     domain: Option<&[bool]>,
@@ -271,8 +271,8 @@ fn uses_register_as_operand(raw: u32, r: u32) -> bool {
 }
 
 /// The registers an ARM multiply writes: `MUL`/`MLA`/`MLS` write Rd, the long multiplies
-/// and `UMAAL` write RdHi and RdLo. Kid Icarus: Uprising's sort sets its return address
-/// with `add lr, pc, #32` and has a `mul` before its `mov pc, r10` call.
+/// and `UMAAL` write RdHi and RdLo (some sort routines set the return address with
+/// `add lr, pc, #32` and run a `mul` before a `mov pc, r10` call).
 fn multiply_writes_mask(raw: u32) -> Option<u16> {
     if raw >= 0xF000_0000 || (raw & 0x0E00_00F0) != 0x0000_0090 {
         return None;
@@ -287,8 +287,8 @@ fn multiply_writes_mask(raw: u32) -> Option<u16> {
 }
 
 /// A function that starts with `LDR Rt, [LR], #4` reads the word after its call site
-/// and returns past it (the RVCT floating-point compare helpers that SM3DL, A Link
-/// Between Worlds and Luigi's Mansion call with a condition mask after the `BL`).
+/// and returns past it (the RVCT floating-point compare helpers that SM3DL and other
+/// RVCT-compiled 3DS titles call with a condition mask after the `BL`).
 pub(crate) fn inline_argument_callee(img: &CodeImage, target: u32) -> bool {
     img.pc_to_slot(target).map_or(false, |s| {
         let raw = img.words[s];
@@ -1459,8 +1459,8 @@ pub fn add_pc_branch_tables_indexed(
 
 /// Bounded `cmp Rm, #N; addlo/addls pc, pc, Rm, lsl #2`: the word after the `add` is the
 /// default arm, and the N (lo) or N + 1 (ls) words from `pc + 8` are the arms, one
-/// instruction each: a `B` or a whole arm such as `pop {..., pc}` (Super Smash Bros.
-/// for Nintendo 3DS, guest 0x56670C: arm 0 returns, arms 1-8 branch).
+/// instruction each: a `B` or a whole arm such as `pop {..., pc}` (e.g. arm 0 returns
+/// directly while subsequent arms branch).
 fn bounded_add_pc_table(img: &CodeImage, pc: u32, raw: u32) -> Option<Vec<u32>> {
     let cond = raw >> 28;
     if cond != 0x3 && cond != 0x9 {
@@ -2228,7 +2228,7 @@ fn fixed_point_flow(
 /// RVCT's `this`-adjusting thunk, `add`/`sub r0, r0, #imm; mov r0, r0`, has no return: it
 /// falls through into the method it adjusts for. A vtable that holds the method's own
 /// address therefore points at code the walk already reached from the thunk, and the
-/// method still needs an entry of its own (Tomodachi Life calls 0x3E1724 that way).
+/// method still needs an entry of its own.
 fn follows_this_adjust_thunk(img: &CodeImage, ts: usize) -> bool {
     ts >= 2
         && img.words[ts - 1] == 0xE1A0_0000

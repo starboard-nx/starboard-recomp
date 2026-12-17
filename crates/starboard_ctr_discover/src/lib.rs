@@ -217,7 +217,7 @@ mod tests {
     }
 
     /// `add lr, pc, #imm` then a call through `mov pc, Rm` returns to the address the `add`
-    /// names, also with a multiply between the two (Kid Icarus: Uprising's sort).
+    /// names, also with a multiply between the two (seen in RVCT inline-sort sequences).
     #[test]
     fn a_return_address_set_before_a_multiply_is_a_block() {
         let base = 0x0010_0000u32;
@@ -265,8 +265,8 @@ mod tests {
         assert!(!blocks_with(&code).0.contains(&0x0010_0024));
     }
 
-    /// `lr` that the code reads as data is not a return address: Kid Icarus: Uprising walks
-    /// a string whose address it put in `lr` and loops back with `bne`. Taken as a call,
+    /// `lr` that the code reads as data is not a return address: e.g. code that walks a
+    /// string whose address it put in `lr` and loops back with `bne`. Taken as a call,
     /// the string became a block and the function was left out with an open CFG.
     #[test]
     fn lr_read_as_data_is_not_a_return_address() {
@@ -307,8 +307,8 @@ mod tests {
             closed && !starts.contains(&0x0010_0030),
             "the string is a block: {starts:x?}"
         );
-        // A stored lr is still a return address (Kid Icarus pushes the one it sets before
-        // `b`): the branch is a call that returns there.
+        // A stored lr is still a return address (e.g. pushing the one set before `b`):
+        // the branch is a call that returns there.
         code[0x18..0x1C].copy_from_slice(&0xE52D_E004u32.to_le_bytes()); // str lr, [sp, #-4]!
         assert!(function(&code).0.contains(&0x0010_0030));
     }
@@ -553,8 +553,8 @@ mod tests {
         );
     }
 
-    /// A Thumb entry in a relative initializer table (Tomodachi Life's table ends with three)
-    /// starts a Thumb walk: the ARM function that only this Thumb initializer calls is
+    /// A Thumb entry in a relative initializer table (some titles' tables end with Thumb
+    /// entries) starts a Thumb walk: the ARM function that only this Thumb initializer calls is
     /// discovered.
     #[test]
     fn thumb_entries_of_relative_initializer_tables_start_thumb_walks() {
@@ -621,7 +621,7 @@ mod tests {
     }
 
     /// `cmp r1, #9; addlo pc, pc, r1, lsl #2`: every word of the table is an arm, also one
-    /// that is not a `B` (Super Smash Bros. for Nintendo 3DS: arm 0 is `pop {r4-r8, pc}`).
+    /// that is not a `B` (e.g. when arm 0 is an inline return `pop {r4-r8, pc}`).
     #[test]
     fn a_bounded_add_pc_table_names_every_arm() {
         let table = |cmp: u32, add: u32| {
@@ -745,8 +745,8 @@ mod tests {
     }
 
     /// ADRL, an ADR and a second ADD/SUB on the same register, names a function out of one
-    /// immediate's reach: Kid Icarus: Uprising builds two routine addresses so and calls one
-    /// with BLX. The ADR alone, and an ADD to another register, name no function.
+    /// immediate's reach (e.g. building two routine addresses this way and calling one
+    /// with BLX). The ADR alone, and an ADD to another register, name no function.
     #[test]
     fn adrl_to_a_push_lr_prologue_is_a_root() {
         use crate::discover::pc_relative_code_pointers;

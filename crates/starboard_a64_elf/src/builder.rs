@@ -717,10 +717,10 @@ impl A64ObjectBuilder {
             let delta = (tdef.offset as isize) - (fx.offset as isize);
             let data = &mut self.sections[fx.sec_idx].data;
             // A B, B.cond, CBZ/CBNZ or TBZ/TBNZ to the next instruction does what a NOP does,
-            // so it becomes one. Ryujinx 1.3.3's JIT mis-runs some of them: in A Link Between
-            // Worlds (JP) and Mario Kart 7 the `ret` of a short callee with `b.ne <next>` or
-            // `cbnz w12, <next>` returned to a wrong address every run; with them as NOPs both
-            // games run on. A BL keeps its branch (it sets x30), an ADR is not a branch.
+            // so it becomes one. Ryujinx 1.3.3's JIT mis-runs some of them: in titles with
+            // short callees ending in `b.ne <next>` or `cbnz w12, <next>` followed by `ret`,
+            // the branch returned to a wrong address every run; with them as NOPs such
+            // titles run on. A BL keeps its branch (it sets x30), an ADR is not a branch.
             if delta == 4
                 && !matches!(
                     fx.kind,

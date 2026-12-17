@@ -459,7 +459,7 @@ pub fn link_aarch64_et_dyn(
     let (mut text_end_vaddr, _) =
         place_exec_sections(units, &exec_secs, &mut sec_vaddr, text_start_vaddr, None);
     // Branch island: a B or BL whose target is more than 128 MiB away (a plugin
-    // with more than 128 MiB of code: Kid Icarus: Uprising, 3.8 M ARM
+    // with more than 128 MiB of code — e.g. large ARM32 titles with ~3.8M
     // instructions) branches to an entry `B target` in an island between the
     // executable sections nearest the middle of the text. B changes no register,
     // so a BL still returns past its own site and every register the generated

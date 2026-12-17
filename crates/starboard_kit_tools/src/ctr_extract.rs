@@ -486,7 +486,7 @@ fn python_title_case(s: &str) -> String {
 }
 
 /// One UTF-16 SMDH text field up to its first NUL, trimmed; an all-capitals
-/// field ("MARIO KART 7") in title case.
+/// field ("GENERIC RACER 7") in title case.
 fn smdh_text(field: &[u8]) -> String {
     let mut units = Vec::with_capacity(field.len() / 2);
     for pair in field.chunks_exact(2) {
@@ -512,9 +512,9 @@ fn extract_smdh_title(smdh: &[u8]) -> String {
 }
 
 /// The English long title on one line, when it says more than the short one:
-/// some games keep the subtitle only there ("The Legend of Zelda" /
-/// "The Legend of Zelda\nA Link Between Worlds"). A line that starts in lower
-/// case continues the one before ("Super Smash Bros. for Nintendo 3DS"); any
+/// some games keep the subtitle only there ("The Chronicles of Alpha" /
+/// "The Chronicles of Alpha\nEchoes of Beta"). A line that starts in lower
+/// case continues the one before ("Super Sample Title for Handheld"); any
 /// other line is a subtitle after a colon.
 fn smdh_long_title(smdh: &[u8]) -> String {
     let long = smdh_text(&smdh[8 + 0x200 + 0x80..8 + 0x200 + 0x180]);
@@ -1318,14 +1318,14 @@ mod dump_message_tests {
     #[test]
     fn messages_name_the_game_by_its_long_title_when_it_adds_a_subtitle() {
         let cases = [
-            ("The Legend of Zelda", "The Legend of Zelda\nA Link Between Worlds", "The Legend of Zelda: A Link Between Worlds"),
-            ("Super Smash Bros.", "Super Smash Bros.\nfor Nintendo 3DS", "Super Smash Bros. for Nintendo 3DS"),
-            ("Majora's Mask 3D", "The Legend of Zelda\nMajora's Mask 3D", "The Legend of Zelda: Majora's Mask 3D"),
-            ("Kid Icarus: Uprising", "Kid Icarus:\nUprising", "Kid Icarus: Uprising"),
+            ("The Chronicles of Alpha", "The Chronicles of Alpha\nEchoes of Beta", "The Chronicles of Alpha: Echoes of Beta"),
+            ("Super Sample Title", "Super Sample Title\nfor Handheld", "Super Sample Title for Handheld"),
+            ("Shadow Edition", "The Chronicles of Alpha\nShadow Edition", "The Chronicles of Alpha: Shadow Edition"),
+            ("Skyward Quest: Prelude", "Skyward Quest:\nPrelude", "Skyward Quest: Prelude"),
             ("SUPER MARIO 3D LAND", "SUPER MARIO 3D LAND", "Super Mario 3D Land"),
-            ("MARIO KART 7", "", "Mario Kart 7"),
-            ("", "Tomodachi Life", "Tomodachi Life"),
-            ("Luigi's Mansion", "Another Game", "Luigi's Mansion"),
+            ("GENERIC RACER 7", "", "Generic Racer 7"),
+            ("", "Island Simulator", "Island Simulator"),
+            ("Haunted Estate", "Another Game", "Haunted Estate"),
         ];
         for (short, long, want) in cases {
             let icon = smdh(short, long);
@@ -1389,15 +1389,15 @@ mod dump_message_tests {
         assert!(update.contains("not the game itself"), "{update}");
 
         let other_game =
-            verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "USA", Some(0x0004_0000_0007_6400), "Other Game")
+            verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "USA", Some(0x0004_0000_00F0_0001), "Other Game")
                 .unwrap_err();
-        assert!(other_game.starts_with("this dump is 'Other Game' (the release for USA, title 0004000000076400)"), "{other_game}");
+        assert!(other_game.starts_with("this dump is 'Other Game' (the release for USA, title 0004000000F00001)"), "{other_game}");
         assert!(other_game.contains("a different game"), "{other_game}");
         assert!(other_game.contains("supported: Europe, v0"), "{other_game}");
 
         // The same title in a version or region not in the list: not yet supported.
         let other_version =
-            verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_0000_0005_3F00), "Mario")
+            verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_0000_0005_3F00), "Super Mario 3D Land")
                 .unwrap_err();
         assert!(other_version.starts_with("this copy of the game is the release for Europe, title 0004000000053F00, which is not supported yet"), "{other_version}");
 

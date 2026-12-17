@@ -1474,8 +1474,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // Ordinary non-control terminal falling through (CE3b: apply CC2 dead-flag HW NZCV
         // consumption + drop dead HW-only NZCV before falling through to `ft`!).
         let Some(ft) = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).and_then(|e| e.target) else {
-            // No fall-through edge: a BLX to Thumb code (cond 0xF, only a resume edge; Luigi's
-            // Mansion and A Link Between Worlds have them) or code that runs off its function.
+            // No fall-through edge: a BLX to Thumb code (cond 0xF, only a resume edge; mixed
+            // ARM/Thumb titles have them) or code that runs off its function.
             if (raw & 0xFE00_0000) == 0xFA00_0000 {
                 // BLX <imm>: lr = the next instruction (`sub lr, pc, #4`, pc reading this
                 // instruction's address + 8), then a branch to the Thumb target with bit 0 set,

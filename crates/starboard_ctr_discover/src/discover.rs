@@ -77,8 +77,8 @@ pub fn data_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
 /// Runs of at least 8 consecutive words in `.rodata`/`.data` that each hold an offset
 /// relative to their own address, pointing at an ARM instruction in `.text`. RVCT puts the
 /// C++ static initializer table there (`__cpp_initialize__aeabi_` adds each word to its own
-/// address and calls the result), so no word holds a function's address: A Link Between
-/// Worlds' initializers are found only this way. The target must be word-aligned and an
+/// address and calls the result), so no word holds a function's address: some titles'
+/// static initializers are found only this way. The target must be word-aligned and an
 /// unconditional instruction the decoder knows, as for relative tables in `.text`.
 pub fn data_relative_code_pointers(
     code: &[u8],
@@ -122,8 +122,8 @@ pub fn data_relative_code_pointers(
 }
 
 /// The Thumb entries of the same relative tables: odd targets in `.text`, in runs of at
-/// least 8 words that are each an ARM entry (as above) or a Thumb one. Tomodachi Life's
-/// initializer table ends with three Thumb initializers. Thumb code runs in the
+/// least 8 words that are each an ARM entry (as above) or a Thumb one (some titles'
+/// initializer tables end with Thumb initializers). Thumb code runs in the
 /// interpreter, but the ARM functions it calls must be translated, so these start Thumb
 /// walks. The ARM entries stay those of `data_relative_code_pointers` (a Thumb entry still
 /// ends an ARM run there).
@@ -275,21 +275,21 @@ pub fn thumb_interworking_report(
 }
 
 /// ARM functions that Thumb code calls with a `BL`/`BLX` pair whose second half
-/// switches to ARM state. ARM-only discovery never reaches them (A Link Between Worlds
-/// has ten, one of them a thread entry). The walk starts at the report's Thumb entries
+/// switches to ARM state. ARM-only discovery never reaches them (some mixed ARM/Thumb
+/// titles have them, including thread entries). The walk starts at the report's Thumb entries
 /// and follows Thumb branches and Thumb `BL` calls (ARMv6K Thumb: 16-bit instructions
 /// and the BL/BLX pair); it stops at `BX`, `POP {pc}`, a write to the PC, `UDF`, `BKPT`
 /// and anything outside `.text`. A Thumb `LDR Rd, [PC, #imm]` that loads an odd pointer
-/// to a Thumb `PUSH {..., lr}` starts a walk there too (Luigi's Mansion reaches Thumb
-/// functions only through such literals). Only word-aligned targets inside `.text` are
+/// to a Thumb `PUSH {..., lr}` starts a walk there too (some titles reach Thumb functions
+/// only through such literals). Only word-aligned targets inside `.text` are
 /// returned.
 ///
 /// With `arm_code` (true for an address inside ARM code already reached), the walk also
 /// starts at the Thumb function that follows a walked one: a Thumb `PUSH {..., lr}` within
 /// 32 bytes after a walked `POP {pc}` or `BX`, with nothing walked between (a literal pool
 /// or padding may be). RVCT puts the Thumb library functions next to each other, and some
-/// are reached only through pointers computed at run time: Tomodachi Life calls an ARM
-/// stub (0x30294C) only from such a function (0x101636).
+/// are reached only through pointers computed at run time (calling an ARM stub only from
+/// such a Thumb helper).
 pub fn thumb_called_arm_functions(
     code: &[u8],
     segs: &CodeSegments,
@@ -476,11 +476,10 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
             continue;
         }
         // ADR (ADD/SUB rd, pc, #imm): a function whose address is built in a register and
-        // stored, as in a handler table filled at run time (Tomodachi Life, Mario Kart 7). ADR
-        // points at literal data in .text far more often, so only a target that starts with
-        // PUSH {..., lr} counts. ADRL adds a second ADD/SUB rd, rd, #imm for a target out of
-        // one immediate's reach: Kid Icarus: Uprising picks one of two copy routines that way
-        // and calls it with BLX.
+        // stored, as in a handler table filled at run time. ADR points at literal data in
+        // .text far more often, so only a target that starts with PUSH {..., lr} counts.
+        // ADRL adds a second ADD/SUB rd, rd, #imm for a target out of one immediate's reach
+        // (e.g. picking one of two copy routines that way and calling it with BLX).
         if (word & 0xFFFF_0000) == 0xE28F_0000 || (word & 0xFFFF_0000) == 0xE24F_0000 {
             let imm = (word & 0xFF).rotate_right(((word >> 8) & 15) * 2);
             let pc = text_addr.wrapping_add((idx as u32) << 2).wrapping_add(8);

@@ -3989,8 +3989,8 @@ fn translated_blx_to_thumb_at_a_block_end_compiles() {
     let _exclusive = exclusive();
     // push {r4-r11, lr}; blx thumb; pop {r4-r11, pc}; thumb: (Thumb code, not translated)
     // The BLX (cond 0xF) ends its block with only a resume edge. The terminal emitter looked
-    // for a fall-through edge and panicked, which stopped Luigi's Mansion from translating at
-    // all. It now leaves the BLX to the runtime.
+    // for a fall-through edge and panicked, which stopped mixed ARM/Thumb titles from
+    // translating at all. It now leaves the BLX to the runtime.
     let code = [0xE92D_4FF0, 0xFA00_0000, 0xE8BD_8FF0, 0x4770_2001];
     let mut host = vec![0u8; 0x8000];
     let start = [0u32, 0, 0, 0, 0, 0, 0, 0, 0, FUZZ_GUEST, 0, 0, 0, FUZZ_GUEST + 0x7F00, RETURN_PC, 0];

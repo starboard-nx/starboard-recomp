@@ -283,4 +283,172 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn repo_contains_no_private_or_third_party_title_references() {
+        fn fnv1a64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in s.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        }
+
+        // Opaque FNV-1a 64-bit hashes of restricted non-public or unrelated
+        // third-party title identifiers so public CI catches accidental leaks
+        // without embedding those identifiers in source.
+        const FORBIDDEN_TOKEN_HASHES: &[u64] = &[
+            0x0715_4e48_176b_5fff,
+            0x07fb_1a19_175c_197a,
+            0x2357_49b2_b3b7_57fd,
+            0x25c8_940c_26ae_5fa1,
+            0x3584_da06_7aa3_89eb,
+            0x3683_b85f_5920_0f5a,
+            0x4fe0_c268_b1ab_9cb2,
+            0x70bd_346c_ef3c_36f9,
+            0x729c_e5e4_56b1_9270,
+            0x7747_7549_ef92_ba0e,
+            0x7bb3_20e4_5bf5_f63b,
+            0x8167_359c_2c49_17d9,
+            0x8167_489c_2c49_3822,
+            0x8167_4b9c_2c49_3d3b,
+            0x8490_5e83_aad1_ee23,
+            0xb043_190f_371f_b6d0,
+            0xb959_540f_3c64_1a9b,
+            0xc496_6531_4a5f_254b,
+            0xc708_2dfc_d304_e686,
+            0xccb8_81cb_06ce_59c4,
+            0xd22f_e8a2_a31d_33e4,
+            0xd233_e8a2_a321_1cbb,
+            0xe647_f2cb_1529_83e5,
+            0xe731_d55c_dda9_f4b2,
+            0xedbe_d60f_5a30_415d,
+            0xfaa9_dea3_0052_3f3c,
+        ];
+        const FORBIDDEN_BIGRAM_HASHES: &[u64] = &[
+            0x56f8_8c61_d675_87ec,
+            0x5e9f_3da1_23ad_c297,
+            0x74bd_ba6b_64dc_53c1,
+            0x9b29_cdd5_5ce8_a438,
+            0xae73_4664_7c55_fdf6,
+            0xb962_3099_00d0_870a,
+            0xdc7b_32d1_e804_8805,
+            0xeb0e_a94c_42dc_07ab,
+        ];
+
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        assert!(
+            repo_root.join("Cargo.toml").is_file(),
+            "unexpected repo root: {}",
+            repo_root.display()
+        );
+
+        let mut stack = vec![repo_root.clone()];
+        let mut violations = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let entries = fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+            for entry in entries {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == ".git" || name == "target" {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                let rel = path
+                    .strip_prefix(&repo_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+
+                // Tokenise words (splitting underscores, punctuation, and CamelCase boundaries).
+                let mut words: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                let mut prev_lower = false;
+                for ch in text.chars() {
+                    if ch.is_ascii_alphanumeric() {
+                        if prev_lower && ch.is_ascii_uppercase() && !cur.is_empty() {
+                            words.push(std::mem::take(&mut cur));
+                        }
+                        prev_lower = ch.is_ascii_lowercase();
+                        cur.push(ch.to_ascii_lowercase());
+                    } else {
+                        if !cur.is_empty() {
+                            words.push(std::mem::take(&mut cur));
+                        }
+                        prev_lower = false;
+                    }
+                }
+                if !cur.is_empty() {
+                    words.push(cur);
+                }
+                for w in &words {
+                    let trimmed = w.strip_prefix("0x").unwrap_or(w.as_str());
+                    if FORBIDDEN_TOKEN_HASHES.binary_search(&fnv1a64(w)).is_ok()
+                        || (trimmed != w
+                            && FORBIDDEN_TOKEN_HASHES
+                                .binary_search(&fnv1a64(trimmed))
+                                .is_ok())
+                    {
+                        violations.push(format!("{rel}: matched restricted identifier token"));
+                    }
+                }
+                for pair in words.windows(2) {
+                    let bigram = format!("{} {}", pair[0], pair[1]);
+                    if FORBIDDEN_BIGRAM_HASHES
+                        .binary_search(&fnv1a64(&bigram))
+                        .is_ok()
+                    {
+                        violations.push(format!("{rel}: matched restricted identifier phrase"));
+                    }
+                }
+                // Also inspect underscore-stripped hex runs for 16-digit title IDs.
+                let mut hex_run = String::new();
+                for ch in text.chars() {
+                    if ch.is_ascii_hexdigit() {
+                        hex_run.push(ch.to_ascii_lowercase());
+                    } else if ch == '_' {
+                        continue;
+                    } else {
+                        if hex_run.len() == 16
+                            && FORBIDDEN_TOKEN_HASHES
+                                .binary_search(&fnv1a64(&hex_run))
+                                .is_ok()
+                        {
+                            violations.push(format!("{rel}: matched restricted 64-bit title ID"));
+                        }
+                        hex_run.clear();
+                    }
+                }
+                if hex_run.len() == 16
+                    && FORBIDDEN_TOKEN_HASHES
+                        .binary_search(&fnv1a64(&hex_run))
+                        .is_ok()
+                {
+                    violations.push(format!("{rel}: matched restricted 64-bit title ID"));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "restricted third-party or non-public title references detected:\n{}",
+            violations.join("\n")
+        );
+    }
 }

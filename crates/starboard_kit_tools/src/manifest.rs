@@ -152,10 +152,10 @@ fn new_3ds_exclusive(exefs_dir: Option<&Path>) -> bool {
 /// The process's memory layout from the exheader's Old 3DS system mode (bits 4-7 of byte
 /// 0x20E, ARM11 flag0). A title for every 3DS gets it even when byte 0x20D holds a New 3DS
 /// system mode: the runtime reports an Old 3DS (as Azahar does with its New 3DS setting off),
-/// and such a title also has an Old 3DS mode (Luigi's Mansion: New 3DS 1, Old 3DS 0).
-/// A title that runs only on a New 3DS gets its New 3DS mode: 1 (124 MB, memory mode 6).
-/// Xenoblade Chronicles 3D has Old 3DS mode 0 (64 MB) and plans its heap for 124 MB: with
-/// 64 MB its first heap allocation asks for a negative size.
+/// and such a title also has an Old 3DS mode (e.g. New 3DS mode 1 next to Old 3DS mode 0).
+/// A title that runs only on a New 3DS gets its New 3DS mode: 1 (124 MB, memory mode 6),
+/// since a New 3DS-exclusive title can have Old 3DS mode 0 (64 MB) while planning its heap
+/// for 124 MB (with 64 MB its first heap allocation would ask for a negative size).
 fn ctr_memory_layout(exheader: &[u8], new_3ds_only: bool) -> Result<(u64, u64, u64, u64), String> {
     if new_3ds_only {
         match exheader[0x20D] & 0xF {
@@ -538,7 +538,7 @@ mod tests {
     #[test]
     fn a_title_only_for_the_new_3ds_gets_its_new_3ds_memory_mode() {
         let new_prod = Ok((6, 0x07C0_0000, 0x0640_0000, 0x0200_0000));
-        // Xenoblade Chronicles 3D: New 3DS mode 1, Old 3DS mode 0, SMDH flag 0x1000.
+        // New 3DS-exclusive title: New 3DS mode 1, Old 3DS mode 0, SMDH flag 0x1000.
         assert_eq!(ctr_memory_layout(&exheader_with_modes(1, 0x04), true), new_prod);
         // New 3DS mode 0 (legacy): the Old 3DS mode.
         let dev1 = Ok((2, 0x0600_0000, 0x00C0_0000, 0x0140_0000));
@@ -555,7 +555,7 @@ mod tests {
         assert!(!new_3ds_exclusive(Some(&dir)), "no icon file");
         let mut smdh = vec![0u8; 0x36C0];
         smdh[0..4].copy_from_slice(b"SMDH");
-        // Smash Bros., Monster Hunter 4 Ultimate, Luigi's Mansion: flags without bit 12.
+        // Dual-mode / Old 3DS titles: SMDH flags without bit 12.
         smdh[0x2028..0x202C].copy_from_slice(&0x05C5u32.to_le_bytes());
         fs::write(dir.join("icon"), &smdh).unwrap();
         assert!(!new_3ds_exclusive(Some(&dir)));
@@ -573,9 +573,9 @@ mod tests {
         let prod = Ok((0, 0x0400_0000, 0x02C0_0000, 0x0140_0000));
         let dev1 = Ok((2, 0x0600_0000, 0x00C0_0000, 0x0140_0000));
         let dev4 = Ok((5, 0x0200_0000, 0x04C0_0000, 0x0140_0000));
-        // SM3DL and A Link Between Worlds: both modes 0, affinity mask 1.
+        // Standard Old 3DS title (e.g. SM3DL): both modes 0, affinity mask 1.
         assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(0, 0x04)), prod);
-        // Luigi's Mansion: New 3DS mode 1 (124 MB) next to Old 3DS mode 0.
+        // New 3DS-enhanced title: New 3DS mode 1 (124 MB) next to Old 3DS mode 0.
         assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(1, 0x04)), prod);
         // The low bits of flag0 (ideal processor, affinity mask) are not part of the mode.
         assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(0, 0x2F)), dev1);

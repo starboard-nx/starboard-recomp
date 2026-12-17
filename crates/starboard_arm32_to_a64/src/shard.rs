@@ -921,7 +921,7 @@ mod tests {
 
     /// A BLX to Thumb code at a block end, a hint as the code's last word and code that runs
     /// off the end have no fall-through: both emitters leave the rest to the runtime (the C++
-    /// one stopped with an error, so a desktop build of Luigi's Mansion failed).
+    /// one previously stopped with an error on mixed ARM/Thumb titles).
     #[test]
     fn blocks_without_a_fall_through_compile_in_both_emitters() {
         use crate::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
@@ -988,10 +988,10 @@ mod tests {
     }
 
     /// Arbitrary words in a program's code (data, Thumb interworking, coprocessor, system and
-    /// media encodings this translator never met in SM3DL): discovery, IR building and both
-    /// emitters must finish, with an error at most, never a panic. Luigi's Mansion stopped the
-    /// translator this way (a BLX to Thumb code at a block end). The C++ emitter must also
-    /// compile every program. `ARBITRARY_N` programs (300) from `ARBITRARY_SEED` (0).
+    /// media encodings this translator never met in pure-ARM32 SM3DL): discovery, IR building
+    /// and both emitters must finish, with an error at most, never a panic (e.g. a BLX to Thumb
+    /// code at a block end). The C++ emitter must also compile every program. `ARBITRARY_N`
+    /// programs (300) from `ARBITRARY_SEED` (0).
     #[test]
     fn arbitrary_code_never_panics_the_compiler() {
         let seed = std::env::var("ARBITRARY_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
