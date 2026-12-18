@@ -147,6 +147,14 @@ pub const SM3DL_JP_V0_CODE_SHA256: &str =
 pub const SM3DL_US_V3_CODE_SHA256: &str =
     "c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9";
 
+/// SHA-256 of Super Mario 3D Land, Korea (CTR-P-AREK, title 0004000000089D00).
+pub const SM3DL_KR_V0_CODE_SHA256: &str =
+    "820940dc19b86f8d47515973d9f1484c4efc0571a729c294e85b53e5097fda56";
+
+/// SHA-256 of Super Mario 3D Land, Taiwan (CTR-P-AREW, title 0004000000089E00).
+pub const SM3DL_TW_V0_CODE_SHA256: &str =
+    "6207415ee0c6d2dff53d65b39cc2b05318a3b25e62e39639ab2a7243d96357f0";
+
 /// The external-access table and excluded literal ranges to use when no
 /// `starboard-game.json` is given: SM3DL's built-in tables when `code` matches
 /// a known SM3DL `code.bin` SHA-256, and `None` for empty or unrecognized `code`.
@@ -162,8 +170,9 @@ pub fn builtin_title_tables_for_code(
     builtin_title_tables_for_sha256(&starboard_arm32::sha256::sha256_hex(code))
 }
 
-/// The built-in tables for the code.bin with this SHA-256 (hex): Europe v0 and
-/// Japan v0 share one set, North America v3 has its own; None for other code.
+/// The built-in tables for the code.bin with this SHA-256 (hex): Europe and
+/// Japan share one set, North America has its own, and Korea/Taiwan share one
+/// set; None for other code.
 pub fn builtin_title_tables_for_sha256(
     code_sha256_hex: &str,
 ) -> Option<(HashMap<u32, ExternalAccess>, Vec<(u32, u32)>)> {
@@ -172,9 +181,27 @@ pub fn builtin_title_tables_for_sha256(
         Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()))
     } else if is(SM3DL_US_V3_CODE_SHA256) {
         Some((sm3dl_us_v3_external_access(), sm3dl_us_v3_excluded_literal_ranges()))
+    } else if is(SM3DL_KR_V0_CODE_SHA256) || is(SM3DL_TW_V0_CODE_SHA256) {
+        Some((sm3dl_kr_tw_external_access(), sm3dl_kr_tw_excluded_literal_ranges()))
     } else {
         None
     }
+}
+
+/// Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW) native override access table.
+pub fn sm3dl_kr_tw_external_access() -> HashMap<u32, ExternalAccess> {
+    let mut m = HashMap::new();
+    // AeabiF2ulz
+    m.insert(0x003A_0094, ExternalAccess {
+        in_gpr_mask: 0x4001, out_gpr_mask: 0x0003,
+        in_flags: false, out_flags: false, touches_vfp: false,
+    });
+    m
+}
+
+/// Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW) excluded literal ranges.
+pub fn sm3dl_kr_tw_excluded_literal_ranges() -> Vec<(u32, u32)> {
+    Vec::new()
 }
 
 /// Whether built-in SM3DL tables describe the code with this SHA-256 (hex).
@@ -451,6 +478,13 @@ mod tests {
         assert!(us_excluded.contains(&(0x003C_C430, 4)));
         assert!(!us_excluded.contains(&(0x002F_0404, 4)));
         assert_eq!(us_excluded.len(), sm3dl_default_excluded_literal_ranges().len());
+        assert!(builtin_title_tables_apply(SM3DL_KR_V0_CODE_SHA256));
+        assert!(builtin_title_tables_apply(SM3DL_TW_V0_CODE_SHA256));
+        let (kr_ext, kr_excl) = builtin_title_tables_for_sha256(SM3DL_KR_V0_CODE_SHA256).unwrap();
+        let (tw_ext, tw_excl) = builtin_title_tables_for_sha256(SM3DL_TW_V0_CODE_SHA256).unwrap();
+        assert_eq!(kr_ext, tw_ext);
+        assert!(kr_ext.contains_key(&0x003A_0094));
+        assert!(kr_excl.is_empty() && tw_excl.is_empty());
         assert!(!builtin_title_tables_apply(
             "0000000000000000000000000000000000000000000000000000000000000000"
         ));
