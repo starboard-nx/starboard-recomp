@@ -14,11 +14,11 @@
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
-#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 static WINDOWS_VT_ENABLED: AtomicBool = AtomicBool::new(false);
+static LIVE_PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Enables ANSI truecolor escape sequences and UTF-8 output on classic Windows
 /// console windows (`conhost.exe`) when launched by double-click or drag-and-drop.
@@ -384,6 +384,7 @@ impl Theme {
     /// Draws an in-place progress line on interactive terminals, or prints a normal step line otherwise.
     pub fn print_step_progress(&self, step: usize, total: usize, text: &str, pct: u8) {
         if self.supports_live_progress() {
+            LIVE_PROGRESS_ACTIVE.store(true, Ordering::Relaxed);
             print!("\r\x1b[2K{}", self.format_step_progress(step, total, text, pct));
             let _ = io::stdout().flush();
         } else {
@@ -393,6 +394,7 @@ impl Theme {
 
     /// Replaces the current progress line with a completed checkmark + timing on interactive TTYs.
     pub fn print_step_done(&self, step: usize, total: usize, text: &str, elapsed_secs: f64) {
+        LIVE_PROGRESS_ACTIVE.store(false, Ordering::Relaxed);
         if self.supports_live_progress() {
             println!("\r\x1b[2K{}", self.format_step_done(step, total, text, elapsed_secs));
         } else {
@@ -487,6 +489,10 @@ impl Theme {
     }
 
     pub fn eprint_err(&self, prefix: &str, text: &str) {
+        if LIVE_PROGRESS_ACTIVE.swap(false, Ordering::Relaxed) {
+            println!();
+            let _ = io::stdout().flush();
+        }
         eprintln!("{}", self.format_err(prefix, text));
     }
 }
