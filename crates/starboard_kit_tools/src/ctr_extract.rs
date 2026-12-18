@@ -683,9 +683,26 @@ fn verify_supported(
 ) -> Result<String, String> {
     if let Some(v) = supported
         .iter()
-        .find(|v| v.code_sha256 == code_hash && v.exheader_sha256 == exheader_hash)
+        .find(|v| v.code_sha256.eq_ignore_ascii_case(code_hash) && v.exheader_sha256.eq_ignore_ascii_case(exheader_hash))
     {
         return Ok(v.name.clone());
+    }
+    // Cartridge (.3ds) vs eShop / converted (.cia) dumps of the exact same
+    // build can differ in ExHeader metadata (e.g. SDApplication flag or
+    // AccessDesc signature) while sharing a bit-identical decompressed code.bin
+    // and game title ID. Accept when both code_sha256 and the declared game
+    // program ID match; the player's own exheader.bin hash is still recorded in
+    // their local process manifest.
+    if let Some(id) = program_id {
+        if non_game_title_kind(id).is_none() {
+            let hex = format!("{id:016X}");
+            if let Some(v) = supported.iter().find(|v| {
+                v.code_sha256.eq_ignore_ascii_case(code_hash)
+                    && v.name.to_ascii_uppercase().contains(&hex)
+            }) {
+                return Ok(v.name.clone());
+            }
+        }
     }
     let sup_names: Vec<&str> = supported.iter().map(|v| v.name.as_str()).collect();
     if let Some(id) = program_id {
@@ -715,7 +732,7 @@ fn verify_supported(
     }
     let title_id = program_id.map(|id| format!(", title {id:016X}")).unwrap_or_default();
     Err(format!(
-        "this copy of the game is {which}{title_id}, which is not supported yet (code.bin sha256 {code_hash});\nsupported: {}",
+        "this copy of the game is {which}{title_id}, which is not supported yet (code.bin sha256 {code_hash}, exheader.bin sha256 {exheader_hash});\nsupported: {}",
         sup_names.join("; ")
     ))
 }
@@ -906,17 +923,18 @@ fn try_reuse_extraction(
     if s_fp != fp {
         return None;
     }
+    let exheader_bytes = fs::read(out.join("exheader.bin")).ok()?;
+    if sha256_hex(&exheader_bytes) != s_exh {
+        return None;
+    }
+    let program_id = program_id_from_exheader(&exheader_bytes);
     let name = match supported {
-        Some(list) => verify_supported(list, s_code, s_exh, "", None, "").ok()?,
+        Some(list) => verify_supported(list, s_code, s_exh, "", program_id, "").ok()?,
         None => "any-title".to_string(),
     };
     let code_bytes = fs::read(out.join("code.bin")).ok()?;
     let code_hash = sha256_hex(&code_bytes);
     if code_hash != s_code {
-        return None;
-    }
-    let exheader_bytes = fs::read(out.join("exheader.bin")).ok()?;
-    if sha256_hex(&exheader_bytes) != s_exh {
         return None;
     }
     let title = fs::read_to_string(out.join("title.txt")).ok()?;
@@ -1382,6 +1400,38 @@ mod dump_message_tests {
         let list = supported();
         let ok = verify_supported(&list, &"aa".repeat(32), &"bb".repeat(32), "Europe", None, "");
         assert_eq!(ok.unwrap(), list[0].name);
+
+        // Container-agnostic match: .3ds vs .cia ExHeader differences (SDApplication /
+        // AccessDesc) still pass when code.bin SHA-256 and game title ID match.
+        let cia_variant = verify_supported(
+            &list,
+            &"aa".repeat(32),
+            &"ee".repeat(32),
+            "Europe",
+            Some(0x0004_0000_0005_3F00),
+            "",
+        );
+        assert_eq!(cia_variant.unwrap(), list[0].name);
+
+        // Same code_sha256 with a mismatched or non-game title ID must still fail.
+        assert!(verify_supported(
+            &list,
+            &"aa".repeat(32),
+            &"ee".repeat(32),
+            "Europe",
+            Some(0x0004_000E_0005_3F00),
+            "",
+        )
+        .is_err());
+        assert!(verify_supported(
+            &list,
+            &"aa".repeat(32),
+            &"ee".repeat(32),
+            "Europe",
+            Some(0x0004_0000_00F0_0001),
+            "",
+        )
+        .is_err());
 
         let update = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_000E_0005_3F00), "")
             .unwrap_err();
