@@ -155,6 +155,10 @@ pub const SM3DL_KR_V0_CODE_SHA256: &str =
 pub const SM3DL_TW_V0_CODE_SHA256: &str =
     "6207415ee0c6d2dff53d65b39cc2b05318a3b25e62e39639ab2a7243d96357f0";
 
+/// SHA-256 of Super Mario 3D Land, China (CTR-N-JREC, title 0004000000089F00).
+pub const SM3DL_CN_CODE_SHA256: &str =
+    "11ca2f6fa7e8b9553737830899787e7236f4fdbf8b96ed03c99fbe6a8939b37d";
+
 /// The external-access table and excluded literal ranges to use when no
 /// `starboard-game.json` is given: SM3DL's built-in tables when `code` matches
 /// a known SM3DL `code.bin` SHA-256, and `None` for empty or unrecognized `code`.
@@ -171,7 +175,7 @@ pub fn builtin_title_tables_for_code(
 }
 
 /// The built-in tables for the code.bin with this SHA-256 (hex): Europe and
-/// Japan share one set, North America has its own, and Korea/Taiwan share one
+/// Japan share one set, North America has its own, and Korea/Taiwan/China share one
 /// set; None for other code.
 pub fn builtin_title_tables_for_sha256(
     code_sha256_hex: &str,
@@ -181,14 +185,16 @@ pub fn builtin_title_tables_for_sha256(
         Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()))
     } else if is(SM3DL_US_V3_CODE_SHA256) {
         Some((sm3dl_us_v3_external_access(), sm3dl_us_v3_excluded_literal_ranges()))
-    } else if is(SM3DL_KR_V0_CODE_SHA256) || is(SM3DL_TW_V0_CODE_SHA256) {
+    } else if is(SM3DL_KR_V0_CODE_SHA256) || is(SM3DL_TW_V0_CODE_SHA256)
+        || is(SM3DL_CN_CODE_SHA256)
+    {
         Some((sm3dl_kr_tw_external_access(), sm3dl_kr_tw_excluded_literal_ranges()))
     } else {
         None
     }
 }
 
-/// Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW) native override access table.
+/// Korea (CTR-P-AREK), Taiwan (CTR-P-AREW) and China (CTR-N-JREC) native override access table.
 pub fn sm3dl_kr_tw_external_access() -> HashMap<u32, ExternalAccess> {
     let mut m = HashMap::new();
     // AeabiF2ulz
@@ -199,7 +205,7 @@ pub fn sm3dl_kr_tw_external_access() -> HashMap<u32, ExternalAccess> {
     m
 }
 
-/// Korea (CTR-P-AREK) and Taiwan (CTR-P-AREW) excluded literal ranges.
+/// Korea (CTR-P-AREK), Taiwan (CTR-P-AREW) and China (CTR-N-JREC) excluded literal ranges.
 pub fn sm3dl_kr_tw_excluded_literal_ranges() -> Vec<(u32, u32)> {
     Vec::new()
 }
@@ -482,6 +488,9 @@ mod tests {
         assert!(builtin_title_tables_apply(SM3DL_TW_V0_CODE_SHA256));
         let (kr_ext, kr_excl) = builtin_title_tables_for_sha256(SM3DL_KR_V0_CODE_SHA256).unwrap();
         let (tw_ext, tw_excl) = builtin_title_tables_for_sha256(SM3DL_TW_V0_CODE_SHA256).unwrap();
+        let (cn_ext, cn_excl) = builtin_title_tables_for_sha256(SM3DL_CN_CODE_SHA256).unwrap();
+        assert_eq!(kr_ext, cn_ext);
+        assert_eq!(kr_excl, cn_excl);
         assert_eq!(kr_ext, tw_ext);
         assert!(kr_ext.contains_key(&0x003A_0094));
         assert!(kr_excl.is_empty() && tw_excl.is_empty());
