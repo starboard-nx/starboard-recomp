@@ -124,7 +124,80 @@ fn parse_excluded_literal_ranges(
     Ok(ranges)
 }
 
+/// Whether `value` is a SHA-256 as the manifests write it: exactly 64 hex digits.
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The title ID a supported release's name carries ("..., title
+/// 0004000000053F00)"): a run of exactly 16 hex digits, upper-cased. Dump
+/// verification falls back to it when only the ExHeader differs, so a name
+/// without one loses that match.
+pub fn title_id_in_version_name(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !bytes[start].is_ascii_hexdigit() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        let bounded = (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+            && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric());
+        if end - start == 16 && bounded {
+            return Some(name[start..end].to_ascii_uppercase());
+        }
+        start = end;
+    }
+    None
+}
+
+/// What is wrong with one supported release's identity fields, as messages
+/// naming the release; empty when it is well formed. A hash that is not 64 hex
+/// digits can never equal a dump's, so the entry silently stops matching.
+pub fn supported_version_problems(
+    name: &str,
+    code_sha256: &str,
+    exheader_sha256: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (field, value) in [("code_sha256", code_sha256), ("exheader_sha256", exheader_sha256)] {
+        if !is_sha256_hex(value) {
+            problems.push(format!(
+                "'{name}': {field} is not a SHA-256 (64 hex digits, found {} characters)",
+                value.chars().count()
+            ));
+        }
+    }
+    if title_id_in_version_name(name).is_none() {
+        problems.push(format!("'{name}': the name carries no 16-digit title ID"));
+    }
+    problems
+}
+
 impl StarboardGameConfig {
+    /// Every malformed identity field among the supported releases, and every
+    /// release listed twice; empty for a well-formed manifest. Parsing accepts
+    /// such a manifest (a release build must still run), so release checks and
+    /// tests call this.
+    pub fn supported_version_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (idx, v) in self.supported_versions.iter().enumerate() {
+            problems.extend(supported_version_problems(&v.name, &v.code_sha256, &v.exheader_sha256));
+            let repeated = self.supported_versions[..idx].iter().any(|earlier| {
+                earlier.code_sha256.eq_ignore_ascii_case(&v.code_sha256)
+                    && earlier.exheader_sha256.eq_ignore_ascii_case(&v.exheader_sha256)
+            });
+            if repeated {
+                problems.push(format!("'{}': listed twice (same code and ExHeader hashes)", v.name));
+            }
+        }
+        problems
+    }
+
     /// The external-access table and excluded literal ranges for the code.bin
     /// with this SHA-256 (hex): a supported release's own tables where its
     /// entry has them, otherwise the top-level ones.
@@ -333,7 +406,11 @@ pub fn parse_game_config_str(text: &str, label: &str) -> Result<StarboardGameCon
 /// Load a `starboard-game.json` file from disk.
 pub fn load_game_config(path: &Path) -> Result<StarboardGameConfig, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    parse_game_config_str(&text, &path.display().to_string())
+    let cfg = parse_game_config_str(&text, &path.display().to_string())?;
+    for problem in cfg.supported_version_problems() {
+        eprintln!("warning: {}: {problem}", path.display());
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -476,5 +553,53 @@ mod tests {
         )
         .unwrap_err()
         .contains("supported_versions[2].excluded_literal_ranges"));
+    }
+
+    #[test]
+    fn malformed_release_identity_fields_are_reported() {
+        assert!(is_sha256_hex(&"aB".repeat(32)));
+        assert!(!is_sha256_hex(&"ab".repeat(32)[1..]), "63 digits");
+        assert!(!is_sha256_hex(&format!("{}g", &"ab".repeat(32)[1..])), "not hex");
+        assert!(!is_sha256_hex(""));
+
+        assert_eq!(
+            title_id_in_version_name("China (CTR-N-JREC, title 0004000000089f00)").as_deref(),
+            Some("0004000000089F00")
+        );
+        assert_eq!(title_id_in_version_name("0004000000053F00").as_deref(), Some("0004000000053F00"));
+        // Neither a 15- or 17-digit run nor part of a longer word is a title ID.
+        assert_eq!(title_id_in_version_name("title 000400000005300"), None);
+        assert_eq!(title_id_in_version_name("title 00040000000530000"), None);
+        assert_eq!(title_id_in_version_name("x0004000000053F00"), None);
+        assert_eq!(title_id_in_version_name("Europe, v0 (CTR-P-AREP)"), None);
+
+        let good = "ab".repeat(32);
+        // One digit dropped from an ExHeader hash: the entry would never match strictly.
+        let short = &good[1..];
+        let text = format!(
+            r#"{{ "slug": "demo", "supported_versions": [
+                {{"name": "Europe (title 0004000000053F00)", "code_sha256": "{good}", "exheader_sha256": "{good}"}},
+                {{"name": "China (title 0004000000089F00)", "code_sha256": "{good}", "exheader_sha256": "{short}"}},
+                {{"name": "Unnamed", "code_sha256": "{good}", "exheader_sha256": "{good}"}}
+            ] }}"#
+        );
+        let cfg = parse_game_config_str(&text, "test").expect("a malformed hash still parses");
+        let problems = cfg.supported_version_problems();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].contains("'China (title 0004000000089F00)': exheader_sha256"), "{problems:?}");
+        assert!(problems[0].contains("found 63 characters"), "{problems:?}");
+        assert!(problems[1].contains("'Unnamed': the name carries no 16-digit title ID"), "{problems:?}");
+        assert!(problems[2].contains("'Unnamed': listed twice"), "{problems:?}");
+
+        let clean = parse_game_config_str(
+            &format!(
+                r#"{{ "slug": "demo", "supported_versions": [
+                    {{"name": "Europe (title 0004000000053F00)", "code_sha256": "{good}", "exheader_sha256": "{good}"}}
+                ] }}"#
+            ),
+            "test",
+        )
+        .unwrap();
+        assert!(clean.supported_version_problems().is_empty());
     }
 }

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use starboard_arm32::sha256::{sha256_hex, Sha256};
+use starboard_arm32_to_a64::game_config::supported_version_problems;
 
 use crate::jpeg::{encode_rgb_jpeg, resize_rgb_lanczos3};
 
@@ -506,18 +507,45 @@ fn smdh_text(field: &[u8]) -> String {
     }
 }
 
-/// The English short title (SMDH title 1), as title.txt holds it.
-fn extract_smdh_title(smdh: &[u8]) -> String {
-    smdh_text(&smdh[8 + 0x200..8 + 0x200 + 0x80])
+/// SMDH application titles: 16 entries of 0x200 bytes from offset 8 (a 0x80
+/// short title, a 0x100 long title, a 0x80 publisher), in the order Japanese,
+/// English, French, German, Italian, Spanish, Simplified Chinese, Korean,
+/// Dutch, Portuguese, Russian, Traditional Chinese.
+const SMDH_TITLES_OFFSET: usize = 8;
+const SMDH_TITLE_ENTRY_SIZE: usize = 0x200;
+const SMDH_TITLE_ENTRIES: usize = 16;
+const SMDH_ENGLISH_TITLE: usize = 1;
+
+/// The title entry to name the dump by: English when it has a short title,
+/// otherwise the first entry that has one, so a release that fills only its
+/// own language (or leaves English blank) still gets a name. English when no
+/// entry has a short title.
+fn smdh_title_entry(smdh: &[u8]) -> usize {
+    let has_short = |entry: usize| {
+        let start = SMDH_TITLES_OFFSET + entry * SMDH_TITLE_ENTRY_SIZE;
+        smdh.get(start..start + 0x80).is_some_and(|field| !smdh_text(field).is_empty())
+    };
+    if has_short(SMDH_ENGLISH_TITLE) {
+        return SMDH_ENGLISH_TITLE;
+    }
+    (0..SMDH_TITLE_ENTRIES).find(|&entry| has_short(entry)).unwrap_or(SMDH_ENGLISH_TITLE)
 }
 
-/// The English long title on one line, when it says more than the short one:
+/// The short title (English, or the entry `smdh_title_entry` picks), as
+/// title.txt holds it.
+fn extract_smdh_title(smdh: &[u8]) -> String {
+    let start = SMDH_TITLES_OFFSET + smdh_title_entry(smdh) * SMDH_TITLE_ENTRY_SIZE;
+    smdh_text(&smdh[start..start + 0x80])
+}
+
+/// The long title of the same entry on one line, when it says more than the short one:
 /// some games keep the subtitle only there ("The Chronicles of Alpha" /
 /// "The Chronicles of Alpha\nEchoes of Beta"). A line that starts in lower
 /// case continues the one before ("Super Sample Title for Handheld"); any
 /// other line is a subtitle after a colon.
 fn smdh_long_title(smdh: &[u8]) -> String {
-    let long = smdh_text(&smdh[8 + 0x200 + 0x80..8 + 0x200 + 0x180]);
+    let start = SMDH_TITLES_OFFSET + smdh_title_entry(smdh) * SMDH_TITLE_ENTRY_SIZE + 0x80;
+    let long = smdh.get(start..start + 0x100).map(smdh_text).unwrap_or_default();
     let mut out = String::with_capacity(long.len() + 4);
     for line in long.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if !out.is_empty() {
@@ -529,8 +557,8 @@ fn smdh_long_title(smdh: &[u8]) -> String {
     out
 }
 
-/// The dump's title from its SMDH for messages (the long English title when it
-/// adds to the short one), or empty when the SMDH is too short to hold one.
+/// The dump's title from its SMDH for messages (the long title when it adds to
+/// the short one), or empty when the SMDH is too short to hold one.
 fn dump_title_from_smdh(smdh: &[u8]) -> String {
     if smdh.len() < 8 + 0x200 + 0x80 || &smdh[0..4] != b"SMDH" {
         return String::new();
@@ -650,7 +678,13 @@ pub fn parse_supported_versions_str(
 /// Minimal zero-dep parser for `kit/supported.json`.
 pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    parse_supported_versions_str(&text, &path.display().to_string())
+    let versions = parse_supported_versions_str(&text, &path.display().to_string())?;
+    for v in &versions {
+        for problem in supported_version_problems(&v.name, &v.code_sha256, &v.exheader_sha256) {
+            eprintln!("warning: {}: {problem}", path.display());
+        }
+    }
+    Ok(versions)
 }
 
 /// The program ID in an ExHeader (start of its access control info, 0x200);
@@ -671,6 +705,12 @@ pub fn non_game_title_kind(program_id: u64) -> Option<&'static str> {
         0x0004_0001 => Some("a Download Play child"),
         _ => Some("not a game application"),
     }
+}
+
+/// Whether a supported release's name carries this title ID (16 upper-case hex
+/// digits), however the manifest cased it.
+fn name_has_title_id(name: &str, title_id_hex: &str) -> bool {
+    name.to_ascii_uppercase().contains(title_id_hex)
 }
 
 fn verify_supported(
@@ -697,8 +737,7 @@ fn verify_supported(
         if non_game_title_kind(id).is_none() {
             let hex = format!("{id:016X}");
             if let Some(v) = supported.iter().find(|v| {
-                v.code_sha256.eq_ignore_ascii_case(code_hash)
-                    && v.name.to_ascii_uppercase().contains(&hex)
+                v.code_sha256.eq_ignore_ascii_case(code_hash) && name_has_title_id(&v.name, &hex)
             }) {
                 return Ok(v.name.clone());
             }
@@ -722,7 +761,7 @@ fn verify_supported(
     if let Some(id) = program_id {
         // A title ID that no supported release has: another game, not another version of this one.
         let hex = format!("{id:016X}");
-        if !supported.iter().any(|v| v.name.contains(&hex)) {
+        if !supported.iter().any(|v| name_has_title_id(&v.name, &hex)) {
             let named = if title.is_empty() { String::new() } else { format!("'{title}' ") };
             return Err(format!(
                 "this dump is {named}({which}, title {hex}), a different game from the one this port runs;\nsupported: {}",
@@ -1367,6 +1406,80 @@ mod dump_message_tests {
         code[n - 4..].copy_from_slice(&0x10u32.to_le_bytes());
         assert_eq!(decompress_exefs_code(&code).unwrap_err(), CODE_FOOTER_NOT_VALID);
         assert!(CODE_FOOTER_NOT_VALID.contains("seeddb.bin"));
+    }
+
+    /// An SMDH whose only short titles are in the given entries.
+    fn smdh_with_entries(entries: &[(usize, &str)]) -> Vec<u8> {
+        let mut icon = vec![0u8; 0x36C0];
+        icon[0..4].copy_from_slice(b"SMDH");
+        for &(entry, text) in entries {
+            let base = 8 + entry * 0x200;
+            for (i, u) in text.encode_utf16().enumerate() {
+                icon[base + i * 2..base + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        icon
+    }
+
+    #[test]
+    fn a_dump_with_no_english_title_is_named_by_another_entry() {
+        // Simplified Chinese (6), Korean (7) or Traditional Chinese (11) only.
+        for (entry, text) in [
+            (6usize, "\u{8D85}\u{7EA7}\u{9A6C}\u{529B}\u{6B27} 3D\u{4E50}\u{56ED}"),
+            (7, "\u{C288}\u{D37C} \u{B9C8}\u{B9AC}\u{C624} 3D\u{B79C}\u{B4DC}"),
+            (11, "\u{8D85}\u{7D1A}\u{746A}\u{5229}\u{6B50} 3D\u{6A02}\u{5712}"),
+        ] {
+            let icon = smdh_with_entries(&[(entry, text)]);
+            assert_eq!(smdh_title_entry(&icon), entry);
+            assert_eq!(extract_smdh_title(&icon), text);
+            assert_eq!(dump_title_from_smdh(&icon), text);
+        }
+        // English wins whenever it is there; otherwise the first filled entry.
+        let both = smdh_with_entries(&[(0, "Nihongo"), (1, "English"), (7, "Hangul")]);
+        assert_eq!(extract_smdh_title(&both), "English");
+        let no_english = smdh_with_entries(&[(0, "Nihongo"), (7, "Hangul")]);
+        assert_eq!(extract_smdh_title(&no_english), "Nihongo");
+        // No title anywhere: empty, as before.
+        assert_eq!(extract_smdh_title(&smdh_with_entries(&[])), "");
+        // An SMDH cut off before the entry that has the title reads as untitled.
+        let cut = &smdh_with_entries(&[(7, "Hangul")])[..8 + 0x200 + 0x180];
+        assert_eq!(dump_title_from_smdh(cut), "");
+    }
+
+    #[test]
+    fn region_names_follow_the_smdh_region_lockout_bits() {
+        let with_flags = |flags: u32| {
+            let mut icon = smdh_with_entries(&[]);
+            icon[0x2018..0x201C].copy_from_slice(&flags.to_le_bytes());
+            release_regions_from_smdh(&icon)
+        };
+        assert_eq!(with_flags(0x01), "Japan");
+        assert_eq!(with_flags(0x02), "North America");
+        assert_eq!(with_flags(0x0C), "Europe, Australia");
+        assert_eq!(with_flags(0x10), "China");
+        assert_eq!(with_flags(0x20), "Korea");
+        assert_eq!(with_flags(0x40), "Taiwan");
+        assert_eq!(with_flags(0x7FFF_FFFF), "region free");
+        assert_eq!(with_flags(0), "");
+    }
+
+    #[test]
+    fn a_title_id_matches_however_the_manifest_cases_it() {
+        let list = vec![SupportedVersion {
+            name: "China (CTR-N-JREC, title 0004000000089f00)".into(),
+            code_sha256: "aa".repeat(32),
+            // One digit short, as a manifest typo leaves it: never a strict match.
+            exheader_sha256: "bb".repeat(32)[1..].to_string(),
+        }];
+        let id = Some(0x0004_0000_0008_9F00);
+        // The same code and title ID still pass (the container-agnostic match).
+        assert_eq!(
+            verify_supported(&list, &"aa".repeat(32), &"bb".repeat(32), "China", id, "").unwrap(),
+            list[0].name
+        );
+        // Another build of that title is "not supported yet", not "a different game".
+        let other = verify_supported(&list, &"cc".repeat(32), &"bb".repeat(32), "China", id, "").unwrap_err();
+        assert!(other.contains("the release for China, title 0004000000089F00, which is not supported yet"), "{other}");
     }
 
     fn supported() -> Vec<SupportedVersion> {

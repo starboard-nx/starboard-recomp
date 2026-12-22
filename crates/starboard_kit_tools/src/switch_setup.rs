@@ -1241,6 +1241,20 @@ mod tests {
         assert_eq!(default_out_sd_root(cwd, None, true), cwd.join("sd"));
     }
 
+    /// Whatever title's manifest this build embeds (SM3DL or another port):
+    /// its supported releases are well formed, so each can match a dump.
+    #[cfg(has_embedded_game_config)]
+    #[test]
+    fn embedded_game_config_supported_versions_are_well_formed() {
+        let cfg = resolve_game_config(None).expect("resolve embedded starboard-game.json");
+        assert!(!cfg.supported_versions.is_empty(), "{}: no supported_versions", cfg.slug);
+        let problems = cfg.supported_version_problems();
+        assert!(problems.is_empty(), "{}: {problems:#?}", cfg.slug);
+        assert_eq!(cfg.sd_dir, format!("switch/{}", cfg.slug));
+        assert_eq!(cfg.nro_name, format!("{}.nro", cfg.slug));
+        assert_eq!(cfg.plugin_name, format!("{}_title_aot.so", cfg.slug));
+    }
+
     #[cfg(has_embedded_game_config)]
     #[test]
     fn embedded_sm3dl_game_config_matches_builtin_aot_tables() {
@@ -1248,7 +1262,20 @@ mod tests {
             sm3dl_default_excluded_literal_ranges, sm3dl_default_external_access,
         };
         let cfg = resolve_game_config(None).expect("resolve embedded starboard-game.json");
-        assert_eq!(cfg.slug, "sm3dl");
+        if cfg.slug != "sm3dl" {
+            // Another title's build: the built-in tables name SM3DL addresses only,
+            // and none of its releases may pick them up.
+            for version in &cfg.supported_versions {
+                assert!(
+                    starboard_arm32_to_a64::abi::builtin_title_tables_for_sha256(&version.code_sha256)
+                        .is_none(),
+                    "{}: {} matches a built-in SM3DL table",
+                    cfg.slug,
+                    version.name
+                );
+            }
+            return;
+        }
         assert_eq!(cfg.sd_dir, "switch/sm3dl");
         assert_eq!(cfg.nro_name, "sm3dl.nro");
         assert_eq!(cfg.plugin_name, "sm3dl_title_aot.so");

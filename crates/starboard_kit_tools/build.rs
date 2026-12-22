@@ -29,6 +29,18 @@ fn main() {
                 cfg_path.display()
             )
         });
+        // A hash that is not 64 hex digits can never match a dump. Say so at
+        // build time (a warning: the build still has to succeed so the other
+        // releases keep working); the embedded-config tests fail on it.
+        for (field, value) in manifest_hashes(&String::from_utf8_lossy(&data)) {
+            if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                println!(
+                    "cargo:warning={}: {field} \"{value}\" is not a SHA-256 (64 hex digits, found {})",
+                    cfg_path.display(),
+                    value.chars().count()
+                );
+            }
+        }
         fs::write(out_dir.join("embedded_game_config.json"), data)
             .expect("write OUT_DIR/embedded_game_config.json");
         println!("cargo:rustc-cfg=has_embedded_game_config");
@@ -59,4 +71,25 @@ fn main() {
             .expect("write OUT_DIR/default.shader.glsl");
         println!("cargo:rustc-cfg=has_embedded_default_shader");
     }
+}
+
+/// Every `"code_sha256"` / `"exheader_sha256"` string value in a manifest's
+/// text, in order, with its field name.
+fn manifest_hashes(text: &str) -> Vec<(&'static str, String)> {
+    let mut found = Vec::new();
+    for field in ["code_sha256", "exheader_sha256"] {
+        let key = format!("\"{field}\"");
+        let mut rest = text;
+        while let Some(pos) = rest.find(&key) {
+            rest = &rest[pos + key.len()..];
+            let after_colon = match rest.trim_start().strip_prefix(':') {
+                Some(v) => v.trim_start(),
+                None => continue,
+            };
+            if let Some(value) = after_colon.strip_prefix('"').and_then(|v| v.split('"').next()) {
+                found.push((field, value.to_string()));
+            }
+        }
+    }
+    found
 }
