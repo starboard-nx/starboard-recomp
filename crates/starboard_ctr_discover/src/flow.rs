@@ -1823,12 +1823,18 @@ fn literal_targets_fast(
                 continue;
             }
             let lo = s;
-            let mut has_nz = false;
             while s < run_hi && !reachable[s] {
-                has_nz |= emb.ascii_nz[s];
                 s += 1;
             }
-            let hi = s; // exclusive
+            // Genuine 4-byte-aligned C string literals in literal pools end
+            // with NUL padding through the last byte of the final word. Trim
+            // trailing non-NUL-terminated words (e.g. ARM32 `b<cc> +0` like
+            // 0x2A000000 = "\x00\x00\x00*") so adjacent code is not poisoned.
+            let mut hi = s;
+            while hi > lo && img.bytes[hi * 4 - 1] != 0 {
+                hi -= 1;
+            }
+            let has_nz = (lo..hi).any(|idx| emb.ascii_nz[idx]);
             if has_nz && hi - lo >= 2 {
                 let data = &img.bytes[lo * 4..hi * 4];
                 let zeros = data.iter().filter(|&&b| b == 0).count();
@@ -1987,12 +1993,14 @@ pub fn build_literal_sources(
                 continue;
             }
             let lo = s;
-            let mut has_nz = false;
             while s < run_hi && !reachable[s] {
-                has_nz |= emb.ascii_nz[s];
                 s += 1;
             }
-            let hi = s;
+            let mut hi = s;
+            while hi > lo && img.bytes[hi * 4 - 1] != 0 {
+                hi -= 1;
+            }
+            let has_nz = (lo..hi).any(|idx| emb.ascii_nz[idx]);
             if has_nz && hi - lo >= 2 {
                 let data = &img.bytes[lo * 4..hi * 4];
                 let zeros = data.iter().filter(|&&b| b == 0).count();

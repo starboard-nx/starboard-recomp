@@ -1181,4 +1181,41 @@ mod tests {
         assert!(main_fn.closed_static_cfg);
         assert!(patched.blocks.iter().all(|b| b.pc < 0x0010_1000 || b.pc >= 0x0010_3000));
     }
+
+    #[test]
+    fn ascii_run_trims_trailing_non_nul_arm_branch_words() {
+        // An unreachable vtable callback containing `vsublo.f32 s0, s2, s1`
+        // (0x3E310A60 = "`\n1>") immediately followed by `bhs +0` (0x2A000000
+        // = "\x00\x00\x00*") must NOT be poisoned as an embedded ASCII literal
+        // before Phase 1 vtable discovery walks it. Meanwhile a genuine
+        // NUL-terminated string ("HelloWorld\0\0") right before an unreachable
+        // `bhs +0` still marks the string words without poisoning the branch.
+        let ex = make_exheader(0x0010_0000, 0x60, 0x0010_1000, 0x10);
+        let mut code = vec![0u8; 0x2000];
+        let put = |buf: &mut [u8], va: u32, w: u32| {
+            let off = (va - 0x0010_0000) as usize;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000: entry returns immediately.
+        put(&mut code, 0x0010_0000, 0xE12F_FF1E); // bx lr
+        // 0x100010: vtable callback (unreachable during Phase 0)
+        put(&mut code, 0x0010_0010, 0xEEB4_0A41); // vcmp.f32 s0, s2
+        put(&mut code, 0x0010_0014, 0xEEF1_FA10); // vmrs APSR_nzcv, FPSCR
+        put(&mut code, 0x0010_0018, 0x3E31_0A60); // vsublo.f32 s0, s2, s1 (bytes "`\n1>")
+        put(&mut code, 0x0010_001C, 0x2A00_0000); // bhs 0x100024 (bytes "\x00\x00\x00*")
+        put(&mut code, 0x0010_0020, 0xE3A0_0001); // mov r0, #1
+        put(&mut code, 0x0010_0024, 0xE12F_FF1E); // bx lr
+        // 0x100030: genuine NUL-terminated string ("HelloWorld\0\0") followed by `bhs +0`
+        code[0x30..0x3C].copy_from_slice(b"HelloWorld\0\0");
+        put(&mut code, 0x0010_003C, 0x2A00_0000); // bhs 0x100044
+        put(&mut code, 0x0010_0040, 0xE12F_FF1E); // bx lr
+        put(&mut code, 0x0010_0044, 0xE12F_FF1E); // bx lr
+        // .rodata vtable pointing to 0x100010
+        put(&mut code, 0x0010_1000, 0x0010_0010);
+
+        let (prog, _) = discover_program_with_options(&code, &ex, "ctr", DiscoverOptions::for_aot()).unwrap();
+        let cb = prog.functions.iter().find(|f| f.entry == 0x0010_0010).expect("vtable callback discovered");
+        assert!(cb.closed_static_cfg, "vtable callback must have closed static CFG (not poisoned by ascii_runs)");
+        assert!(prog.blocks.iter().any(|b| b.pc == 0x0010_0024));
+    }
 }
