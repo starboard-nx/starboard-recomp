@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::process;
 
 use starboard_ctr_discover::{
-    discover_program, render_closed_selection_json, render_inventory_csv,
-    render_program_manifest_json, parse_exheader_segments, thumb_interworking_report,
+    discover_program_with_options, parse_exheader_segments, render_closed_selection_json,
+    render_inventory_csv, render_program_manifest_json, thumb_interworking_report, DiscoverOptions,
 };
 
 fn main() {
@@ -27,6 +27,7 @@ fn main() {
     let mut output_csv: Option<PathBuf> = None;
     let mut program_out: Option<PathBuf> = None;
     let mut selection_out: Option<PathBuf> = None;
+    let mut extended_range: Option<(u32, u32)> = None;
     let mut profile = String::from("title");
 
     let mut i = 0;
@@ -38,6 +39,17 @@ fn main() {
             "--profile" => { i += 1; profile = args[i].clone(); }
             "--program-output" => { i += 1; program_out = Some(PathBuf::from(&args[i])); }
             "--selection-output" => { i += 1; selection_out = Some(PathBuf::from(&args[i])); }
+            "--extended" => {
+                i += 1;
+                let parts: Vec<&str> = args[i].split(':').collect();
+                if parts.len() != 2 {
+                    eprintln!("starboard-ctr-discover: --extended expects <start_hex>:<end_hex>");
+                    process::exit(2);
+                }
+                let s = u32::from_str_radix(parts[0].trim_start_matches("0x"), 16).expect("start hex");
+                let e = u32::from_str_radix(parts[1].trim_start_matches("0x"), 16).expect("end hex");
+                extended_range = Some((s, e));
+            }
             other => {
                 eprintln!("starboard-ctr-discover: unknown arg '{other}'");
                 process::exit(2);
@@ -59,10 +71,13 @@ fn main() {
         process::exit(1);
     });
 
-    let (prog, ptr_count) = discover_program(&code, &exheader, &profile).unwrap_or_else(|e| {
-        eprintln!("discover_program failed: {e}");
-        process::exit(1);
-    });
+    let mut opts = DiscoverOptions::full();
+    opts.extended_code_range = extended_range;
+    let (prog, ptr_count) =
+        discover_program_with_options(&code, &exheader, &profile, opts).unwrap_or_else(|e| {
+            eprintln!("discover_program failed: {e}");
+            process::exit(1);
+        });
 
     let csv = render_inventory_csv(&prog, &profile);
     fs::write(&out_p, csv).unwrap_or_else(|e| {

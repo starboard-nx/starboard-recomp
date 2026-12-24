@@ -16,10 +16,23 @@ pub struct CodeImage<'a> {
     pub words: Vec<u32>,
     pub decoded: Vec<DecodedArm>,
     pub num_slots: usize,
+    /// Optional non-executable `.rodata`/`.data` slot range `[lo..hi)` between
+    /// `.text` and an extended patch code range. `pc_to_slot` returns `None` inside
+    /// this gap while `word_at_pc` continues to read its data words.
+    pub data_gap: Option<(usize, usize)>,
 }
 
 impl<'a> CodeImage<'a> {
     pub fn new(bytes: &'a [u8], base: u32, exec_size: u32) -> Self {
+        Self::new_with_gap(bytes, base, exec_size, None)
+    }
+
+    pub fn new_with_gap(
+        bytes: &'a [u8],
+        base: u32,
+        exec_size: u32,
+        gap_va: Option<(u32, u32)>,
+    ) -> Self {
         let aligned_bytes = bytes.len() & !3;
         let word_count = aligned_bytes >> 2;
         let mut words = Vec::with_capacity(word_count);
@@ -59,6 +72,14 @@ impl<'a> CodeImage<'a> {
             }
             decoded
         };
+        let data_gap = gap_va.and_then(|(lo_va, hi_va)| {
+            if hi_va <= lo_va || lo_va < base {
+                return None;
+            }
+            let lo = ((lo_va.wrapping_sub(base)) >> 2) as usize;
+            let hi = (((hi_va.wrapping_sub(base)) >> 2) as usize).min(dec_count);
+            (lo < hi).then_some((lo, hi))
+        });
         Self {
             bytes,
             base,
@@ -66,6 +87,7 @@ impl<'a> CodeImage<'a> {
             words,
             decoded,
             num_slots: dec_count,
+            data_gap,
         }
     }
 
@@ -76,6 +98,11 @@ impl<'a> CodeImage<'a> {
         }
         let idx = ((pc - self.base) >> 2) as usize;
         if idx < self.num_slots {
+            if let Some((lo, hi)) = self.data_gap {
+                if idx >= lo && idx < hi {
+                    return None;
+                }
+            }
             Some(idx)
         } else {
             None
@@ -802,21 +829,41 @@ pub struct EmbeddedPrecomp {
     pub(crate) const_pc_candidates: Vec<usize>,
     pub(crate) add_pc_candidates: Vec<usize>,
     pub(crate) base_rel_candidates: Vec<usize>,
+    /// Optional non-executable `.rodata`/`.data` slot gap `[gap_lo..gap_hi)` sitting
+    /// between `.text` and an extended patch code range `[ext_start..ext_end)`.
+    data_gap: Option<(usize, usize)>,
 }
 
 impl EmbeddedPrecomp {
+    #[inline]
+    pub fn in_data_gap(&self, slot: usize) -> bool {
+        self.data_gap
+            .map_or(false, |(lo, hi)| slot >= lo && slot < hi)
+    }
+
     /// Mask unpatched `.rodata`/`.data` gap `[text_end .. ext_start)` and any runs of
     /// `>= 8` consecutive zero words (`0x0000_0000`, i.e. BSS padding) inside
     /// `[ext_start .. ext_end)` as non-executable (`WALK_UNKNOWN`) so extended code
     /// patch discovery never walks into vanilla data or zero-filled BSS gaps.
     pub fn mask_extended_non_code(&mut self, img: &CodeImage, text_end: u32, ext_start: u32, ext_end: u32) {
-        let gap_lo = img.pc_to_slot(text_end).unwrap_or(self.walk_op.len());
-        let gap_hi = img.pc_to_slot(ext_start).unwrap_or(self.walk_op.len()).min(self.walk_op.len());
+        let walk_len = self.walk_op.len();
+        let raw_slot = |va: u32| -> usize {
+            if va < img.base {
+                0
+            } else {
+                (((va.wrapping_sub(img.base)) >> 2) as usize).min(walk_len)
+            }
+        };
+        let gap_lo = raw_slot(text_end);
+        let gap_hi = raw_slot(ext_start);
+        if gap_lo < gap_hi {
+            self.data_gap = Some((gap_lo, gap_hi));
+        }
         for s in gap_lo..gap_hi {
             self.walk_op[s] = WALK_UNKNOWN;
         }
         let ext_lo = gap_hi;
-        let ext_hi = img.pc_to_slot(ext_end).unwrap_or(self.walk_op.len()).min(self.walk_op.len());
+        let ext_hi = raw_slot(ext_end);
         let mut i = ext_lo;
         while i < ext_hi {
             if img.words[i] != 0 {
@@ -862,9 +909,27 @@ fn collect_maximal_runs(flags: &[bool], min_len: usize) -> Vec<(usize, usize)> {
 
 impl EmbeddedPrecomp {
     pub fn build(img: &CodeImage) -> Self {
+        Self::build_with_extended(img, None)
+    }
+
+    /// Build precomputed flow tables, optionally aware of an extended code patch
+    /// `(text_end, ext_start, ext_end)` so the `.rodata`/`.data` gap `[text_end..ext_start)`
+    /// is never treated as executable instructions or valid code targets.
+    pub fn build_with_extended(img: &CodeImage, extended: Option<(u32, u32, u32)>) -> Self {
         let n = img.num_slots;
         let img_start = img.base;
         let img_end = img_start.wrapping_add(img.bytes.len() as u32);
+        let data_gap: Option<(usize, usize)> = extended.and_then(|(text_end, ext_start, _)| {
+            if ext_start <= text_end || text_end < img_start {
+                return None;
+            }
+            let lo = ((text_end.wrapping_sub(img_start)) >> 2) as usize;
+            let hi = (((ext_start.wrapping_sub(img_start)) >> 2) as usize).min(n);
+            (lo < hi).then_some((lo, hi))
+        });
+        let in_gap = |slot: usize| -> bool {
+            data_gap.map_or(false, |(lo, hi)| slot >= lo && slot < hi)
+        };
 
         let build_range = |lo: usize, hi: usize| {
             let len = hi - lo;
@@ -881,6 +946,9 @@ impl EmbeddedPrecomp {
             let mut base_rel_candidates = Vec::new();
 
             for slot in lo..hi {
+                if in_gap(slot) {
+                    continue;
+                }
                 let idx = slot - lo;
                 let raw = img.words[slot];
                 let item = img.decoded[slot];
@@ -1022,7 +1090,11 @@ impl EmbeddedPrecomp {
                                             ok = false;
                                             break;
                                         };
-                                        if (t & 3) != 0 || t < img_start || t >= img_end {
+                                        if (t & 3) != 0
+                                            || t < img_start
+                                            || t >= img_end
+                                            || img.pc_to_slot(t).map_or(true, in_gap)
+                                        {
                                             ok = false;
                                             break;
                                         }
@@ -1087,9 +1159,11 @@ impl EmbeddedPrecomp {
                 let target = pc.wrapping_add(raw);
                 if (target & 3) == 0 && target >= img_start && target < img_end {
                     if let Some(ts) = img.pc_to_slot(target) {
-                        let td = img.decoded[ts];
-                        if (td.raw >> 28) == 0xE && !matches!(td.kind, InsnKind::Unknown) {
-                            relptr_qual[idx] = true;
+                        if !in_gap(ts) {
+                            let td = img.decoded[ts];
+                            if (td.raw >> 28) == 0xE && !matches!(td.kind, InsnKind::Unknown) {
+                                relptr_qual[idx] = true;
+                            }
                         }
                     }
                 }
@@ -1198,6 +1272,10 @@ impl EmbeddedPrecomp {
         let build_walk_slice = |lo: usize, hi: usize, has_lr: &[bool]| -> Vec<u8> {
             let mut out = Vec::with_capacity(hi - lo);
             for slot in lo..hi {
+                if in_gap(slot) {
+                    out.push(WALK_UNKNOWN);
+                    continue;
+                }
                 let item = img.decoded[slot];
                 let op = match item.kind {
                     InsnKind::Unknown => WALK_UNKNOWN,
@@ -1293,7 +1371,7 @@ impl EmbeddedPrecomp {
             (a_runs, u_runs, r_runs, walk_op)
         };
 
-        Self {
+        let mut out = Self {
             ascii_nz,
             utf16_nz,
             ascii_runs,
@@ -1306,7 +1384,12 @@ impl EmbeddedPrecomp {
             const_pc_candidates,
             add_pc_candidates,
             base_rel_candidates,
+            data_gap,
+        };
+        if let Some((text_end, ext_start, ext_end)) = extended {
+            out.mask_extended_non_code(img, text_end, ext_start, ext_end);
         }
+        out
     }
 }
 
@@ -2287,58 +2370,87 @@ fn follows_epilogue_fallthrough(img: &CodeImage, ts: usize) -> bool {
 
 fn pointer_entry_roots(
     img: &CodeImage,
+    emb: &EmbeddedPrecomp,
     flow: &WalkResult,
     literal_data: &[bool],
     lit_src_kind: Option<&[u8]>,
     in_text_only: Option<bool>,
 ) -> BTreeSet<u32> {
     let mut roots = BTreeSet::new();
-    let (start_idx, end_idx) = match in_text_only {
-        Some(true) => (0, img.num_slots.min(img.words.len())),
-        Some(false) => (img.num_slots.min(img.words.len()), img.words.len()),
-        None => (0, img.words.len()),
-    };
-    for idx in start_idx..end_idx {
-        let target = img.words[idx];
-        if idx < img.num_slots {
-            if flow.reachable[idx] || flow.unknown_stops[idx] {
+    let code_limit = img.num_slots.min(img.words.len());
+    let total_words = img.words.len();
+    let mut ranges: [(usize, usize); 2] = [(0, 0), (0, 0)];
+    let range_count: usize;
+    match in_text_only {
+        Some(true) => {
+            if let Some((gap_lo, gap_hi)) = emb.data_gap {
+                ranges[0] = (0, gap_lo.min(code_limit));
+                ranges[1] = (gap_hi.min(code_limit), code_limit);
+                range_count = 2;
+            } else {
+                ranges[0] = (0, code_limit);
+                range_count = 1;
+            }
+        }
+        Some(false) => {
+            if let Some((gap_lo, gap_hi)) = emb.data_gap {
+                ranges[0] = (gap_lo.min(code_limit), gap_hi.min(code_limit));
+                ranges[1] = (code_limit, total_words);
+                range_count = 2;
+            } else {
+                ranges[0] = (code_limit, total_words);
+                range_count = 1;
+            }
+        }
+        None => {
+            ranges[0] = (0, total_words);
+            range_count = 1;
+        }
+    }
+    for &(start_idx, end_idx) in &ranges[..range_count] {
+        for idx in start_idx..end_idx {
+            let target = img.words[idx];
+            let is_exec_slot = idx < img.num_slots && !emb.in_data_gap(idx);
+            if is_exec_slot {
+                if flow.reachable[idx] || flow.unknown_stops[idx] {
+                    continue;
+                }
+                // Skip `.text` switch-table words (`ldr<cc> pc, [pc, Rm, lsl #2]`), which point
+                // to local switch case labels rather than standalone indirect-call functions.
+                if let Some(kinds) = lit_src_kind {
+                    if literal_data[idx] && kinds[idx] == 1 {
+                        continue;
+                    }
+                }
+            }
+            let Some(ts) = img.pc_to_slot(target) else {
+                continue;
+            };
+            if emb.is_masked_non_code(ts) || literal_data[ts] {
                 continue;
             }
-            // Skip `.text` switch-table words (`ldr<cc> pc, [pc, Rm, lsl #2]`), which point
-            // to local switch case labels rather than standalone indirect-call functions.
-            if let Some(kinds) = lit_src_kind {
-                if literal_data[idx] && kinds[idx] == 1 {
+            if flow.reachable[ts] {
+                // In Phase 2 (`.text` literal pools), preserve genuine function-boundary targets
+                // that were already reached by a tail branch (`B target`) AND also stored as a
+                // callback pointer from a `.text` literal (e.g. `ldr r1, [pc, #..]; str r1, [r4]`),
+                // while skipping mid-block collisions from IPC command headers / scalar constants.
+                let is_clean_boundary = in_text_only == Some(true)
+                    && flow.control_targets[ts]
+                    && (ts == 0
+                        || !flow.reachable[ts - 1]
+                        || img.decoded[ts - 1].ends_block()
+                        || matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000));
+                if !is_clean_boundary
+                    && !follows_this_adjust_thunk(img, ts)
+                    && !follows_epilogue_fallthrough(img, ts)
+                {
                     continue;
                 }
             }
-        }
-        let Some(ts) = img.pc_to_slot(target) else {
-            continue;
-        };
-        if literal_data[ts] {
-            continue;
-        }
-        if flow.reachable[ts] {
-            // In Phase 2 (`.text` literal pools), preserve genuine function-boundary targets
-            // that were already reached by a tail branch (`B target`) AND also stored as a
-            // callback pointer from a `.text` literal (e.g. `ldr r1, [pc, #..]; str r1, [r4]`),
-            // while skipping mid-block collisions from IPC command headers / scalar constants.
-            let is_clean_boundary = in_text_only == Some(true)
-                && flow.control_targets[ts]
-                && (ts == 0
-                    || !flow.reachable[ts - 1]
-                    || img.decoded[ts - 1].ends_block()
-                    || matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000));
-            if !is_clean_boundary
-                && !follows_this_adjust_thunk(img, ts)
-                && !follows_epilogue_fallthrough(img, ts)
-            {
-                continue;
+            let item = img.decoded[ts];
+            if (item.raw >> 28) == 0xE && !matches!(item.kind, InsnKind::Unknown) {
+                roots.insert(target);
             }
-        }
-        let item = img.decoded[ts];
-        if (item.raw >> 28) == 0xE && !matches!(item.kind, InsnKind::Unknown) {
-            roots.insert(target);
         }
     }
     roots
@@ -2375,7 +2487,7 @@ pub fn address_aware_flow_with_precomp_opts(
     let lit_src_kind;
 
     // Phase 1: `.rodata` / `.data` function-pointer tables (vtables, static callbacks).
-    let mut ptr_roots = pointer_entry_roots(img, &flow, &literal_data, None, Some(false));
+    let mut ptr_roots = pointer_entry_roots(img, emb, &flow, &literal_data, None, Some(false));
     let mut all_entries = stable;
     if !ptr_roots.is_empty() {
         all_entries.extend(ptr_roots.iter().copied());
@@ -2408,6 +2520,7 @@ pub fn address_aware_flow_with_precomp_opts(
     // mid-block scalar collisions already walked in Phase 1).
     let text_ptr_roots = pointer_entry_roots(
         img,
+        emb,
         &flow,
         &literal_data,
         lit_src_kind.as_deref(),

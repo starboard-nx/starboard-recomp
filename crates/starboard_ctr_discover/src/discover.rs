@@ -1485,11 +1485,18 @@ pub fn discover_program_with_options(
     let audit_csv =
         "entry,size,name,boundary_kind,body_status,abi_status,classification,evidence,notes\r\n";
 
-    let img = CodeImage::new(code, text_addr, exec_size);
-    let mut emb = EmbeddedPrecomp::build(&img);
+    let img = CodeImage::new_with_gap(
+        code,
+        text_addr,
+        exec_size,
+        ext_range.map(|(ext_start, _)| (text_end, ext_start)),
+    );
+    let emb = EmbeddedPrecomp::build_with_extended(
+        &img,
+        ext_range.map(|(ext_start, ext_end)| (text_end, ext_start, ext_end)),
+    );
     raw_seed_roots.extend(data_relative_code_pointers(code, &segs, &img));
     if let Some((ext_start, ext_end)) = ext_range {
-        emb.mask_extended_non_code(&img, text_end, ext_start, ext_end);
         // Scan patched code/data pointers (vtables, callbacks) targeting
         // the extended patched code range `[ext_start .. ext_end)` without scanning vanilla
         // `.data` pointers into vanilla `.data` or zero-filled BSS gaps.
@@ -1535,7 +1542,9 @@ pub fn discover_program_with_options(
         .filter(|&s| {
             img.pc_to_slot(s)
                 .map(|slot| {
-                    flow.reachable[slot] || (!flow.literal_data[slot] && !flow.unknown_stops[slot])
+                    !emb.is_masked_non_code(slot)
+                        && (flow.reachable[slot]
+                            || (!flow.literal_data[slot] && !flow.unknown_stops[slot]))
                 })
                 .unwrap_or(false)
         })

@@ -1127,4 +1127,58 @@ mod tests {
         assert!(patched.functions.iter().any(|f| f.entry == 0x0010_4000 && f.closed_static_cfg));
         assert!(patched.blocks.iter().all(|b| b.instruction_count <= 4));
     }
+
+    #[test]
+    fn extended_code_range_excludes_rodata_data_gap_from_code_slots_and_phase2_roots() {
+        // .text at 0x100000 (1 page), .ro at 0x101000 (1 page), .data at 0x102000 (3 pages).
+        // Put a valid callback pointer in .rodata (0x101000 -> 0x100018), a mid-block control
+        // target word in .data (0x102000 -> 0x10000C, which must NOT split 0x100000 via Phase 2),
+        // and a literal-loaded data address (0x102010) inside 0x100000 that must never be
+        // resolved as an executable code slot.
+        let mut ex = make_exheader(0x0010_0000, 0x40, 0x0010_1000, 0x10);
+        ex[0x30..0x34].copy_from_slice(&0x0010_2000u32.to_le_bytes());
+        ex[0x34..0x38].copy_from_slice(&3u32.to_le_bytes());
+        ex[0x38..0x3C].copy_from_slice(&0x3000u32.to_le_bytes());
+
+        let mut code = vec![0u8; 0x5000];
+        let put = |buf: &mut [u8], va: u32, w: u32| {
+            let off = (va - 0x0010_0000) as usize;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000: cmp r0, #0; beq 0x100014; add r0, r0, #1; add r0, r0, #2 (0x10000C mid-block);
+        // 0x100010: bl 0x103000; 0x100014: ldr r1, [pc, #0x14] (0x100030); bx lr
+        put(&mut code, 0x0010_0000, 0xE350_0000); // cmp r0, #0
+        put(&mut code, 0x0010_0004, 0x0A00_0002); // beq 0x100014
+        put(&mut code, 0x0010_0008, 0xE280_0001); // add r0, r0, #1
+        put(&mut code, 0x0010_000C, 0xE280_0002); // add r0, r0, #2 (mid-block!)
+        put(&mut code, 0x0010_0010, 0xEB00_0BFA); // bl 0x103000
+        put(&mut code, 0x0010_0014, 0xE59F_1014); // ldr r1, [pc, #0x14] -> 0x100030
+        put(&mut code, 0x0010_0018, 0xE12F_FF1E); // bx lr
+        put(&mut code, 0x0010_001C, 0xE1A0_0000); // nop
+        // 0x100020: callback only referenced from .rodata at 0x101000
+        put(&mut code, 0x0010_0020, 0xE3A0_0007); // mov r0, #7
+        put(&mut code, 0x0010_0024, 0xE12F_FF1E); // bx lr
+        // 0x100030: literal pool holding .data address 0x102010
+        put(&mut code, 0x0010_0030, 0x0010_2010);
+        // .rodata callback table -> 0x100020
+        put(&mut code, 0x0010_1000, 0x0010_0020);
+        // .data word equal to mid-block address 0x10000C + valid ARM word at 0x102010
+        put(&mut code, 0x0010_2000, 0x0010_000C);
+        put(&mut code, 0x0010_2010, 0xE3A0_0001);
+        // Extended patch code at 0x103000
+        put(&mut code, 0x0010_3000, 0xE3A0_0001);
+        put(&mut code, 0x0010_3004, 0xE12F_FF1E);
+
+        let mut opts = DiscoverOptions::for_aot();
+        opts.extended_code_range = Some((0x0010_3000, 0x0010_3008));
+        let (patched, _) = discover_program_with_options(&code, &ex, "ctr", opts).unwrap();
+        // .rodata callback 0x100020 must be discovered in Phase 1.
+        assert!(patched.functions.iter().any(|f| f.entry == 0x0010_0020 && f.closed_static_cfg));
+        // Mid-block address 0x10000C referenced only from .data must NOT split 0x100000.
+        assert!(!patched.functions.iter().any(|f| f.entry == 0x0010_000C));
+        // 0x100000 must remain closed and must not contain any block inside the .rodata/.data gap.
+        let main_fn = patched.functions.iter().find(|f| f.entry == 0x0010_0000).unwrap();
+        assert!(main_fn.closed_static_cfg);
+        assert!(patched.blocks.iter().all(|b| b.pc < 0x0010_1000 || b.pc >= 0x0010_3000));
+    }
 }
