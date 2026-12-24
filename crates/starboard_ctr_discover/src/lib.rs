@@ -618,6 +618,38 @@ mod tests {
         short[0x1000..0x1004].copy_from_slice(&0u32.to_le_bytes());
         let img = CodeImage::new(&short, 0x0010_0000, 0x28);
         assert!(data_relative_thumb_pointers(&short, &segs, &img).is_empty());
+
+        // Interleaved ARM and Thumb entries inside a single >=8-entry table must still
+        // seed the ARM entries even when no contiguous ARM-only sub-run reaches 8.
+        {
+            use crate::discover::data_relative_code_pointers;
+            let mut mixed = vec![0u8; 0x1020];
+            for (i, w) in text.iter().enumerate() {
+                mixed[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            for k in 0..8u32 {
+                let target: u32 = if k == 0 || k == 4 {
+                    0x0010_0004 // ARM entry separated by Thumb entries
+                } else {
+                    0x0010_0011 // Thumb entry
+                };
+                let at = 0x1000 + k as usize * 4;
+                mixed[at..at + 4].copy_from_slice(&target.wrapping_sub(ro + k * 4).to_le_bytes());
+            }
+            let mixed_img = CodeImage::new(&mixed, 0x0010_0000, 0x28);
+            assert_eq!(
+                data_relative_code_pointers(&mixed, &segs, &mixed_img)
+                    .into_iter()
+                    .collect::<Vec<u32>>(),
+                vec![0x0010_0004]
+            );
+            assert_eq!(
+                data_relative_thumb_pointers(&mixed, &segs, &mixed_img)
+                    .into_iter()
+                    .collect::<Vec<u32>>(),
+                vec![0x0010_0010]
+            );
+        }
     }
 
     /// `cmp r1, #9; addlo pc, pc, r1, lsl #2`: every word of the table is an arm, also one
@@ -1054,5 +1086,45 @@ mod tests {
                 pair[1].as_str()
             );
         }
+    }
+
+    #[test]
+    fn extended_code_range_discovers_patched_data_functions_and_masks_bss_gaps() {
+        // .text at 0x100000 (1 page), .ro at 0x101000 (1 page), .data at 0x102000 (3 pages).
+        // Entry at 0x100000 branches to patched helper in extended .data at 0x103000,
+        // followed by a zero-filled BSS gap before a second stub at 0x104000.
+        let mut ex = make_exheader(0x0010_0000, 0x10, 0x0010_1000, 0x10);
+        ex[0x30..0x34].copy_from_slice(&0x0010_2000u32.to_le_bytes());
+        ex[0x34..0x38].copy_from_slice(&3u32.to_le_bytes());
+        ex[0x38..0x3C].copy_from_slice(&0x3000u32.to_le_bytes());
+
+        let mut code = vec![0u8; 0x5000];
+        let put = |buf: &mut [u8], va: u32, w: u32| {
+            let off = (va - 0x0010_0000) as usize;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000: bl 0x103000 (offset = 0x3000 - 8 = 0x2FF8 -> imm24 = 0xBFE)
+        put(&mut code, 0x0010_0000, 0xEB00_0BFE);
+        put(&mut code, 0x0010_0004, 0xE12F_FF1E); // bx lr
+        // 0x103000: mov r0, #1; bl 0x104000 (offset = 0x1000 - 12 = 0xFF4 -> imm24 = 0x3FD); bx lr
+        put(&mut code, 0x0010_3000, 0xE3A0_0001);
+        put(&mut code, 0x0010_3004, 0xEB00_03FD);
+        put(&mut code, 0x0010_3008, 0xE12F_FF1E);
+        // 0x10300C..0x104000 is zero-filled BSS gap (must be masked, never walked as ANDEQ).
+        // 0x104000: mov r0, #2; bx lr
+        put(&mut code, 0x0010_4000, 0xE3A0_0002);
+        put(&mut code, 0x0010_4004, 0xE12F_FF1E);
+
+        // Vanilla discovery (extended_code_range = None) stays inside .text.
+        let (vanilla, _) = discover_program(&code, &ex, "ctr").unwrap();
+        assert!(!vanilla.functions.iter().any(|f| f.entry == 0x0010_3000));
+
+        // Extended discovery finds both 0x103000 and 0x104000 cleanly.
+        let mut opts = DiscoverOptions::for_aot();
+        opts.extended_code_range = Some((0x0010_3000, 0x0010_4008));
+        let (patched, _) = discover_program_with_options(&code, &ex, "ctr", opts).unwrap();
+        assert!(patched.functions.iter().any(|f| f.entry == 0x0010_3000 && f.closed_static_cfg));
+        assert!(patched.functions.iter().any(|f| f.entry == 0x0010_4000 && f.closed_static_cfg));
+        assert!(patched.blocks.iter().all(|b| b.instruction_count <= 4));
     }
 }

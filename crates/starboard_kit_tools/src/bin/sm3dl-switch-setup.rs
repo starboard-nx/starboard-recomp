@@ -69,8 +69,8 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20                      was found next to this tool)\n\
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
-         \x20 --ips PATH           Apply a Luma3DS code.ips/IPS32 patch before recompilation\n\
-         \x20                      (auto-detected if code.ips or <TITLE_ID>.ips sits next to dump)\n\
+         \x20 --ips, --patch PATH  Apply a Luma3DS code.bps / code.ips / IPS32 patch before recompilation\n\
+         \x20                      (auto-detected if code.bps, code.ips, or <TITLE_ID>.bps/.ips sits next to dump)\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
          \x20 --jobs N             Parallel worker threads (default: available CPUs)\n\
          \x20 --shader-pack-tool P Path to starboard-shader-pack helper (auto-detected if present)\n\
@@ -124,7 +124,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
-            "--ips" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--ips" | "--patch" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),

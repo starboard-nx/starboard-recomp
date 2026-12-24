@@ -2225,12 +2225,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_load_guest_reg(14, rn, pc);
                     self.emit_fast_read(ex_size, pc, 14, 0, None, None, false);
                     self.emit_store_guest_reg(0, rt);
-                    if self.plan.needs_mem_writes {
-                        self.hot().ldp_x(9, 10, 22, OFF_MEM_REL_RANGE_GEN);
+                    // Per-page FastPage::WriteGeneration token matching
+                    // NativeA32Memory::LoadExclusive so intervening stack spills
+                    // (e.g. LDREX [r4]; STR [sp]; BLX; LDR [sp]; STREX [r4]) on
+                    // an unrelated page do not break the exclusive reservation.
+                    let base_x: u32 = if self.plan.needs_mem_writes {
+                        22
                     } else {
-                        self.hot().ldr_x(9, 20, OFF_CTX_MEMORY);
-                        self.hot().ldp_x(9, 10, 9, OFF_MEM_RANGE_GEN as i32);
-                    }
+                        self.hot().ldr_x(12, 20, OFF_CTX_MEMORY);
+                        self.hot().add_x_imm(12, 12, OFF_MEM_FAST_GROUPS as u32);
+                        12
+                    };
+                    let fb_lbl = self.new_label();
+                    let sub_lbl = self.new_label();
+                    self.hot().ldur_b(10, base_x, OFF_MEM_REL_VERSIONS_VALID);
+                    self.hot().cbz_lbl(0, 10, fb_lbl);
+                    self.hot().lsr_w_imm(10, 14, 20);
+                    self.hot().ldr_x_reg_lsl3(11, base_x, 10);
+                    self.hot().cbz_lbl(1, 11, fb_lbl);
+                    self.hot().ubfx_x(10, 14, 12, 8);
+                    self.hot().add_x_lsl(11, 11, 10, 5);
+                    self.hot().ldr_x(9, 11, 16);
+                    self.hot().cbz_lbl(1, 9, fb_lbl);
+                    self.hot().ldur_x(10, base_x, OFF_MEM_REL_RANGE_GEN + 8);
+                    self.hot().b_lbl(sub_lbl);
+                    self.hot().bind(fb_lbl);
+                    self.hot().ldp_x(9, 10, base_x, OFF_MEM_REL_RANGE_GEN);
+                    self.hot().bind(sub_lbl);
                     self.hot().sub_x(9, 9, 10);
                     self.hot().str_w(14, 23, OFF_GUEST_EXCL_ADDR);
                     self.hot().str_x(9, 23, OFF_GUEST_EXCL_TOKEN);
@@ -2247,11 +2268,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.emit_load_guest_reg(13, rn, pc);
                     self.emit_load_guest_reg(2, rt, pc);
+                    // Read per-page FastPage::WriteGeneration - bias into x0
+                    // (matching NativeA32Memory::ExclusiveTokenForAddress)
+                    // before loading the reservation metadata in w9/w10/x11.
+                    debug_assert!(self.plan.needs_mem_writes);
+                    let fb_lbl = self.new_label();
+                    let sub_lbl = self.new_label();
+                    self.hot().ldur_b(10, 22, OFF_MEM_REL_VERSIONS_VALID);
+                    self.hot().cbz_lbl(0, 10, fb_lbl);
+                    self.hot().lsr_w_imm(10, 13, 20);
+                    self.hot().ldr_x_reg_lsl3(11, 22, 10);
+                    self.hot().cbz_lbl(1, 11, fb_lbl);
+                    self.hot().ubfx_x(10, 13, 12, 8);
+                    self.hot().add_x_lsl(11, 11, 10, 5);
+                    self.hot().ldr_x(0, 11, 16);
+                    self.hot().cbz_lbl(1, 0, fb_lbl);
+                    self.hot().ldur_x(10, 22, OFF_MEM_REL_RANGE_GEN + 8);
+                    self.hot().b_lbl(sub_lbl);
+                    self.hot().bind(fb_lbl);
+                    self.hot().ldp_x(0, 10, 22, OFF_MEM_REL_RANGE_GEN);
+                    self.hot().bind(sub_lbl);
+                    self.hot().sub_x(0, 0, 10);
                     self.hot().ldrh(9, 23, OFF_GUEST_EXCL_SIZE);
                     self.hot().ldr_w(10, 23, OFF_GUEST_EXCL_ADDR);
                     self.hot().ldr_x(11, 23, OFF_GUEST_EXCL_TOKEN);
-                    self.hot().ldp_x(0, 12, 22, OFF_MEM_REL_RANGE_GEN);
-                    self.hot().sub_x(0, 0, 12);
                     self.hot().cmp_w_imm(9, 0x0100 | ex_size);
                     self.hot().ccmp_w_reg(10, 13, 0, CC_EQ);
                     self.hot().ccmp_x_reg(11, 0, 0, CC_EQ);

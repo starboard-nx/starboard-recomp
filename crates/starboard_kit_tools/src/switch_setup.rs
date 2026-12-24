@@ -27,12 +27,17 @@ use std::time::Instant;
 use starboard_arm32_to_a64::game_config::{load_game_config, StarboardGameConfig};
 use starboard_arm32_to_a64::ir::build_ir_from_program;
 use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOptions};
-use starboard_ctr_discover::{discover_program_fast, parse_exheader_segments};
+use starboard_ctr_discover::{
+    discover_program_with_options, parse_exheader_segments, DiscoverOptions,
+};
 
 use crate::ctr_extract::{
     load_supported_versions, prepare_dump_for_setup, program_id_from_exheader, SupportedVersion,
 };
-use crate::ips::{apply_ips_patch, find_code_ips_patch, IpsPatchStats};
+use crate::ips::{
+    apply_ips_patch, find_code_ips_patch, find_companion_exheader, patch_exheader_for_code_patch,
+    IpsPatchStats,
+};
 use crate::manifest::build_process_manifest;
 use crate::shader_pack::{
     build_precompile_stamp, compile_shader_bundle_coordinated, existing_pack_entry_count,
@@ -658,29 +663,52 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     let pending_io = prepared.pending;
     let mut code_bytes_buf = prepared.code_bytes;
-    let ex_bytes = &prepared.exheader_bytes;
+    let mut ex_bytes_buf = prepared.exheader_bytes;
     // Keep the unpatched code SHA-256 so region-specific AOT tables still match
-    // even when a user supplies an optional code.ips patch.
+    // even when a user supplies an optional code.ips / code.bps patch.
     let code_hash = &prepared.code_hash;
 
-    // Optional Luma3DS-compatible IPS / IPS32 code patch (explicit --ips or
-    // auto-discovered <TITLE_ID>.ips / luma/titles/<TITLE_ID>/code.ips / code.ips).
+    // Optional Luma3DS-compatible BPS1 / IPS / IPS32 code patch (explicit --ips or
+    // auto-discovered <TITLE_ID>.bps/.ips, luma/titles/<TITLE_ID>/code.bps/.ips,
+    // or code.bps/.ips) plus optional companion exheader.bin segment merge.
     let resolved_ips_path = match opts.ips_patch_path {
         Some(ref explicit) => {
             if !explicit.is_file() {
-                return Err(format!("IPS code patch not found: {}", explicit.display()));
+                return Err(format!("code patch not found: {}", explicit.display()));
             }
             Some(explicit.clone())
         }
-        None => find_code_ips_patch(&opts.dump_path, program_id_from_exheader(ex_bytes)),
+        None => find_code_ips_patch(&opts.dump_path, program_id_from_exheader(&ex_bytes_buf)),
     };
+    let mut extended_code_range: Option<(u32, u32)> = None;
     let applied_ips: Option<(String, IpsPatchStats, String)> = if let Some(ref ips_path) = resolved_ips_path {
+        let orig_code_snapshot = code_bytes_buf.clone();
         let ips_bytes = fs::read(ips_path)
-            .map_err(|e| format!("read IPS patch {}: {e}", ips_path.display()))?;
+            .map_err(|e| format!("read code patch {}: {e}", ips_path.display()))?;
         let stats = apply_ips_patch(&mut code_bytes_buf, &ips_bytes)
-            .map_err(|e| format!("apply IPS patch {}: {e}", ips_path.display()))?;
+            .map_err(|e| format!("apply code patch {}: {e}", ips_path.display()))?;
+        let companion_ex_bytes = find_companion_exheader(
+            ips_path,
+            &opts.dump_path,
+            program_id_from_exheader(&ex_bytes_buf),
+        )
+        .map(|p| {
+            fs::read(&p).map_err(|e| format!("read companion exheader {}: {e}", p.display()))
+        })
+        .transpose()?;
+        let ex_outcome = patch_exheader_for_code_patch(
+            &mut ex_bytes_buf,
+            companion_ex_bytes.as_deref(),
+            &orig_code_snapshot,
+            &code_bytes_buf,
+        )?;
+        extended_code_range = ex_outcome.extended_code_range;
         fs::write(&code_path, &code_bytes_buf)
             .map_err(|e| format!("write patched code.bin: {e}"))?;
+        if ex_outcome.exheader_modified {
+            fs::write(&exheader_path, &ex_bytes_buf)
+                .map_err(|e| format!("write patched exheader.bin: {e}"))?;
+        }
         let label = ips_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -692,6 +720,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     };
 
     let code_bytes: &[u8] = &code_bytes_buf;
+    let ex_bytes: &[u8] = &ex_bytes_buf;
     let code_size = code_bytes.len() as u64;
 
     if theme.supports_live_progress() {
@@ -847,7 +876,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         let t_aot = Instant::now();
         let aot_out = (|| {
             let segs = parse_exheader_segments(ex_bytes)?;
-            let (disc, _) = discover_program_fast(code_bytes, ex_bytes, "ctr")?;
+            let mut disc_opts = DiscoverOptions::for_aot();
+            disc_opts.extended_code_range = extended_code_range;
+            let (disc, _) = discover_program_with_options(code_bytes, ex_bytes, "ctr", disc_opts)?;
 
             let closed_entries: HashSet<u32> = disc
                 .functions

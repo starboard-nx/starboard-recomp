@@ -804,6 +804,42 @@ pub struct EmbeddedPrecomp {
     pub(crate) base_rel_candidates: Vec<usize>,
 }
 
+impl EmbeddedPrecomp {
+    /// Mask unpatched `.rodata`/`.data` gap `[text_end .. ext_start)` and any runs of
+    /// `>= 8` consecutive zero words (`0x0000_0000`, i.e. BSS padding) inside
+    /// `[ext_start .. ext_end)` as non-executable (`WALK_UNKNOWN`) so extended code
+    /// patch discovery never walks into vanilla data or zero-filled BSS gaps.
+    pub fn mask_extended_non_code(&mut self, img: &CodeImage, text_end: u32, ext_start: u32, ext_end: u32) {
+        let gap_lo = img.pc_to_slot(text_end).unwrap_or(self.walk_op.len());
+        let gap_hi = img.pc_to_slot(ext_start).unwrap_or(self.walk_op.len()).min(self.walk_op.len());
+        for s in gap_lo..gap_hi {
+            self.walk_op[s] = WALK_UNKNOWN;
+        }
+        let ext_lo = gap_hi;
+        let ext_hi = img.pc_to_slot(ext_end).unwrap_or(self.walk_op.len()).min(self.walk_op.len());
+        let mut i = ext_lo;
+        while i < ext_hi {
+            if img.words[i] != 0 {
+                i += 1;
+                continue;
+            }
+            let lo = i;
+            while i < ext_hi && img.words[i] == 0 {
+                i += 1;
+            }
+            if i - lo >= 8 {
+                for s in lo..i {
+                    self.walk_op[s] = WALK_UNKNOWN;
+                }
+            }
+        }
+    }
+
+    pub fn is_masked_non_code(&self, slot: usize) -> bool {
+        self.walk_op.get(slot).copied() == Some(WALK_UNKNOWN)
+    }
+}
+
 fn collect_maximal_runs(flags: &[bool], min_len: usize) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let n = flags.len();

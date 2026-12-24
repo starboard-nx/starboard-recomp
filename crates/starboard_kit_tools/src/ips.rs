@@ -1,13 +1,17 @@
-//! Pure-Rust IPS and IPS32 binary patcher for optional 3DS `code.ips` patches.
+//! Pure-Rust IPS, IPS32, and BPS1 binary patcher for optional 3DS `code.ips` /
+//! `code.bps` patches (including Luma3DS / Magikoopa executable patches).
 //!
-//! Supports standard IPS (`PATCH` / `EOF`, 24-bit offsets) and Luma3DS IPS32
-//! (`IPS32` / `EEOF`, 32-bit offsets), including RLE records and optional
-//! trailing truncation lengths. Applied to decompressed `code.bin` before
-//! ARM32-to-AArch64 static recompilation so Luma3DS-style executable code
-//! patches work natively in Starboard ports.
+//! Supports standard IPS (`PATCH` / `EOF`, 24-bit offsets), Luma3DS IPS32
+//! (`IPS32` / `EEOF`, 32-bit offsets), and BPS1 (`BPS1` with IEEE CRC-32 checks),
+//! plus safe ExHeader segment merging (copying only `[0x10..0x40]` while preserving
+//! the dump's Title ID and SaveData ID). Applied to decompressed `code.bin` before
+//! ARM32-to-AArch64 static recompilation so Luma3DS-style executable code patches
+//! run natively at full AOT speed in Starboard ports.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::zip_store::crc32_ieee;
 
 /// Upper bound on patched `code.bin` size to guard against corrupt IPS offsets.
 const MAX_PATCHED_CODE_SIZE: usize = 256 * 1024 * 1024;
@@ -35,10 +39,16 @@ fn u32_be(d: &[u8], o: usize) -> usize {
     u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize
 }
 
-/// Apply an IPS (`PATCH`) or IPS32 (`IPS32`) patch in place onto `data`.
+/// Apply an IPS (`PATCH`), IPS32 (`IPS32`), or BPS (`BPS1`) patch in place onto `data`.
 ///
 /// On error, `data` is left unmodified (atomic copy-on-write commit).
 pub fn apply_ips_patch(data: &mut Vec<u8>, patch: &[u8]) -> Result<IpsPatchStats, String> {
+    if patch.len() < 4 {
+        return Err("code patch is too small (missing header)".into());
+    }
+    if &patch[..4] == b"BPS1" {
+        return apply_bps_patch(data, patch);
+    }
     if patch.len() < 5 {
         return Err("IPS patch is too small (missing header)".into());
     }
@@ -47,7 +57,7 @@ pub fn apply_ips_patch(data: &mut Vec<u8>, patch: &[u8]) -> Result<IpsPatchStats
         b"IPS32" => ("IPS32", 4, b"EEOF"),
         _ => {
             return Err(
-                "invalid IPS header (expected 'PATCH' for IPS or 'IPS32' for IPS32)".into(),
+                "invalid code patch header (expected 'PATCH', 'IPS32', or 'BPS1')".into(),
             );
         }
     };
@@ -174,6 +184,348 @@ pub fn apply_ips_patch(data: &mut Vec<u8>, patch: &[u8]) -> Result<IpsPatchStats
     })
 }
 
+fn read_bps_vlq(patch: &[u8], pos: &mut usize, end: usize) -> Result<usize, String> {
+    let mut value: u64 = 0;
+    let mut shift: u64 = 1;
+    loop {
+        if *pos >= end {
+            return Err("BPS1 patch ended unexpectedly inside VLQ integer".into());
+        }
+        let byte = patch[*pos] as u64;
+        *pos += 1;
+        value = value
+            .checked_add((byte & 0x7F).checked_mul(shift).ok_or("BPS1 VLQ overflow")?)
+            .ok_or("BPS1 VLQ overflow")?;
+        if (byte & 0x80) != 0 {
+            return usize::try_from(value).map_err(|_| "BPS1 VLQ exceeds usize".into());
+        }
+        shift = shift.checked_shl(7).ok_or("BPS1 VLQ shift overflow")?;
+        value = value.checked_add(shift).ok_or("BPS1 VLQ bias overflow")?;
+    }
+}
+
+/// Apply a BPS (`BPS1`) binary patch in place onto `data` with full CRC-32 validation.
+///
+/// On error, `data` is left unmodified (atomic copy-on-write commit).
+pub fn apply_bps_patch(data: &mut Vec<u8>, patch: &[u8]) -> Result<IpsPatchStats, String> {
+    if patch.len() < 16 || &patch[..4] != b"BPS1" {
+        return Err("invalid BPS1 header or truncated footer".into());
+    }
+    let footer_start = patch.len() - 12;
+    let expected_source_crc = u32::from_le_bytes(patch[footer_start..footer_start + 4].try_into().unwrap());
+    let expected_target_crc = u32::from_le_bytes(patch[footer_start + 4..footer_start + 8].try_into().unwrap());
+    let expected_patch_crc = u32::from_le_bytes(patch[footer_start + 8..footer_start + 12].try_into().unwrap());
+
+    let actual_patch_crc = crc32_ieee(&patch[..footer_start + 8]);
+    if actual_patch_crc != expected_patch_crc {
+        return Err(format!(
+            "BPS1 patch CRC-32 mismatch (expected 0x{expected_patch_crc:08X}, got 0x{actual_patch_crc:08X})"
+        ));
+    }
+
+    let mut pos = 4usize;
+    let source_size = read_bps_vlq(patch, &mut pos, footer_start)?;
+    let target_size = read_bps_vlq(patch, &mut pos, footer_start)?;
+    let metadata_size = read_bps_vlq(patch, &mut pos, footer_start)?;
+    if pos.checked_add(metadata_size).map_or(true, |end| end > footer_start) {
+        return Err("BPS1 metadata extends past patch body".into());
+    }
+    pos += metadata_size;
+
+    if data.len() != source_size {
+        return Err(format!(
+            "BPS1 source size mismatch (patch expects {source_size} bytes, code.bin is {} bytes; check game version/revision)",
+            data.len()
+        ));
+    }
+    let actual_source_crc = crc32_ieee(data);
+    if actual_source_crc != expected_source_crc {
+        return Err(format!(
+            "BPS1 source CRC-32 mismatch (patch expects 0x{expected_source_crc:08X}, code.bin is 0x{actual_source_crc:08X}; check game version/revision)"
+        ));
+    }
+    if target_size > MAX_PATCHED_CODE_SIZE {
+        return Err(format!(
+            "BPS1 target size {target_size} exceeds limit ({MAX_PATCHED_CODE_SIZE} bytes)"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(target_size);
+    let mut source_rel_offset: i64 = 0;
+    let mut target_rel_offset: i64 = 0;
+    let mut records: usize = 0;
+    let mut bytes_written: usize = 0;
+
+    while pos < footer_start {
+        let cmd = read_bps_vlq(patch, &mut pos, footer_start)?;
+        let action = cmd & 3;
+        let length = (cmd >> 2)
+            .checked_add(1)
+            .ok_or("BPS1 action length overflow")?;
+        if out.len().checked_add(length).map_or(true, |n| n > target_size) {
+            return Err(format!(
+                "BPS1 action #{records} overflows target size {target_size}"
+            ));
+        }
+        match action {
+            0 => {
+                // SourceRead: copy `length` bytes from `data[out.len()..]`
+                let start = out.len();
+                let end = start + length;
+                if end > data.len() {
+                    return Err(format!(
+                        "BPS1 SourceRead #{records} at 0x{start:X}+{length} exceeds source size"
+                    ));
+                }
+                out.extend_from_slice(&data[start..end]);
+            }
+            1 => {
+                // TargetRead: read `length` literal bytes from patch
+                if pos.checked_add(length).map_or(true, |end| end > footer_start) {
+                    return Err(format!(
+                        "BPS1 TargetRead #{records} ({length} bytes) truncated"
+                    ));
+                }
+                out.extend_from_slice(&patch[pos..pos + length]);
+                pos += length;
+                bytes_written = bytes_written.saturating_add(length);
+            }
+            2 => {
+                // SourceCopy: copy from `data` at signed relative offset
+                let raw_delta = read_bps_vlq(patch, &mut pos, footer_start)?;
+                let mag = (raw_delta >> 1) as i64;
+                let delta = if (raw_delta & 1) != 0 { -mag } else { mag };
+                source_rel_offset = source_rel_offset
+                    .checked_add(delta)
+                    .ok_or("BPS1 SourceCopy offset overflow")?;
+                if source_rel_offset < 0
+                    || (source_rel_offset as usize)
+                        .checked_add(length)
+                        .map_or(true, |end| end > data.len())
+                {
+                    return Err(format!(
+                        "BPS1 SourceCopy #{records} offset {source_rel_offset}+{length} out of bounds"
+                    ));
+                }
+                let src = source_rel_offset as usize;
+                out.extend_from_slice(&data[src..src + length]);
+                source_rel_offset += length as i64;
+                bytes_written = bytes_written.saturating_add(length);
+            }
+            3 => {
+                // TargetCopy: copy byte-by-byte from `out` (supports overlapping RLE copies)
+                let raw_delta = read_bps_vlq(patch, &mut pos, footer_start)?;
+                let mag = (raw_delta >> 1) as i64;
+                let delta = if (raw_delta & 1) != 0 { -mag } else { mag };
+                target_rel_offset = target_rel_offset
+                    .checked_add(delta)
+                    .ok_or("BPS1 TargetCopy offset overflow")?;
+                if target_rel_offset < 0 || (target_rel_offset as usize) >= out.len() {
+                    return Err(format!(
+                        "BPS1 TargetCopy #{records} offset {target_rel_offset} out of bounds"
+                    ));
+                }
+                for _ in 0..length {
+                    let idx = target_rel_offset as usize;
+                    if idx >= out.len() {
+                        return Err(format!(
+                            "BPS1 TargetCopy #{records} stepped past written output"
+                        ));
+                    }
+                    let b = out[idx];
+                    out.push(b);
+                    target_rel_offset += 1;
+                }
+                bytes_written = bytes_written.saturating_add(length);
+            }
+            _ => unreachable!(),
+        }
+        records += 1;
+    }
+
+    if out.len() != target_size {
+        return Err(format!(
+            "BPS1 output length mismatch (expected {target_size} bytes, produced {})",
+            out.len()
+        ));
+    }
+    let actual_target_crc = crc32_ieee(&out);
+    if actual_target_crc != expected_target_crc {
+        return Err(format!(
+            "BPS1 target CRC-32 mismatch (expected 0x{expected_target_crc:08X}, got 0x{actual_target_crc:08X})"
+        ));
+    }
+
+    let truncated = out.len() < data.len();
+    *data = out;
+    Ok(IpsPatchStats {
+        format: "BPS1",
+        records,
+        bytes_written,
+        truncated,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExHeaderPatchOutcome {
+    pub exheader_modified: bool,
+    pub companion_used: bool,
+    /// Optional `(start_va, end_va)` range past `.text` containing newly patched code
+    /// bytes (e.g. Luma3DS / Magikoopa `.data` code payloads).
+    pub extended_code_range: Option<(u32, u32)>,
+}
+
+/// Update `exheader`'s code-segment table (`[0x10..0x40]`) after applying a code patch.
+///
+/// - When `companion_exheader` is provided (e.g. alongside a Luma3DS code patch),
+///   ONLY the `.text`/`.ro`/`.data`/`.bss` descriptors at `[0x10..0x40]` are copied so
+///   the user's original Title ID, SaveData ID, and ExtData ID are always preserved.
+/// - Even without a companion `exheader.bin` (or with a Citra-style ExHeader whose
+///   `.data` size was left unexpanded), `.text.size` is grown into existing `.text` page
+///   padding if patched bytes were written there, and `.data.pages`/`.data.size` are grown
+///   to cover `patched_code.len()` (shrinking `.bss` by the added pages).
+/// - Returns any non-zero extended code byte range written past the original `.data` end
+///   so static AOT discovery translates injected C++ code natively.
+pub fn patch_exheader_for_code_patch(
+    exheader: &mut Vec<u8>,
+    companion_exheader: Option<&[u8]>,
+    orig_code: &[u8],
+    patched_code: &[u8],
+) -> Result<ExHeaderPatchOutcome, String> {
+    if exheader.len() < 0x40 {
+        return Err(format!("exheader too small ({} bytes)", exheader.len()));
+    }
+    let read_u32 = |buf: &[u8], off: usize| -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    };
+    let write_u32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+
+    let orig_text_addr = read_u32(exheader, 0x10);
+    let orig_text_pages = read_u32(exheader, 0x14);
+    let orig_ro_addr = read_u32(exheader, 0x20);
+    let orig_ro_pages = read_u32(exheader, 0x24);
+    let orig_data_addr = read_u32(exheader, 0x30);
+    let orig_data_pages = read_u32(exheader, 0x34);
+
+    let mut exheader_modified = false;
+    let mut companion_used = false;
+    if let Some(comp) = companion_exheader {
+        if comp.len() < 0x40 {
+            return Err(format!("companion exheader.bin too small ({} bytes)", comp.len()));
+        }
+        let c_text_addr = read_u32(comp, 0x10);
+        let c_text_pages = read_u32(comp, 0x14);
+        let c_ro_addr = read_u32(comp, 0x20);
+        let c_ro_pages = read_u32(comp, 0x24);
+        let c_data_addr = read_u32(comp, 0x30);
+        if c_text_addr != orig_text_addr
+            || c_text_pages != orig_text_pages
+            || c_ro_addr != orig_ro_addr
+            || c_ro_pages != orig_ro_pages
+            || c_data_addr != orig_data_addr
+        {
+            return Err(format!(
+                "companion exheader.bin segment addresses/pages do not match this dump (expected text=0x{orig_text_addr:X}/{orig_text_pages}p ro=0x{orig_ro_addr:X}/{orig_ro_pages}p data=0x{orig_data_addr:X})"
+            ));
+        }
+        if exheader[0x10..0x40] != comp[0x10..0x40] {
+            exheader[0x10..0x40].copy_from_slice(&comp[0x10..0x40]);
+            exheader_modified = true;
+        }
+        companion_used = true;
+    }
+
+    let text_addr = read_u32(exheader, 0x10);
+    let text_pages = read_u32(exheader, 0x14) as usize;
+    let mut text_size = read_u32(exheader, 0x18) as usize;
+    let ro_pages = read_u32(exheader, 0x24) as usize;
+    let data_addr = read_u32(exheader, 0x30);
+    let mut data_pages = read_u32(exheader, 0x34) as usize;
+    let mut data_size = read_u32(exheader, 0x38) as usize;
+    let mut bss_size = read_u32(exheader, 0x3C) as usize;
+
+    // If the patch wrote bytes into the tail padding of `.text`'s final page
+    // (e.g. a Luma3DS / Magikoopa loader stub right after vanilla `.text`),
+    // expand `text_size` up to cover those written bytes (within `text_pages * 0x1000`).
+    let text_page_limit = (text_pages * 0x1000).min(patched_code.len());
+    if text_size < text_page_limit {
+        let mut last_changed: Option<usize> = None;
+        for off in text_size..text_page_limit {
+            let orig_b = orig_code.get(off).copied().unwrap_or(0);
+            if patched_code[off] != orig_b {
+                last_changed = Some(off);
+            }
+        }
+        if let Some(last) = last_changed {
+            let new_text_size = ((last + 4) & !3).min(text_page_limit);
+            if new_text_size > text_size {
+                text_size = new_text_size;
+                write_u32(exheader, 0x18, text_size as u32);
+                exheader_modified = true;
+            }
+        }
+    }
+
+    // If patched `code.bin` extends past the current `.data` page range (e.g. a user
+    // dropped `citra/exheader.bin` or standalone `code.bps` without `3ds/exheader.bin`),
+    // grow `.data` pages & size to cover `patched_code.len()` and shrink `.bss` accordingly.
+    let data_off = (text_pages + ro_pages) * 0x1000;
+    if patched_code.len() > data_off {
+        let needed_data_bytes = patched_code.len() - data_off;
+        let needed_data_pages = (needed_data_bytes + 0xFFF) / 0x1000;
+        if needed_data_pages > data_pages {
+            let added_bytes = (needed_data_pages - data_pages) * 0x1000;
+            data_pages = needed_data_pages;
+            write_u32(exheader, 0x34, data_pages as u32);
+            bss_size = bss_size.saturating_sub(added_bytes);
+            write_u32(exheader, 0x3C, bss_size as u32);
+            exheader_modified = true;
+        }
+        if needed_data_bytes > data_size {
+            data_size = needed_data_bytes;
+            write_u32(exheader, 0x38, data_size as u32);
+            exheader_modified = true;
+        }
+    }
+
+    // Locate any newly added non-zero payload past the vanilla `.data` image
+    // (contiguous with `text_addr + file_offset`, as in Magikoopa code patches).
+    let orig_data_end_off = data_off + (orig_data_pages as usize) * 0x1000;
+    let ext_scan_start = orig_data_end_off.min(orig_code.len());
+    let extended_code_range = if data_addr == text_addr.wrapping_add(data_off as u32)
+        && patched_code.len() > ext_scan_start
+    {
+        let tail = &patched_code[ext_scan_start..];
+        if let (Some(first_rel), Some(last_rel)) = (
+            tail.iter().position(|&b| b != 0),
+            tail.iter().rposition(|&b| b != 0),
+        ) {
+            let first_off = (ext_scan_start + first_rel) & !3;
+            let last_off = ((ext_scan_start + last_rel + 4) & !3).min(patched_code.len() & !3);
+            if last_off > first_off {
+                Some((
+                    text_addr.wrapping_add(first_off as u32),
+                    text_addr.wrapping_add(last_off as u32),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(ExHeaderPatchOutcome {
+        exheader_modified,
+        companion_used,
+        extended_code_range,
+    })
+}
+
 fn find_case_insensitive_entry(dir: &Path, target_lower: &str, want_dir: bool) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     let mut matches = Vec::new();
@@ -195,32 +547,34 @@ fn find_case_insensitive_entry(dir: &Path, target_lower: &str, want_dir: bool) -
     matches.into_iter().next()
 }
 
-fn find_luma_title_code_ips(base_dir: &Path, tid_lower: &str) -> Option<PathBuf> {
+fn find_luma_title_entry(base_dir: &Path, tid_lower: &str, file_lower: &str) -> Option<PathBuf> {
     let luma = find_case_insensitive_entry(base_dir, "luma", true)?;
     let titles = find_case_insensitive_entry(&luma, "titles", true)?;
     let title_dir = find_case_insensitive_entry(&titles, tid_lower, true)?;
-    find_case_insensitive_entry(&title_dir, "code.ips", false)
+    find_case_insensitive_entry(&title_dir, file_lower, false)
 }
 
-/// Auto-discover an optional Luma3DS-compatible IPS code patch next to `dump_path`.
+/// Auto-discover an optional Luma3DS-compatible BPS or IPS code patch next to `dump_path`.
 ///
 /// Search order (case-insensitive, ignoring macOS `._*` AppleDouble files):
 ///   1. Inside `dump_path` when it is an extracted dump folder:
-///      `<TITLE_ID>.ips`, then `code.ips`.
+///      `<TITLE_ID>.bps`, `<TITLE_ID>.ips`, `code.bps`, then `code.ips`.
 ///   2. In the folder containing `dump_path`:
-///      `<TITLE_ID>.ips`, `luma/titles/<TITLE_ID>/code.ips`, then `code.ips`.
+///      `<TITLE_ID>.bps`, `<TITLE_ID>.ips`, `luma/titles/<TITLE_ID>/code.bps`,
+///      `luma/titles/<TITLE_ID>/code.ips`, `code.bps`, then `code.ips`.
 pub fn find_code_ips_patch(dump_path: &Path, program_id: Option<u64>) -> Option<PathBuf> {
     let tid_lower = program_id.map(|id| format!("{id:016x}"));
+    let tid_bps = tid_lower.as_deref().map(|t| format!("{t}.bps"));
     let tid_ips = tid_lower.as_deref().map(|t| format!("{t}.ips"));
 
     if dump_path.is_dir() {
-        if let Some(ref name) = tid_ips {
+        for name in [tid_bps.as_deref(), tid_ips.as_deref(), Some("code.bps"), Some("code.ips")]
+            .into_iter()
+            .flatten()
+        {
             if let Some(found) = find_case_insensitive_entry(dump_path, name, false) {
                 return Some(found);
             }
-        }
-        if let Some(found) = find_case_insensitive_entry(dump_path, "code.ips", false) {
-            return Some(found);
         }
     }
 
@@ -230,17 +584,67 @@ pub fn find_code_ips_patch(dump_path: &Path, program_id: Option<u64>) -> Option<
         None => return None,
     };
 
-    if let Some(ref name) = tid_ips {
+    for name in [tid_bps.as_deref(), tid_ips.as_deref()].into_iter().flatten() {
         if let Some(found) = find_case_insensitive_entry(dump_dir, name, false) {
             return Some(found);
         }
     }
     if let Some(ref tid) = tid_lower {
-        if let Some(found) = find_luma_title_code_ips(dump_dir, tid) {
+        for fname in ["code.bps", "code.ips"] {
+            if let Some(found) = find_luma_title_entry(dump_dir, tid, fname) {
+                return Some(found);
+            }
+        }
+    }
+    for fname in ["code.bps", "code.ips"] {
+        if let Some(found) = find_case_insensitive_entry(dump_dir, fname, false) {
             return Some(found);
         }
     }
-    find_case_insensitive_entry(dump_dir, "code.ips", false)
+    None
+}
+
+/// Auto-discover an optional companion `exheader.bin` next to a discovered/explicit
+/// `code.bps` or `code.ips` patch, never picking the dump folder's own vanilla `exheader.bin`.
+pub fn find_companion_exheader(
+    patch_path: &Path,
+    dump_path: &Path,
+    program_id: Option<u64>,
+) -> Option<PathBuf> {
+    let dump_exheader = if dump_path.is_dir() {
+        find_case_insensitive_entry(dump_path, "exheader.bin", false)
+    } else {
+        None
+    };
+    let is_dump_own_exheader = |cand: &Path| -> bool {
+        if let Some(ref own) = dump_exheader {
+            if cand == own {
+                return true;
+            }
+            if let (Ok(a), Ok(b)) = (fs::canonicalize(cand), fs::canonicalize(own)) {
+                return a == b;
+            }
+        }
+        false
+    };
+
+    if let Some(patch_dir) = patch_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(found) = find_case_insensitive_entry(patch_dir, "exheader.bin", false) {
+            if !is_dump_own_exheader(&found) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
+        if let Some(dump_dir) = dump_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(found) = find_luma_title_entry(dump_dir, &tid, "exheader.bin") {
+                if !is_dump_own_exheader(&found) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -395,5 +799,129 @@ mod tests {
         assert_eq!(find_code_ips_patch(&ext_dir, tid), Some(inner_ips));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn encode_bps_vlq(mut val: usize, out: &mut Vec<u8>) {
+        loop {
+            let x = (val & 0x7F) as u8;
+            val >>= 7;
+            if val == 0 {
+                out.push(x | 0x80);
+                break;
+            }
+            out.push(x);
+            val -= 1;
+        }
+    }
+
+    #[test]
+    fn apply_bps1_all_actions_and_crc_validation() {
+        let source = b"ABCD1234EFGH".to_vec();
+        // Target: "ABCD" (SourceRead 4) + "!!" (TargetRead 2)
+        //       + "!!!!" (TargetCopy +4, len 4 overlapping RLE)
+        //       + "EFGH" (SourceCopy +8, len 4) => 14 bytes
+        let expected_target = b"ABCD!!!!!!EFGH".to_vec();
+        let mut patch = b"BPS1".to_vec();
+        encode_bps_vlq(source.len(), &mut patch);
+        encode_bps_vlq(expected_target.len(), &mut patch);
+        encode_bps_vlq(0, &mut patch); // empty metadata
+        // SourceRead 4: cmd = ((4-1) << 2) | 0
+        encode_bps_vlq((3 << 2) | 0, &mut patch);
+        // TargetRead 2: "!!"
+        encode_bps_vlq((1 << 2) | 1, &mut patch);
+        patch.extend_from_slice(b"!!");
+        // TargetCopy 4 at +4 (delta = +4 => (4 << 1) | 0, overlaps "!!" -> "!!!!")
+        encode_bps_vlq((3 << 2) | 3, &mut patch);
+        encode_bps_vlq(4 << 1, &mut patch);
+        // SourceCopy 4 at +8 (delta = +8 => (8 << 1) | 0)
+        encode_bps_vlq((3 << 2) | 2, &mut patch);
+        encode_bps_vlq(8 << 1, &mut patch);
+
+        patch.extend_from_slice(&crc32_ieee(&source).to_le_bytes());
+        patch.extend_from_slice(&crc32_ieee(&expected_target).to_le_bytes());
+        let patch_crc = crc32_ieee(&patch);
+        patch.extend_from_slice(&patch_crc.to_le_bytes());
+
+        let mut data = source.clone();
+        let stats = apply_ips_patch(&mut data, &patch).expect("apply BPS1");
+        assert_eq!(stats.format, "BPS1");
+        assert_eq!(stats.records, 4);
+        assert_eq!(data, expected_target);
+
+        // Corrupted patch CRC fails cleanly without mutating data.
+        let mut bad_patch = patch.clone();
+        bad_patch[8] ^= 0xFF;
+        let mut untouched = source.clone();
+        assert!(apply_ips_patch(&mut untouched, &bad_patch).is_err());
+        assert_eq!(untouched, source);
+
+        // Wrong source bytes fail CRC check without mutating data.
+        let mut wrong_src = source.clone();
+        wrong_src[0] = b'Z';
+        let snap = wrong_src.clone();
+        assert!(apply_ips_patch(&mut wrong_src, &patch).is_err());
+        assert_eq!(wrong_src, snap);
+    }
+
+    #[test]
+    fn exheader_patch_preserves_title_id_and_detects_extended_code_range() {
+        let mut ex = vec![0u8; 0x800];
+        // text: 0x100000, 1 page (0x1000), size 0xF00
+        ex[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        ex[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        ex[0x18..0x1C].copy_from_slice(&0xF00u32.to_le_bytes());
+        // ro: 0x101000, 1 page, size 0x400
+        ex[0x20..0x24].copy_from_slice(&0x0010_1000u32.to_le_bytes());
+        ex[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        ex[0x28..0x2C].copy_from_slice(&0x400u32.to_le_bytes());
+        // data: 0x102000, 1 page, size 0x800; bss = 0x5000
+        ex[0x30..0x34].copy_from_slice(&0x0010_2000u32.to_le_bytes());
+        ex[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        ex[0x38..0x3C].copy_from_slice(&0x800u32.to_le_bytes());
+        ex[0x3C..0x40].copy_from_slice(&0x5000u32.to_le_bytes());
+        // USA Title ID at 0x200
+        ex[0x200..0x208].copy_from_slice(&0x0004_0000_0012_5500u64.to_le_bytes());
+
+        // Companion ExHeader carries another region's Title ID and expanded data.
+        let mut comp = ex.clone();
+        comp[0x18..0x1C].copy_from_slice(&0x1000u32.to_le_bytes());
+        comp[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+        comp[0x38..0x3C].copy_from_slice(&0x4000u32.to_le_bytes());
+        comp[0x3C..0x40].copy_from_slice(&0x2000u32.to_le_bytes());
+        comp[0x200..0x208].copy_from_slice(&0x0004_0000_0012_5600u64.to_le_bytes());
+
+        let orig_code = vec![0u8; 0x3000];
+        let mut patched_code = vec![0u8; 0x6000];
+        // Stub written into `.text` tail padding at 0xF80..0xFA0
+        patched_code[0xF80..0xFA0].fill(0xAA);
+        // Payload written at 0x4000..0x4080 (VA 0x104000..0x104080)
+        patched_code[0x4000..0x4080].fill(0x55);
+
+        // Case 1: with companion ExHeader -> preserves USA Title ID while merging segments.
+        let mut ex_with_comp = ex.clone();
+        let out = patch_exheader_for_code_patch(
+            &mut ex_with_comp,
+            Some(&comp),
+            &orig_code,
+            &patched_code,
+        )
+        .expect("merge companion exheader");
+        assert!(out.exheader_modified && out.companion_used);
+        assert_eq!(out.extended_code_range, Some((0x0010_4000, 0x0010_4080)));
+        assert_eq!(
+            u64::from_le_bytes(ex_with_comp[0x200..0x208].try_into().unwrap()),
+            0x0004_0000_0012_5500u64
+        );
+        assert_eq!(u32::from_le_bytes(ex_with_comp[0x34..0x38].try_into().unwrap()), 4);
+
+        // Case 2: without companion ExHeader -> auto-expands text_size and data_pages/bss.
+        let mut ex_auto = ex.clone();
+        let out2 = patch_exheader_for_code_patch(&mut ex_auto, None, &orig_code, &patched_code)
+            .expect("auto-expand exheader");
+        assert!(out2.exheader_modified && !out2.companion_used);
+        assert_eq!(out2.extended_code_range, Some((0x0010_4000, 0x0010_4080)));
+        assert_eq!(u32::from_le_bytes(ex_auto[0x18..0x1C].try_into().unwrap()), 0xFA0);
+        assert_eq!(u32::from_le_bytes(ex_auto[0x34..0x38].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(ex_auto[0x3C..0x40].try_into().unwrap()), 0x2000);
     }
 }

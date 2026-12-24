@@ -75,66 +75,19 @@ pub fn data_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
 }
 
 /// Runs of at least 8 consecutive words in `.rodata`/`.data` that each hold an offset
-/// relative to their own address, pointing at an ARM instruction in `.text`. RVCT puts the
-/// C++ static initializer table there (`__cpp_initialize__aeabi_` adds each word to its own
-/// address and calls the result), so no word holds a function's address: some titles'
-/// static initializers are found only this way. The target must be word-aligned and an
-/// unconditional instruction the decoder knows, as for relative tables in `.text`.
-pub fn data_relative_code_pointers(
+/// relative to their own address, pointing at either an ARM instruction or a Thumb entry
+/// in `.text`. RVCT puts the C++ static initializer table there (`__cpp_initialize__aeabi_`
+/// adds each word to its own address and calls the result), and some titles interleave ARM
+/// and Thumb initializers within the same table (e.g. Metroid: Samus Returns).
+fn data_relative_table_entries(
     code: &[u8],
     segs: &CodeSegments,
     img: &CodeImage,
-) -> BTreeSet<u32> {
-    let mut out = BTreeSet::new();
-    for seg in [segs.ro, segs.data] {
-        let limit = (seg.offset + seg.size).min(code.len());
-        if limit < seg.offset + 4 {
-            continue;
-        }
-        let words = (limit - seg.offset) / 4;
-        let target_of = |i: usize| -> Option<u32> {
-            let o = seg.offset + i * 4;
-            let w = u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
-            let target = seg.address.wrapping_add((i * 4) as u32).wrapping_add(w);
-            if target & 3 != 0 {
-                return None;
-            }
-            let slot = img.pc_to_slot(target)?;
-            let d = img.decoded[slot];
-            ((d.raw >> 28) == 0xE && !matches!(d.kind, InsnKind::Unknown)).then_some(target)
-        };
-        let mut i = 0;
-        while i < words {
-            if target_of(i).is_none() {
-                i += 1;
-                continue;
-            }
-            let lo = i;
-            while i < words && target_of(i).is_some() {
-                i += 1;
-            }
-            if i - lo >= 8 {
-                out.extend((lo..i).filter_map(target_of));
-            }
-        }
-    }
-    out
-}
-
-/// The Thumb entries of the same relative tables: odd targets in `.text`, in runs of at
-/// least 8 words that are each an ARM entry (as above) or a Thumb one (some titles'
-/// initializer tables end with Thumb initializers). Thumb code runs in the
-/// interpreter, but the ARM functions it calls must be translated, so these start Thumb
-/// walks. The ARM entries stay those of `data_relative_code_pointers` (a Thumb entry still
-/// ends an ARM run there).
-pub fn data_relative_thumb_pointers(
-    code: &[u8],
-    segs: &CodeSegments,
-    img: &CodeImage,
-) -> BTreeSet<u32> {
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
     let text_start = segs.text.address;
     let text_end = text_start.wrapping_add(segs.text.size as u32);
-    let mut out = BTreeSet::new();
+    let mut arm_out = BTreeSet::new();
+    let mut thumb_out = BTreeSet::new();
     for seg in [segs.ro, segs.data] {
         let limit = (seg.offset + seg.size).min(code.len());
         if limit < seg.offset + 4 {
@@ -148,9 +101,18 @@ pub fn data_relative_thumb_pointers(
             let target = seg.address.wrapping_add((i * 4) as u32).wrapping_add(w);
             if target & 1 != 0 {
                 let thumb = target & !1;
-                return (thumb >= text_start && thumb < text_end).then_some((true, thumb));
+                if thumb < text_start || thumb >= text_end {
+                    return None;
+                }
+                let hw = text_halfword(code, segs, thumb)?;
+                // Reject obvious non-code halfwords (0x0000, 0xFFFF, UDF 0xDE**, BKPT 0xBE**)
+                // while keeping both PUSH {..., lr} and leaf LDR/BX Thumb initializers.
+                if hw == 0x0000 || hw == 0xFFFF || (hw & 0xFF00) == 0xDE00 || (hw & 0xFF00) == 0xBE00 {
+                    return None;
+                }
+                return Some((true, thumb));
             }
-            if target & 3 != 0 {
+            if target & 3 != 0 || target < text_start || target >= text_end {
                 return None;
             }
             let slot = img.pc_to_slot(target)?;
@@ -169,16 +131,37 @@ pub fn data_relative_thumb_pointers(
                 i += 1;
             }
             if i - lo >= 8 {
-                out.extend(
-                    (lo..i)
-                        .filter_map(entry_of)
-                        .filter(|&(thumb, _)| thumb)
-                        .map(|(_, t)| t),
-                );
+                for (is_thumb, target) in (lo..i).filter_map(entry_of) {
+                    if is_thumb {
+                        thumb_out.insert(target);
+                    } else {
+                        arm_out.insert(target);
+                    }
+                }
             }
         }
     }
-    out
+    (arm_out, thumb_out)
+}
+
+/// ARM entries in `.rodata`/`.data` self-relative initializer tables (runs of at least 8
+/// valid ARM or Thumb relative entries).
+pub fn data_relative_code_pointers(
+    code: &[u8],
+    segs: &CodeSegments,
+    img: &CodeImage,
+) -> BTreeSet<u32> {
+    data_relative_table_entries(code, segs, img).0
+}
+
+/// Thumb entries in `.rodata`/`.data` self-relative initializer tables (runs of at least 8
+/// valid ARM or Thumb relative entries).
+pub fn data_relative_thumb_pointers(
+    code: &[u8],
+    segs: &CodeSegments,
+    img: &CodeImage,
+) -> BTreeSet<u32> {
+    data_relative_table_entries(code, segs, img).1
 }
 
 /// Signs that an executable mixes in Thumb code, which the ARM32 -> AArch64
@@ -620,6 +603,9 @@ pub struct DiscoverOptions {
     pub compute_hashes: bool,
     /// Populate per-block `SemanticCat` instruction histograms (used in JSON/CSV).
     pub compute_categories: bool,
+    /// Optional `(start_va, end_va)` range past `.text` holding executable code added by
+    /// a Luma3DS / Magikoopa code patch. `None` for vanilla titles.
+    pub extended_code_range: Option<(u32, u32)>,
 }
 
 impl DiscoverOptions {
@@ -627,6 +613,7 @@ impl DiscoverOptions {
         Self {
             compute_hashes: true,
             compute_categories: true,
+            extended_code_range: None,
         }
     }
 
@@ -634,6 +621,7 @@ impl DiscoverOptions {
         Self {
             compute_hashes: false,
             compute_categories: false,
+            extended_code_range: None,
         }
     }
 }
@@ -1472,8 +1460,19 @@ pub fn discover_program_with_options(
     if text_size == 0 || (text_size as usize) > code.len() {
         return Err("executable size is outside code image".into());
     }
+    let text_end = text_addr.wrapping_add(text_size);
+    let ext_range = opts.extended_code_range.and_then(|(s, e)| {
+        let s = s & !3;
+        let e = e & !3;
+        if s >= text_end && e > s && ((e.wrapping_sub(text_addr)) as usize) <= code.len() {
+            Some((s, e))
+        } else {
+            None
+        }
+    });
+    let exec_size = ext_range.map_or(text_size, |(_, e)| e.wrapping_sub(text_addr));
 
-    let extra_roots = data_code_pointers(code, &segs);
+    let mut extra_roots = data_code_pointers(code, &segs);
     let mut raw_seed_roots = pc_relative_code_pointers(code, &segs);
 
     // Match seed CSV & empty audit CSV hashes from discover_functions.py exactly.
@@ -1486,9 +1485,48 @@ pub fn discover_program_with_options(
     let audit_csv =
         "entry,size,name,boundary_kind,body_status,abi_status,classification,evidence,notes\r\n";
 
-    let img = CodeImage::new(code, text_addr, text_size);
-    let emb = EmbeddedPrecomp::build(&img);
+    let img = CodeImage::new(code, text_addr, exec_size);
+    let mut emb = EmbeddedPrecomp::build(&img);
     raw_seed_roots.extend(data_relative_code_pointers(code, &segs, &img));
+    if let Some((ext_start, ext_end)) = ext_range {
+        emb.mask_extended_non_code(&img, text_end, ext_start, ext_end);
+        // Scan patched code/data pointers (vtables, callbacks) targeting
+        // the extended patched code range `[ext_start .. ext_end)` without scanning vanilla
+        // `.data` pointers into vanilla `.data` or zero-filled BSS gaps.
+        for seg in [segs.ro, segs.data] {
+            let limit = (seg.offset + seg.size).min(code.len());
+            if limit < seg.offset + 4 {
+                continue;
+            }
+            let aligned_end = seg.offset + ((limit - seg.offset) & !3);
+            for chunk in code[seg.offset..aligned_end].chunks_exact(4) {
+                let val = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if val >= ext_start && val < ext_end && (val & 3) == 0 {
+                    if let Some(slot) = img.pc_to_slot(val) {
+                        if !emb.is_masked_non_code(slot) {
+                            let d = img.decoded[slot];
+                            if (d.raw >> 28) == 0xE && !matches!(d.kind, InsnKind::Unknown) {
+                                extra_roots.insert(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also seed direct `B` / `BL` targets from `.text` into `[ext_start .. ext_end)`.
+        let text_slots = (text_size as usize) >> 2;
+        for slot in 0..text_slots.min(img.words.len()) {
+            let raw = img.words[slot];
+            if (raw >> 28) != 0xF && (raw & 0x0E00_0000) == 0x0A00_0000 {
+                let imm24 = ((raw & 0x00FF_FFFF) as i32) << 8 >> 6;
+                let pc = img.slot_to_pc(slot);
+                let tgt = pc.wrapping_add(8).wrapping_add(imm24 as u32);
+                if tgt >= ext_start && tgt < ext_end && (tgt & 3) == 0 {
+                    raw_seed_roots.insert(tgt);
+                }
+            }
+        }
+    }
     let mut flow = address_aware_flow_with_precomp_opts(&img, &emb, &[text_addr], false);
 
     let seed_roots: BTreeSet<u32> = raw_seed_roots
