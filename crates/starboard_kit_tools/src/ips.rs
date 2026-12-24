@@ -647,6 +647,120 @@ pub fn find_companion_exheader(
     None
 }
 
+/// Fast check whether a `BPS1` patch matches `code_len` and `code_crc` without
+/// decoding the full patch payload (still verifies the patch footer CRC-32).
+pub fn bps_matches_source(patch: &[u8], code_len: usize, code_crc: u32) -> bool {
+    if patch.len() < 16 || &patch[..4] != b"BPS1" {
+        return false;
+    }
+    let footer_start = patch.len() - 12;
+    let expected_source_crc =
+        u32::from_le_bytes(patch[footer_start..footer_start + 4].try_into().unwrap());
+    if expected_source_crc != code_crc {
+        return false;
+    }
+    let mut pos = 4usize;
+    let Ok(source_size) = read_bps_vlq(patch, &mut pos, footer_start) else {
+        return false;
+    };
+    if source_size != code_len {
+        return false;
+    }
+    let expected_patch_crc =
+        u32::from_le_bytes(patch[footer_start + 8..footer_start + 12].try_into().unwrap());
+    crc32_ieee(&patch[..footer_start + 8]) == expected_patch_crc
+}
+
+fn collect_patch_files(dir: &Path, depth: usize, out: &mut Vec<(usize, PathBuf)>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if name.starts_with("._") || name == "__MACOSX" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_patch_files(&path, depth + 1, out);
+        } else if path.is_file() {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".bps") || lower.ends_with(".ips") {
+                out.push((depth, path));
+            }
+        }
+    }
+}
+
+/// Select the matching `.bps` (or fallback `.ips`) code patch inside a mod directory.
+///
+/// For multi-revision mod archives (e.g. `v100/3ds/code.bps`, `v101/3ds/code.bps`,
+/// `v110/3ds/code.bps`), inspects each `.bps` header's `source_size` and IEEE CRC-32
+/// against `code` so the exact revision for the user's dump is selected automatically.
+/// Among matching `.bps` files, prefers `code.bps` over variant names and `3ds/` over
+/// `citra/`, then shallower depth and lexicographical order.
+pub fn resolve_code_patch_in_dir(dir: &Path, code: &[u8]) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    collect_patch_files(dir, 0, &mut candidates);
+    if candidates.is_empty() {
+        return Err(format!("no .bps or .ips code patch found inside {}", dir.display()));
+    }
+
+    let code_crc = crc32_ieee(code);
+    let mut bps_matches: Vec<((u8, u8, usize, String), PathBuf)> = Vec::new();
+    let mut ips_fallback: Vec<((u8, u8, usize, String), PathBuf)> = Vec::new();
+
+    for (depth, path) in candidates {
+        let fname = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let parent = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let parent_rank: u8 = match parent.as_str() {
+            "3ds" => 0,
+            "citra" => 1,
+            _ => 2,
+        };
+        if fname.ends_with(".bps") {
+            if let Ok(bytes) = fs::read(&path) {
+                if bps_matches_source(&bytes, code.len(), code_crc) {
+                    let name_rank: u8 = if fname == "code.bps" { 0 } else { 1 };
+                    let key = (name_rank, parent_rank, depth, path.to_string_lossy().into_owned());
+                    bps_matches.push((key, path));
+                }
+            }
+        } else if fname.ends_with(".ips") {
+            let name_rank: u8 = if fname == "code.ips" { 0 } else { 1 };
+            let key = (name_rank, parent_rank, depth, path.to_string_lossy().into_owned());
+            ips_fallback.push((key, path));
+        }
+    }
+
+    if !bps_matches.is_empty() {
+        bps_matches.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(bps_matches.remove(0).1);
+    }
+    if ips_fallback.len() == 1 || (ips_fallback.iter().all(|((_, _, d, _), _)| *d == 0) && !ips_fallback.is_empty()) {
+        ips_fallback.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(ips_fallback.remove(0).1);
+    }
+    Err(format!(
+        "no .bps patch inside {} matches this dump's code.bin ({} bytes, CRC-32 0x{code_crc:08X}); pass the specific .bps/.ips file directly",
+        dir.display(),
+        code.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +1037,63 @@ mod tests {
         assert_eq!(u32::from_le_bytes(ex_auto[0x18..0x1C].try_into().unwrap()), 0xFA0);
         assert_eq!(u32::from_le_bytes(ex_auto[0x34..0x38].try_into().unwrap()), 4);
         assert_eq!(u32::from_le_bytes(ex_auto[0x3C..0x40].try_into().unwrap()), 0x2000);
+    }
+
+    #[test]
+    fn resolves_matching_bps_inside_multi_revision_mod_directory() {
+        let root = tmp_dir("bps_dir_select");
+        let v100_3ds = root.join("v100").join("3ds");
+        let v110_citra = root.join("v110").join("citra");
+        let v110_3ds = root.join("v110").join("3ds");
+        fs::create_dir_all(&v100_3ds).unwrap();
+        fs::create_dir_all(&v110_citra).unwrap();
+        fs::create_dir_all(&v110_3ds).unwrap();
+
+        let code_v100 = b"ORIGINAL_V100_CODE_IMAGE".to_vec();
+        let code_v110 = b"ORIGINAL_V110_REV1_IMAGE".to_vec();
+        let target = b"PATCHED__TARGET_CODE_IMG".to_vec();
+
+        let build_simple_bps = |src: &[u8], dst: &[u8]| -> Vec<u8> {
+            let mut patch = b"BPS1".to_vec();
+            fn push_vlq(out: &mut Vec<u8>, mut v: usize) {
+                loop {
+                    let x = (v & 0x7F) as u8;
+                    v >>= 7;
+                    if v == 0 {
+                        out.push(x | 0x80);
+                        break;
+                    }
+                    out.push(x);
+                    v -= 1;
+                }
+            }
+            push_vlq(&mut patch, src.len());
+            push_vlq(&mut patch, dst.len());
+            push_vlq(&mut patch, 0);
+            push_vlq(&mut patch, ((dst.len() - 1) << 2) | 1);
+            patch.extend_from_slice(dst);
+            patch.extend_from_slice(&crc32_ieee(src).to_le_bytes());
+            patch.extend_from_slice(&crc32_ieee(dst).to_le_bytes());
+            let pcrc = crc32_ieee(&patch);
+            patch.extend_from_slice(&pcrc.to_le_bytes());
+            patch
+        };
+
+        let p100 = build_simple_bps(&code_v100, &target);
+        let p110 = build_simple_bps(&code_v110, &target);
+        fs::write(v100_3ds.join("code.bps"), &p100).unwrap();
+        fs::write(v110_citra.join("code.bps"), &p110).unwrap();
+        fs::write(v110_3ds.join("code_faster_aim.bps"), &p110).unwrap();
+        fs::write(v110_3ds.join("code.bps"), &p110).unwrap();
+
+        let picked_v100 = resolve_code_patch_in_dir(&root, &code_v100).expect("pick v100");
+        assert_eq!(picked_v100, v100_3ds.join("code.bps"));
+
+        let picked_v110 = resolve_code_patch_in_dir(&root, &code_v110).expect("pick v110");
+        assert_eq!(picked_v110, v110_3ds.join("code.bps"));
+
+        assert!(resolve_code_patch_in_dir(&root, b"UNRELATED_ROM_BYTES").is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

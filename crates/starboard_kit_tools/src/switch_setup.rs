@@ -36,6 +36,7 @@ use crate::ctr_extract::{
 };
 use crate::ips::{
     apply_ips_patch, find_code_ips_patch, find_companion_exheader, patch_exheader_for_code_patch,
+    resolve_code_patch_in_dir,
     IpsPatchStats,
 };
 use crate::manifest::build_process_manifest;
@@ -673,10 +674,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     // or code.bps/.ips) plus optional companion exheader.bin segment merge.
     let resolved_ips_path = match opts.ips_patch_path {
         Some(ref explicit) => {
-            if !explicit.is_file() {
+            if explicit.is_dir() {
+                Some(resolve_code_patch_in_dir(explicit, &code_bytes_buf)?)
+            } else if explicit.is_file() {
+                Some(explicit.clone())
+            } else {
                 return Err(format!("code patch not found: {}", explicit.display()));
             }
-            Some(explicit.clone())
         }
         None => find_code_ips_patch(&opts.dump_path, program_id_from_exheader(&ex_bytes_buf)),
     };

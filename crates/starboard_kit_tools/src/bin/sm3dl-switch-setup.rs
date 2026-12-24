@@ -69,7 +69,7 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20                      was found next to this tool)\n\
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
-         \x20 --ips, --patch PATH  Apply a Luma3DS code.bps / code.ips / IPS32 patch before recompilation\n\
+         \x20 --ips, --patch PATH  Apply a Luma3DS code.bps / code.ips / IPS32 patch (file or mod folder)\n\
          \x20                      (auto-detected if code.bps, code.ips, or <TITLE_ID>.bps/.ips sits next to dump)\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
          \x20 --jobs N             Parallel worker threads (default: available CPUs)\n\

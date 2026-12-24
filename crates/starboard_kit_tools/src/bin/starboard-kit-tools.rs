@@ -278,7 +278,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
-            "--ips" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--ips" | "--patch" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
