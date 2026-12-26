@@ -14,6 +14,7 @@ pub mod shader_pack;
 pub mod switch_setup;
 pub mod ui;
 pub mod unwind;
+pub mod zip_read;
 pub mod zip_store;
 
 #[cfg(test)]
@@ -241,6 +242,8 @@ mod tests {
                 game_config_path: Some(game_cfg_path.clone()),
                 supported_path: None,
                 ips_patch_path: None,
+                extra_patch_search_dirs: Vec::new(),
+                dual_payload: false,
                 allow_any: false,
                 jobs: 1,
                 sample_profile: false,
@@ -280,6 +283,336 @@ mod tests {
         assert_eq!(s3.ips_patch_applied, None);
         assert_eq!(&fs::read(&code_out).unwrap()[0..4], &0xE3A0_0000u32.to_le_bytes());
         assert_eq!(fs::read(&s3.plugin_path).unwrap(), plugin_unpatched);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_bps1_patch(src: &[u8], dst: &[u8]) -> Vec<u8> {
+        fn push_vlq(out: &mut Vec<u8>, mut v: usize) {
+            loop {
+                let x = (v & 0x7F) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(x | 0x80);
+                    break;
+                }
+                out.push(x);
+                v -= 1;
+            }
+        }
+        let mut patch = b"BPS1".to_vec();
+        push_vlq(&mut patch, src.len());
+        push_vlq(&mut patch, dst.len());
+        push_vlq(&mut patch, 0);
+        push_vlq(&mut patch, ((dst.len() - 1) << 2) | 1);
+        patch.extend_from_slice(dst);
+        patch.extend_from_slice(&zip_store::crc32_ieee(src).to_le_bytes());
+        patch.extend_from_slice(&zip_store::crc32_ieee(dst).to_le_bytes());
+        let pcrc = zip_store::crc32_ieee(&patch);
+        patch.extend_from_slice(&pcrc.to_le_bytes());
+        patch
+    }
+
+    fn make_demo_code_and_exheader() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        // Single ARM32 function at 0x00100000: MOV R0, #0; BX LR
+        let mut code = vec![0u8; 0x3000];
+        code[0..4].copy_from_slice(&0xE3A0_0000u32.to_le_bytes());
+        code[4..8].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes());
+
+        let mut exheader = vec![0u8; 0x800];
+        exheader[0x00..0x06].copy_from_slice(b"Demo3D");
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&8u32.to_le_bytes());
+        exheader[0x1C..0x20].copy_from_slice(&0x4000u32.to_le_bytes());
+        exheader[0x20..0x24].copy_from_slice(&0x0010_1000u32.to_le_bytes());
+        exheader[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x28..0x2C].copy_from_slice(&4u32.to_le_bytes());
+        exheader[0x30..0x34].copy_from_slice(&0x0010_2000u32.to_le_bytes());
+        exheader[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x38..0x3C].copy_from_slice(&4u32.to_le_bytes());
+        exheader[0x3C..0x40].copy_from_slice(&0x4000u32.to_le_bytes()); // bss
+        exheader[0x200..0x208].copy_from_slice(&0x0004_0000_0005_4000u64.to_le_bytes());
+
+        let mut romfs = vec![0u8; 0x1200];
+        romfs[0..4].copy_from_slice(b"IVFC");
+        romfs[0x1000..0x1004].copy_from_slice(&0x28u32.to_le_bytes());
+        (code, exheader, romfs)
+    }
+
+    fn write_demo_game_config(path: &std::path::Path, code: &[u8], exheader: &[u8]) {
+        let code_sha = starboard_arm32::sha256::sha256_hex(code);
+        let exh_sha = starboard_arm32::sha256::sha256_hex(exheader);
+        fs::write(
+            path,
+            format!(
+                r#"{{
+  "slug": "demo",
+  "display_name": "Demo Game",
+  "sd_dir": "switch/demo",
+  "nro_name": "demo.nro",
+  "plugin_name": "demo_title_aot.so",
+  "process_manifest_name": "demo_process_manifest.json",
+  "supported_versions": [
+    {{"name": "Demo v1.1", "code_sha256": "{code_sha}", "exheader_sha256": "{exh_sha}"}}
+  ],
+  "default_config": {{}}
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn switch_setup_dual_payload_from_zip_keeps_vanilla_intact_and_stages_patch_slot() {
+        let dir = tmp_dir("dual_payload_zip");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        // Create a patched code image that changes MOV R0, #0 -> MOV R0, #42 AND
+        // appends a non-page-aligned extended payload to verify page-aligned padding.
+        let mut patched_code = code.clone();
+        patched_code[0..4].copy_from_slice(&0xE3A0_002Au32.to_le_bytes());
+        patched_code.resize(0x3200, 0);
+        patched_code[0x3000..0x3004].copy_from_slice(&0xE3A0_0007u32.to_le_bytes());
+        patched_code[0x3004..0x3008].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes());
+
+        // Companion ExHeader with another region's Title ID (must NOT overwrite dump's Title ID).
+        let mut comp_exheader = exheader.clone();
+        comp_exheader[0x34..0x38].copy_from_slice(&2u32.to_le_bytes());
+        comp_exheader[0x38..0x3C].copy_from_slice(&0x1200u32.to_le_bytes());
+        comp_exheader[0x3C..0x40].copy_from_slice(&0x3000u32.to_le_bytes());
+        comp_exheader[0x200..0x208].copy_from_slice(&0x0004_0000_0009_9900u64.to_le_bytes());
+
+        let mut wrong_rev_code = code.clone();
+        wrong_rev_code[0x10] = 0xFF;
+        let bps_v100 = build_bps1_patch(&wrong_rev_code, &patched_code);
+        let bps_v110 = build_bps1_patch(&code, &patched_code);
+        let bps_sha = starboard_arm32::sha256::sha256_hex(&bps_v110);
+
+        let tool_dir = dir.join("tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+        // Decoy ROM zip sitting right next to the tool must be ignored.
+        let rom_zip = zip_store::build_store_zip(&[("game.3ds", b"NOT_A_PATCH")]);
+        fs::write(tool_dir.join("DemoGame.3ds.zip"), &rom_zip).unwrap();
+
+        // Multi-revision HD HUD code patch zip next to the tool.
+        let patch_zip = zip_store::build_store_zip(&[
+            ("v100/3ds/code.bps", &bps_v100),
+            ("v110/3ds/code.bps", &bps_v110),
+            ("v110/3ds/exheader.bin", &comp_exheader),
+            ("layout/hud_overlay.bin", b"OVERLAY_DATA_V1"),
+        ]);
+        let patch_zip_path = tool_dir.join("example_patch_v1.5_plus_hd_hud.zip");
+        fs::write(&patch_zip_path, &patch_zip).unwrap();
+
+        let sd_root = dir.join("sd");
+        let run_dual = || {
+            switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+                dump_path: cxi_path.clone(),
+                nro_path: None,
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                supported_path: None,
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![tool_dir.clone()],
+                dual_payload: true,
+                allow_any: false,
+                jobs: 1,
+                sample_profile: false,
+                version_override: Some("0.3.0".to_string()),
+                shader_pack_tool: None,
+                skip_shaders: true,
+            })
+        };
+
+        let s1 = run_dual().expect("dual-payload setup from zip");
+        let game_dir = sd_root.join("switch/demo/game");
+        let slot_dir = game_dir.join("patches/code_patch");
+
+        // Vanilla game/ payload must stay 100% untouched.
+        assert_eq!(fs::read(game_dir.join("code.bin")).unwrap(), code);
+        assert_eq!(fs::read(game_dir.join("exheader.bin")).unwrap(), exheader);
+        let vanilla_manifest = fs::read_to_string(game_dir.join("demo_process_manifest.json")).unwrap();
+        assert!(vanilla_manifest.contains("\"code_bin_path\": \"code.bin\""), "{vanilla_manifest}");
+        assert!(vanilla_manifest.contains("\"romfs_image_path\": \"romfs.bin\""), "{vanilla_manifest}");
+        let vanilla_plugin = fs::read(&s1.plugin_path).unwrap();
+
+        // Side-by-side patched slot must be complete and distinct from vanilla.
+        assert_eq!(s1.code_patch_slot_dir.as_deref(), Some(slot_dir.as_path()));
+        assert_eq!(s1.code_patch_name.as_deref(), Some("example_patch_v1.5_plus_hd_hud"));
+        assert_eq!(s1.code_patch_variant.as_deref(), Some("hd_hud"));
+        assert_eq!(s1.code_patch_romfs_files, 1);
+
+        let slot_code = fs::read(slot_dir.join("code.bin")).unwrap();
+        assert_eq!(&slot_code[0..4], &0xE3A0_002Au32.to_le_bytes());
+        assert_eq!(slot_code.len(), 0x4000, "patched code.bin must be page-aligned to ExHeader total");
+
+        let slot_exh = fs::read(slot_dir.join("exheader.bin")).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(slot_exh[0x200..0x208].try_into().unwrap()),
+            0x0004_0000_0005_4000u64,
+            "dump Title ID must be preserved"
+        );
+        assert_eq!(u32::from_le_bytes(slot_exh[0x34..0x38].try_into().unwrap()), 2);
+
+        let slot_plugin = fs::read(slot_dir.join("demo_title_aot.so")).unwrap();
+        assert_ne!(slot_plugin, vanilla_plugin, "patched AOT plugin must differ from vanilla");
+
+        let slot_manifest = fs::read_to_string(slot_dir.join("demo_process_manifest.json")).unwrap();
+        assert!(slot_manifest.contains("\"code_bin_path\": \"code.bin\""), "{slot_manifest}");
+        assert!(slot_manifest.contains("\"exheader_path\": \"exheader.bin\""), "{slot_manifest}");
+        assert!(slot_manifest.contains("\"romfs_image_path\": \"../../romfs.bin\""), "{slot_manifest}");
+        assert!(slot_manifest.contains("\"exefs_directory\": \"../../exefs\""), "{slot_manifest}");
+
+        assert_eq!(
+            fs::read(slot_dir.join("romfs/layout/hud_overlay.bin")).unwrap(),
+            b"OVERLAY_DATA_V1"
+        );
+
+        let patch_json = fs::read_to_string(slot_dir.join("patch.json")).unwrap();
+        assert!(patch_json.contains("\"name\": \"example_patch_v1.5_plus_hd_hud\""), "{patch_json}");
+        assert!(patch_json.contains("\"patch_file\": \"v110/3ds/code.bps\""), "{patch_json}");
+        assert!(patch_json.contains(&format!("\"ips_sha256\": \"{bps_sha}\"")), "{patch_json}");
+        assert!(patch_json.contains("\"variant\": \"hd_hud\""), "{patch_json}");
+        assert!(patch_json.contains("\"has_romfs\": true"), "{patch_json}");
+
+        // config/code_patch_enabled is defaulted to 1 when unset, and preserved if user flips it.
+        let toggle_cfg = sd_root.join("switch/demo/config/code_patch_enabled");
+        assert_eq!(fs::read_to_string(&toggle_cfg).unwrap(), "1\n");
+        fs::write(&toggle_cfg, b"0\n").unwrap();
+
+        let _s2 = run_dual().expect("re-run preserves user code_patch_enabled=0");
+        assert_eq!(fs::read_to_string(&toggle_cfg).unwrap(), "0\n");
+
+        // Removing the patch zip and re-running full setup removes the stale patch slot cleanly.
+        fs::remove_file(&patch_zip_path).unwrap();
+        let s3 = run_dual().expect("vanilla re-run clears patch slot");
+        assert_eq!(s3.code_patch_slot_dir, None);
+        assert!(!slot_dir.exists());
+        assert_eq!(fs::read(game_dir.join("code.bin")).unwrap(), code);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_setup_existing_install_fast_path_adds_patch_without_rom_and_preserves_user_files() {
+        let dir = tmp_dir("fast_patch_existing");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        let sd_root = dir.join("sd");
+        let base_summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: Vec::new(),
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.3.0".to_string()),
+            shader_pack_tool: None,
+            skip_shaders: true,
+        })
+        .expect("initial vanilla install");
+
+        // Delete the .cxi ROM completely to simulate a user who no longer has their dump!
+        fs::remove_file(&cxi_path).unwrap();
+
+        let install_dir = sd_root.join("switch/demo");
+        let game_dir = install_dir.join("game");
+        let save_file = install_dir.join("savedata/GameData.bin");
+        let tex_file = install_dir.join("textures/custom.dds");
+        let shader_file = install_dir.join("shadercache/shaders.dkp");
+        fs::create_dir_all(tex_file.parent().unwrap()).unwrap();
+        fs::write(&save_file, b"PLAYER_SAVE_BYTES").unwrap();
+        fs::write(&tex_file, b"HD_TEX_PACK_BYTES").unwrap();
+        fs::write(&shader_file, b"PRECOMPILED_SHADERS").unwrap();
+
+        let orig_romfs = fs::read(game_dir.join("romfs.bin")).unwrap();
+        let orig_vanilla_plugin = fs::read(&base_summary.plugin_path).unwrap();
+
+        // Verify find_existing_switch_install locates the existing SD tree automatically.
+        let cfg = switch_setup::resolve_game_config(Some(&game_cfg_path)).unwrap();
+        let found = switch_setup::find_existing_switch_install(None, &dir, None, false, &cfg)
+            .expect("must find existing Switch install");
+        assert_eq!(found.1, install_dir);
+
+        // 1. Place an HD HUD patch .zip inside `<sd_root>/switch/demo/` and run fast patch-add!
+        let mut patched_code = code.clone();
+        patched_code[0..4].copy_from_slice(&0xE3A0_002Au32.to_le_bytes());
+        let bps = build_bps1_patch(&code, &patched_code);
+        let zip_hd = zip_store::build_store_zip(&[
+            ("v110/3ds/code.bps", &bps),
+            ("romfs/layout/hud_overlay.bin", b"HD_HUD_V2"),
+        ]);
+        let zip_hd_path = install_dir.join("example_mod_v2_plus_hd_hud.zip");
+        fs::write(&zip_hd_path, &zip_hd).unwrap();
+
+        let s_hd = switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
+            install_dir: install_dir.clone(),
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            ips_patch_path: None,
+            extra_patch_search_dirs: Vec::new(),
+            jobs: 1,
+            sample_profile: false,
+        })
+        .expect("fast patch-add from existing install");
+
+        assert!(s_hd.patch_only_fast_path);
+        assert_eq!(s_hd.code_patch_variant.as_deref(), Some("hd_hud"));
+        assert_eq!(s_hd.code_patch_romfs_files, 1);
+
+        let slot_dir = game_dir.join("patches/code_patch");
+        assert_eq!(fs::read(slot_dir.join("romfs/layout/hud_overlay.bin")).unwrap(), b"HD_HUD_V2");
+        assert_eq!(fs::read_to_string(install_dir.join("config/code_patch_enabled")).unwrap(), "1\n");
+        assert_ne!(fs::read(slot_dir.join("demo_title_aot.so")).unwrap(), orig_vanilla_plugin);
+
+        // Vanilla game files & user data must remain 100% untouched!
+        assert_eq!(fs::read(game_dir.join("code.bin")).unwrap(), code);
+        assert_eq!(fs::read(game_dir.join("exheader.bin")).unwrap(), exheader);
+        assert_eq!(fs::read(game_dir.join("romfs.bin")).unwrap(), orig_romfs);
+        assert_eq!(fs::read(&base_summary.plugin_path).unwrap(), orig_vanilla_plugin);
+        assert_eq!(fs::read(&save_file).unwrap(), b"PLAYER_SAVE_BYTES");
+        assert_eq!(fs::read(&tex_file).unwrap(), b"HD_TEX_PACK_BYTES");
+        assert_eq!(fs::read(&shader_file).unwrap(), b"PRECOMPILED_SHADERS");
+
+        // 2. Replace with a base patch (no romfs/): stale romfs/ must be cleaned and patch.json updated!
+        fs::remove_file(&zip_hd_path).unwrap();
+        let base_folder = dir.join("example_mod_v2_base");
+        fs::create_dir_all(base_folder.join("v110/3ds")).unwrap();
+        fs::write(base_folder.join("v110/3ds/code.bps"), &bps).unwrap();
+
+        let s_base = switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
+            install_dir: install_dir.clone(),
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![dir.clone()],
+            jobs: 1,
+            sample_profile: false,
+        })
+        .expect("fast patch-add replacing with base variant");
+
+        assert_eq!(s_base.code_patch_variant.as_deref(), Some("base"));
+        assert_eq!(s_base.code_patch_romfs_files, 0);
+        assert!(!slot_dir.join("romfs").exists(), "stale romfs/ dir must be removed");
+        let pjson = fs::read_to_string(slot_dir.join("patch.json")).unwrap();
+        assert!(pjson.contains("\"variant\": \"base\""), "{pjson}");
+        assert!(pjson.contains("\"has_romfs\": false"), "{pjson}");
 
         let _ = fs::remove_dir_all(&dir);
     }

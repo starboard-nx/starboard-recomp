@@ -207,6 +207,37 @@ pub fn build_process_manifest(
     exefs_dir: Option<&Path>,
     relative_paths: bool,
 ) -> Result<ProcessManifestResult, String> {
+    if relative_paths {
+        build_process_manifest_with_source_paths(
+            exheader_path,
+            code_path,
+            romfs_path,
+            exefs_dir,
+            Some((
+                "exheader.bin",
+                "code.bin",
+                "romfs.bin",
+                exefs_dir.map(|_| "exefs"),
+            )),
+        )
+    } else {
+        build_process_manifest_with_source_paths(exheader_path, code_path, romfs_path, exefs_dir, None)
+    }
+}
+
+/// Build the exact `sm3dl_native_process_manifest_v1` JSON while optionally overriding
+/// the recorded `source` paths `(exheader_path, code_bin_path, romfs_image_path, exefs_directory)`.
+///
+/// Used by side-by-side code patch slots (`game/patches/code_patch/`) so the manifest
+/// references local `"code.bin"` and `"exheader.bin"` alongside shared `"../../romfs.bin"`
+/// and `"../../exefs"`.
+pub fn build_process_manifest_with_source_paths(
+    exheader_path: &Path,
+    code_path: &Path,
+    romfs_path: &Path,
+    exefs_dir: Option<&Path>,
+    source_paths: Option<(&str, &str, &str, Option<&str>)>,
+) -> Result<ProcessManifestResult, String> {
     let exheader =
         fs::read(exheader_path).map_err(|e| format!("read {}: {e}", exheader_path.display()))?;
     let code = fs::read(code_path).map_err(|e| format!("read {}: {e}", code_path.display()))?;
@@ -272,39 +303,40 @@ pub fn build_process_manifest(
     let exheader_sha = sha256_hex(&exheader);
     let code_sha = sha256_hex(&code);
 
-    let (exheader_str, code_str, romfs_str, exefs_str) = if relative_paths {
-        let exefs_opt = match exefs_dir {
-            Some(d) => {
-                if !d.is_dir() {
-                    return Err(format!("ExeFS directory does not exist: {}", d.display()));
+    let (exheader_str, code_str, romfs_str, exefs_str) =
+        if let Some((exh_s, code_s, romfs_s, exefs_s)) = source_paths {
+            let exefs_opt = match (exefs_dir, exefs_s) {
+                (Some(d), Some(label)) => {
+                    if !d.is_dir() {
+                        return Err(format!("ExeFS directory does not exist: {}", d.display()));
+                    }
+                    Some(label.to_string())
                 }
-                Some("exefs".to_string())
-            }
-            None => None,
-        };
-        (
-            "exheader.bin".to_string(),
-            "code.bin".to_string(),
-            "romfs.bin".to_string(),
-            exefs_opt,
-        )
-    } else {
-        let exefs_opt = match exefs_dir {
-            Some(d) => {
-                if !d.is_dir() {
-                    return Err(format!("ExeFS directory does not exist: {}", d.display()));
+                _ => None,
+            };
+            (
+                exh_s.to_string(),
+                code_s.to_string(),
+                romfs_s.to_string(),
+                exefs_opt,
+            )
+        } else {
+            let exefs_opt = match exefs_dir {
+                Some(d) => {
+                    if !d.is_dir() {
+                        return Err(format!("ExeFS directory does not exist: {}", d.display()));
+                    }
+                    Some(resolve_abs(d)?)
                 }
-                Some(resolve_abs(d)?)
-            }
-            None => None,
+                None => None,
+            };
+            (
+                resolve_abs(exheader_path)?,
+                resolve_abs(code_path)?,
+                resolve_abs(romfs_path)?,
+                exefs_opt,
+            )
         };
-        (
-            resolve_abs(exheader_path)?,
-            resolve_abs(code_path)?,
-            resolve_abs(romfs_path)?,
-            exefs_opt,
-        )
-    };
 
     let config_values: [(u64, u64, u64); 15] = [
         (0x01, 1, 0x3A),

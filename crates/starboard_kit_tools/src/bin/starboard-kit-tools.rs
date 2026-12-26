@@ -255,6 +255,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let mut game_config_path: Option<PathBuf> = None;
     let mut supported_path: Option<PathBuf> = None;
     let mut ips_patch_path: Option<PathBuf> = None;
+    let mut in_place_patch = false;
     let mut allow_any = false;
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
@@ -279,6 +280,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--ips" | "--patch" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--in-place-patch" => in_place_patch = true,
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
@@ -302,40 +304,99 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
-    let dump_path = match dump_path {
-        Some(p) => p,
-        None => switch_setup::find_single_dump_in_dir(&cwd)?
-            .ok_or("usage: starboard-kit-tools setup-switch <DUMP> [--nro <nro>] [--out DIR]")?,
+    let mut extra_patch_search_dirs = vec![cwd.clone()];
+    if let Some(ref ed) = exe_dir {
+        if ed != &cwd {
+            extra_patch_search_dirs.push(ed.clone());
+        }
+    }
+
+    if ips_patch_path.is_none() {
+        if let Some(ref candidate) = dump_path {
+            if starboard_kit_tools::ips::looks_like_code_patch_path(candidate) {
+                ips_patch_path = dump_path.take();
+            }
+        }
+    }
+
+    let located_dump = match dump_path {
+        Some(p) => Some(p),
+        None => switch_setup::find_single_dump_in_dir(&cwd)?,
     };
-    if nro_path.is_none() {
+
+    let summary = if let Some(dump_path) = located_dump {
+        if nro_path.is_none() {
+            let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
+            nro_path = switch_setup::find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
+        }
+        if !skip_shaders && shader_pack_tool.is_none() {
+            shader_pack_tool =
+                starboard_kit_tools::shader_pack::find_shader_pack_tool(exe_dir.as_deref(), &cwd);
+        }
+        let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
+        switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path,
+            nro_path,
+            out_sd_root,
+            game_config_path,
+            supported_path,
+            ips_patch_path,
+            extra_patch_search_dirs,
+            dual_payload: !in_place_patch,
+            allow_any,
+            jobs,
+            sample_profile,
+            version_override,
+            shader_pack_tool,
+            skip_shaders,
+        })?
+    } else {
         let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
-        nro_path = switch_setup::find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
+        let Some((existing_sd_root, existing_install_dir)) =
+            switch_setup::find_existing_switch_install(
+                out_dir.as_deref(),
+                &cwd,
+                exe_dir.as_deref(),
+                false,
+                &cfg,
+            )
+        else {
+            return Err(
+                "usage: starboard-kit-tools setup-switch <DUMP> [--nro <nro>] [--out DIR]"
+                    .to_string(),
+            );
+        };
+        switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
+            install_dir: existing_install_dir,
+            out_sd_root: existing_sd_root,
+            game_config_path,
+            ips_patch_path,
+            extra_patch_search_dirs,
+            jobs,
+            sample_profile,
+        })?
+    };
+    if summary.patch_only_fast_path {
+        println!(
+            "setup-switch code patch complete in {:.2}s ({} functions, {:.1} MB patch plugin -> {})",
+            summary.elapsed_secs,
+            summary.code_patch_functions,
+            summary.code_patch_plugin_bytes as f64 / (1024.0 * 1024.0),
+            summary
+                .code_patch_plugin_path
+                .as_deref()
+                .unwrap_or(&summary.plugin_path)
+                .display(),
+        );
+    } else {
+        println!(
+            "setup-switch complete in {:.2}s ({} functions, {:.1} MB plugin -> {})",
+            summary.elapsed_secs,
+            summary.total_functions,
+            summary.plugin_bytes as f64 / (1024.0 * 1024.0),
+            summary.plugin_path.display()
+        );
     }
-    if !skip_shaders && shader_pack_tool.is_none() {
-        shader_pack_tool = starboard_kit_tools::shader_pack::find_shader_pack_tool(exe_dir.as_deref(), &cwd);
-    }
-    let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
-    let summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
-        dump_path,
-        nro_path,
-        out_sd_root,
-        game_config_path,
-        supported_path,
-        ips_patch_path,
-        allow_any,
-        jobs,
-        sample_profile,
-        version_override,
-        shader_pack_tool,
-        skip_shaders,
-    })?;
-    println!(
-        "setup-switch complete in {:.2}s ({} functions, {:.1} MB plugin -> {})",
-        summary.elapsed_secs,
-        summary.total_functions,
-        summary.plugin_bytes as f64 / (1024.0 * 1024.0),
-        summary.plugin_path.display()
-    );
     Ok(0)
 }
 

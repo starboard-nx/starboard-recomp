@@ -26,7 +26,9 @@ use std::time::Instant;
 
 use starboard_arm32_to_a64::game_config::{load_game_config, StarboardGameConfig};
 use starboard_arm32_to_a64::ir::build_ir_from_program;
-use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOptions};
+use starboard_arm32_to_a64::shard::{
+    compile_program_to_switch_plugin, CompileOptions, SwitchPluginOutput,
+};
 use starboard_ctr_discover::{
     discover_program_with_options, parse_exheader_segments, DiscoverOptions,
 };
@@ -35,11 +37,10 @@ use crate::ctr_extract::{
     load_supported_versions, prepare_dump_for_setup, program_id_from_exheader, SupportedVersion,
 };
 use crate::ips::{
-    apply_ips_patch, find_code_ips_patch, find_companion_exheader, patch_exheader_for_code_patch,
-    resolve_code_patch_in_dir,
-    IpsPatchStats,
+    apply_ips_patch, discover_code_patch, looks_like_code_patch_zip,
+    patch_exheader_for_code_patch, resolve_explicit_code_patch, IpsPatchStats, ResolvedCodePatch,
 };
-use crate::manifest::build_process_manifest;
+use crate::manifest::{build_process_manifest, build_process_manifest_with_source_paths};
 use crate::shader_pack::{
     build_precompile_stamp, compile_shader_bundle_coordinated, existing_pack_entry_count,
     extract_shader_jobs, query_tool_info, ShaderPackResult, WorkerReleaseGate,
@@ -57,6 +58,11 @@ const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] =
 #[cfg(not(has_embedded_default_shader))]
 const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] = b"";
 
+/// Subdirectory inside `game/` where side-by-side patched payloads are staged.
+pub const CODE_PATCH_SUBDIR: &str = "patches/code_patch";
+/// Config toggle file inside `config/` controlling whether the code patch slot is active.
+pub const CODE_PATCH_ENABLED_CONFIG: &str = "code_patch_enabled";
+
 pub struct SwitchSetupOptions {
     pub dump_path: PathBuf,
     pub nro_path: Option<PathBuf>,
@@ -64,12 +70,31 @@ pub struct SwitchSetupOptions {
     pub game_config_path: Option<PathBuf>,
     pub supported_path: Option<PathBuf>,
     pub ips_patch_path: Option<PathBuf>,
+    /// Additional directories to search during zero-terminal code patch auto-discovery
+    /// (e.g. `cwd` and the setup executable's folder). `<out_sd_root>/<sd_dir>/` is
+    /// always searched automatically as well.
+    pub extra_patch_search_dirs: Vec<PathBuf>,
+    /// When `true` (default in `*-switch-setup`), keeps `game/` vanilla and writes the
+    /// patched code + AOT plugin + manifest + optional RomFS overlay side-by-side into
+    /// `game/patches/code_patch/` so the user can toggle the patch Off/On in-game.
+    /// When `false`, overwrites `game/code.bin` and `game/<plugin_name>` in place.
+    pub dual_payload: bool,
     pub allow_any: bool,
     pub jobs: usize,
     pub sample_profile: bool,
     pub version_override: Option<String>,
     pub shader_pack_tool: Option<PathBuf>,
     pub skip_shaders: bool,
+}
+
+pub struct SwitchPatchInstallOptions {
+    pub install_dir: PathBuf,
+    pub out_sd_root: PathBuf,
+    pub game_config_path: Option<PathBuf>,
+    pub ips_patch_path: Option<PathBuf>,
+    pub extra_patch_search_dirs: Vec<PathBuf>,
+    pub jobs: usize,
+    pub sample_profile: bool,
 }
 
 pub struct SwitchSetupSummary {
@@ -82,6 +107,14 @@ pub struct SwitchSetupSummary {
     pub nro_copied: bool,
     pub icon_patched: bool,
     pub ips_patch_applied: Option<(String, usize)>,
+    pub code_patch_slot_dir: Option<PathBuf>,
+    pub code_patch_plugin_path: Option<PathBuf>,
+    pub code_patch_plugin_bytes: usize,
+    pub code_patch_functions: usize,
+    pub code_patch_name: Option<String>,
+    pub code_patch_variant: Option<String>,
+    pub code_patch_romfs_files: usize,
+    pub patch_only_fast_path: bool,
     pub total_functions: usize,
     pub shaders_compiled: usize,
     pub shaders_reused: bool,
@@ -454,6 +487,9 @@ fn find_unextracted_archive_in_dir(dir: &Path) -> Option<String> {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if matches!(ext.as_str(), "zip" | "7z" | "rar") {
+            if ext == "zip" && looks_like_code_patch_zip(&p) {
+                continue;
+            }
             archives.push(fname_str.into_owned());
         }
     }
@@ -578,15 +614,458 @@ pub fn default_out_sd_root(cwd: &Path, exe_dir: Option<&Path>, started_by_file_m
     }
 }
 
+fn join_sd_dir(root: &Path, sd_dir: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for seg in sd_dir.split('/') {
+        if !seg.is_empty() {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+/// Whether `install_dir` (e.g. `<sd_root>/switch/<slug>`) contains an existing
+/// Switch SD card installation (`game/code.bin`, `game/exheader.bin`, `game/romfs.bin`,
+/// plus a manifest, AOT plugin, or `exefs/icon`).
+pub fn is_existing_switch_install_dir(install_dir: &Path, game_cfg: &StarboardGameConfig) -> bool {
+    let game_dir = install_dir.join("game");
+    if !game_dir.is_dir() {
+        return false;
+    }
+    let code_path = game_dir.join("code.bin");
+    let exheader_path = game_dir.join("exheader.bin");
+    let romfs_path = game_dir.join("romfs.bin");
+    if !code_path.is_file() || !exheader_path.is_file() || !romfs_path.is_file() {
+        return false;
+    }
+    if fs::metadata(&exheader_path).map(|m| m.len()).unwrap_or(0) < 0x400 {
+        return false;
+    }
+    game_dir.join(&game_cfg.process_manifest_name).is_file()
+        || game_dir.join(&game_cfg.plugin_name).is_file()
+        || game_dir.join("exefs").join("icon").is_file()
+}
+
+/// Locate an existing Switch SD card installation when no `.3ds`/`.cci`/`.cia`/`.cxi`
+/// dump is supplied, returning `(out_sd_root, install_dir)`.
+///
+/// Checks explicit `--out` first (both `<out>/<sd_dir>` and `<out>` directly),
+/// otherwise searches default `sd/<sd_dir>`, direct SD root `<dir>/<sd_dir>`, and
+/// `<dir>` itself across `cwd` and `exe_dir`.
+pub fn find_existing_switch_install(
+    explicit_out: Option<&Path>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+    started_by_file_manager: bool,
+    game_cfg: &StarboardGameConfig,
+) -> Option<(PathBuf, PathBuf)> {
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut push_root = |sd_root: PathBuf, install_dir: PathBuf| {
+        if !candidates.iter().any(|(_, d)| d == &install_dir) {
+            candidates.push((sd_root, install_dir));
+        }
+    };
+
+    if let Some(out) = explicit_out {
+        push_root(out.to_path_buf(), join_sd_dir(out, &game_cfg.sd_dir));
+        push_root(out.to_path_buf(), out.to_path_buf());
+    } else {
+        let def_sd = default_out_sd_root(cwd, exe_dir, started_by_file_manager);
+        push_root(def_sd.clone(), join_sd_dir(&def_sd, &game_cfg.sd_dir));
+
+        let cwd_sd = cwd.join("sd");
+        push_root(cwd_sd.clone(), join_sd_dir(&cwd_sd, &game_cfg.sd_dir));
+        push_root(cwd.to_path_buf(), join_sd_dir(cwd, &game_cfg.sd_dir));
+        push_root(cwd.to_path_buf(), cwd.to_path_buf());
+
+        if let Some(exe) = exe_dir {
+            let exe_sd = exe.join("sd");
+            push_root(exe_sd.clone(), join_sd_dir(&exe_sd, &game_cfg.sd_dir));
+            push_root(exe.to_path_buf(), join_sd_dir(exe, &game_cfg.sd_dir));
+            push_root(exe.to_path_buf(), exe.to_path_buf());
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|(_, install_dir)| is_existing_switch_install_dir(install_dir, game_cfg))
+}
+
+struct PreparedPatchBuffers {
+    code_bytes: Vec<u8>,
+    exheader_bytes: Vec<u8>,
+    stats: IpsPatchStats,
+    ips_sha: String,
+    extended_code_range: Option<(u32, u32)>,
+    exheader_modified: bool,
+}
+
+fn prepare_patched_buffers(
+    vanilla_code: &[u8],
+    vanilla_exheader: &[u8],
+    resolved: &ResolvedCodePatch,
+) -> Result<PreparedPatchBuffers, String> {
+    let mut patched_code = vanilla_code.to_vec();
+    let stats = apply_ips_patch(&mut patched_code, &resolved.patch_bytes)
+        .map_err(|e| format!("apply code patch {}: {e}", resolved.patch_file))?;
+    let mut patched_exheader = vanilla_exheader.to_vec();
+    let ex_outcome = patch_exheader_for_code_patch(
+        &mut patched_exheader,
+        resolved.companion_exheader.as_deref(),
+        vanilla_code,
+        &patched_code,
+    )?;
+
+    // Ensure patched `code.bin` matches the ExHeader's page-aligned initialized
+    // image size (`(text_pages + ro_pages + data_pages) * 0x1000`) so manifest
+    // validation and runtime segment loading always succeed even when a patch
+    // extends `.data` by a non-page-aligned byte count.
+    if patched_exheader.len() >= 0x40 {
+        let text_pages =
+            u32::from_le_bytes(patched_exheader[0x14..0x18].try_into().unwrap()) as usize;
+        let ro_pages =
+            u32::from_le_bytes(patched_exheader[0x24..0x28].try_into().unwrap()) as usize;
+        let data_pages =
+            u32::from_le_bytes(patched_exheader[0x34..0x38].try_into().unwrap()) as usize;
+        let total_mapped = (text_pages + ro_pages + data_pages) * 0x1000;
+        if patched_code.len() < total_mapped {
+            patched_code.resize(total_mapped, 0);
+        }
+    }
+
+    let ips_sha = starboard_arm32::sha256::sha256_hex(&resolved.patch_bytes);
+    Ok(PreparedPatchBuffers {
+        code_bytes: patched_code,
+        exheader_bytes: patched_exheader,
+        stats,
+        ips_sha,
+        extended_code_range: ex_outcome.extended_code_range,
+        exheader_modified: ex_outcome.exheader_modified,
+    })
+}
+
+fn compile_switch_aot_plugin(
+    code_bytes: &[u8],
+    ex_bytes: &[u8],
+    vanilla_code_hash: &str,
+    extended_code_range: Option<(u32, u32)>,
+    game_cfg: &StarboardGameConfig,
+    plugin_path: &Path,
+    jobs: usize,
+    sample_profile: bool,
+) -> Result<SwitchPluginOutput, String> {
+    let segs = parse_exheader_segments(ex_bytes)?;
+    let mut disc_opts = DiscoverOptions::for_aot();
+    disc_opts.extended_code_range = extended_code_range;
+    let (disc, _) = discover_program_with_options(code_bytes, ex_bytes, "ctr", disc_opts)?;
+
+    let closed_entries: HashSet<u32> = disc
+        .functions
+        .iter()
+        .filter(|f| f.closed_static_cfg)
+        .map(|f| f.entry)
+        .collect();
+    let mut ext_set: BTreeSet<u32> = BTreeSet::new();
+    for f in &disc.functions {
+        if f.closed_static_cfg {
+            for &(_, tgt) in &f.direct_calls {
+                if !closed_entries.contains(&tgt) {
+                    ext_set.insert(tgt);
+                }
+            }
+        }
+    }
+    let ext_entries: Vec<u32> = ext_set.into_iter().collect();
+    let excluded_empty: HashSet<u32> = HashSet::new();
+    let ir_funcs = build_ir_from_program(&disc, code_bytes, None, &excluded_empty);
+
+    let mut compile_opts = CompileOptions::default();
+    compile_opts.code_base = segs.text.address;
+    compile_opts.jobs = jobs.max(1);
+    compile_opts.emit.sample_profile = sample_profile;
+    // The matched release's own tables when its addresses differ (another region).
+    let (external, excluded) = game_cfg.tables_for_code_sha256(vanilla_code_hash);
+    compile_opts.external_access = external;
+    compile_opts.excluded_literal_ranges = excluded;
+
+    let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
+        &code_bytes[..segs.text.size]
+    } else {
+        &[]
+    };
+    compile_program_to_switch_plugin(
+        &ir_funcs,
+        &ext_entries,
+        literal_bytes,
+        plugin_path,
+        &compile_opts,
+    )
+}
+
+fn code_patch_slot_dir(game_dir: &Path) -> PathBuf {
+    let mut p = game_dir.to_path_buf();
+    for seg in CODE_PATCH_SUBDIR.split('/') {
+        p.push(seg);
+    }
+    p
+}
+
+fn copy_romfs_overlays(overlays: &[(String, PathBuf)], dest_romfs: &Path) -> Result<usize, String> {
+    if overlays.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dest_romfs)
+        .map_err(|e| format!("create {}: {e}", dest_romfs.display()))?;
+    let mut copied = 0usize;
+    for (rel, src) in overlays {
+        if rel.is_empty() || rel.contains('\0') {
+            continue;
+        }
+        let mut dst = dest_romfs.to_path_buf();
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("invalid RomFS overlay relative path: {rel}"));
+            }
+            dst.push(seg);
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        copy_file_contents(src, &dst)
+            .map_err(|e| format!("copy RomFS overlay {rel}: {e}"))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+fn prepare_slot_dir_and_inputs(
+    slot_dir: &Path,
+    prepared: &PreparedPatchBuffers,
+) -> Result<(), String> {
+    if slot_dir.exists() {
+        fs::remove_dir_all(slot_dir)
+            .map_err(|e| format!("clean {}: {e}", slot_dir.display()))?;
+    }
+    fs::create_dir_all(slot_dir)
+        .map_err(|e| format!("create {}: {e}", slot_dir.display()))?;
+    fs::write(slot_dir.join("code.bin"), &prepared.code_bytes)
+        .map_err(|e| format!("write patched code.bin: {e}"))?;
+    fs::write(slot_dir.join("exheader.bin"), &prepared.exheader_bytes)
+        .map_err(|e| format!("write patched exheader.bin: {e}"))?;
+    Ok(())
+}
+
+fn finalize_code_patch_slot(
+    game_dir: &Path,
+    config_dir: &Path,
+    slot_dir: &Path,
+    game_cfg: &StarboardGameConfig,
+    resolved: &ResolvedCodePatch,
+    prepared: &PreparedPatchBuffers,
+) -> Result<usize, String> {
+    let romfs_path = game_dir.join("romfs.bin");
+    let exefs_dir = game_dir.join("exefs");
+    let exefs_opt = if exefs_dir.is_dir() {
+        Some(exefs_dir.as_path())
+    } else {
+        None
+    };
+    let manifest_built = build_process_manifest_with_source_paths(
+        &slot_dir.join("exheader.bin"),
+        &slot_dir.join("code.bin"),
+        &romfs_path,
+        exefs_opt,
+        Some((
+            "exheader.bin",
+            "code.bin",
+            "../../romfs.bin",
+            exefs_opt.map(|_| "../../exefs"),
+        )),
+    )?;
+    fs::write(
+        slot_dir.join(&game_cfg.process_manifest_name),
+        manifest_built.json.as_bytes(),
+    )
+    .map_err(|e| format!("write patched {}: {e}", game_cfg.process_manifest_name))?;
+
+    let romfs_count = copy_romfs_overlays(&resolved.romfs_overlays, &slot_dir.join("romfs"))?;
+    let patch_json = resolved.format_patch_json(&prepared.ips_sha);
+    fs::write(slot_dir.join("patch.json"), patch_json.as_bytes())
+        .map_err(|e| format!("write patch.json: {e}"))?;
+
+    // Enable the newly installed code patch by default ONLY when the user has
+    // not already written `config/code_patch_enabled`.
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
+    let toggle_path = config_dir.join(CODE_PATCH_ENABLED_CONFIG);
+    if !toggle_path.exists() {
+        fs::write(&toggle_path, b"1\n")
+            .map_err(|e| format!("write config/{CODE_PATCH_ENABLED_CONFIG}: {e}"))?;
+    }
+    Ok(romfs_count)
+}
+
+/// Fast `< 1 s` patch-only install against an existing Switch SD card installation
+/// (no `.3ds`/`.cci`/`.cia`/`.cxi` ROM dump required!).
+///
+/// Reads vanilla `game/code.bin` + `game/exheader.bin` directly from the existing
+/// install, compiles ONLY `game/patches/code_patch/`, copies any companion `romfs/`
+/// overlay files, and sets `config/code_patch_enabled` = `1\n` if unset -- never
+/// modifying `game/code.bin`, `game/romfs.bin`, `savedata/`, `textures/`, or
+/// `shadercache/`.
+pub fn run_switch_patch_install(
+    opts: &SwitchPatchInstallOptions,
+) -> Result<SwitchSetupSummary, String> {
+    let t0 = Instant::now();
+    let theme = Theme::for_stdout();
+    let game_cfg = resolve_game_config(opts.game_config_path.as_deref())?;
+
+    if !is_existing_switch_install_dir(&opts.install_dir, &game_cfg) {
+        return Err(format!(
+            "no existing Switch game install found at {}",
+            opts.install_dir.display()
+        ));
+    }
+
+    let game_dir = opts.install_dir.join("game");
+    let config_dir = opts.install_dir.join("config");
+    let vanilla_code = fs::read(game_dir.join("code.bin"))
+        .map_err(|e| format!("read existing game/code.bin: {e}"))?;
+    let vanilla_exheader = fs::read(game_dir.join("exheader.bin"))
+        .map_err(|e| format!("read existing game/exheader.bin: {e}"))?;
+    let vanilla_code_hash = starboard_arm32::sha256::sha256_hex(&vanilla_code);
+    let program_id = program_id_from_exheader(&vanilla_exheader);
+
+    let mut search_dirs = opts.extra_patch_search_dirs.clone();
+    search_dirs.push(opts.install_dir.clone());
+    let resolved = match opts.ips_patch_path {
+        Some(ref explicit) => resolve_explicit_code_patch(
+            explicit,
+            None,
+            &vanilla_code,
+            program_id,
+        )?,
+        None => discover_code_patch(None, &search_dirs, &vanilla_code, program_id)?
+            .ok_or_else(|| {
+                format!(
+                    "existing Switch install found at {}, but no code patch (.bps, .ips, patch folder, or patch .zip) was found.\n\
+                     Place a code patch next to this tool (or pass --patch <PATH>) and run it again.",
+                    opts.install_dir.display()
+                )
+            })?,
+    };
+
+    theme.print_banner(
+        &game_cfg.display_name,
+        "Nintendo Switch code patch setup",
+    );
+
+    let s1 = Instant::now();
+    theme.print_step_progress(1, 2, "Reading existing install and applying code patch...", 20);
+    let prepared_patch = prepare_patched_buffers(&vanilla_code, &vanilla_exheader, &resolved)?;
+    let slot_dir = code_patch_slot_dir(&game_dir);
+    let slot_plugin_path = slot_dir.join(&game_cfg.plugin_name);
+    prepare_slot_dir_and_inputs(&slot_dir, &prepared_patch)?;
+    theme.print_step_done(
+        1,
+        2,
+        "Verified existing install and prepared code patch",
+        s1.elapsed().as_secs_f64(),
+    );
+    theme.print_detail(&format!(
+        "{} ({}, {} {}, {} bytes, variant={})",
+        resolved.name,
+        prepared_patch.stats.format,
+        prepared_patch.stats.records,
+        if prepared_patch.stats.records == 1 {
+            "record"
+        } else {
+            "records"
+        },
+        prepared_patch.stats.bytes_written,
+        resolved.variant,
+    ));
+
+    let s2 = Instant::now();
+    theme.print_step_progress(2, 2, "Compiling patched AOT plugin...", 60);
+    let patch_plugin_out = compile_switch_aot_plugin(
+        &prepared_patch.code_bytes,
+        &prepared_patch.exheader_bytes,
+        &vanilla_code_hash,
+        prepared_patch.extended_code_range,
+        &game_cfg,
+        &slot_plugin_path,
+        opts.jobs,
+        opts.sample_profile,
+    )?;
+    let romfs_files = finalize_code_patch_slot(
+        &game_dir,
+        &config_dir,
+        &slot_dir,
+        &game_cfg,
+        &resolved,
+        &prepared_patch,
+    )?;
+    theme.print_step_done(
+        2,
+        2,
+        &format!(
+            "Installed side-by-side code patch ({} {})",
+            crate::ui::format_count(patch_plugin_out.total_functions),
+            if patch_plugin_out.total_functions == 1 {
+                "function"
+            } else {
+                "functions"
+            },
+        ),
+        s2.elapsed().as_secs_f64(),
+    );
+    if romfs_files > 0 {
+        theme.print_detail(&format!(
+            "Staged {romfs_files} companion RomFS overlay {} in game/{CODE_PATCH_SUBDIR}/romfs",
+            if romfs_files == 1 { "file" } else { "files" },
+        ));
+    }
+
+    let vanilla_plugin_path = game_dir.join(&game_cfg.plugin_name);
+    let vanilla_plugin_bytes = fs::metadata(&vanilla_plugin_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    let nro_copied = opts.install_dir.join(&game_cfg.nro_name).is_file();
+
+    Ok(SwitchSetupSummary {
+        display_name: game_cfg.display_name,
+        sd_dir: game_cfg.sd_dir,
+        nro_name: game_cfg.nro_name,
+        sm3dl_dir: opts.install_dir.clone(),
+        plugin_path: vanilla_plugin_path,
+        plugin_bytes: vanilla_plugin_bytes,
+        nro_copied,
+        icon_patched: false,
+        ips_patch_applied: Some((resolved.patch_filename.clone(), prepared_patch.stats.records)),
+        code_patch_slot_dir: Some(slot_dir),
+        code_patch_plugin_path: Some(slot_plugin_path),
+        code_patch_plugin_bytes: patch_plugin_out.elf_stats.total_bytes,
+        code_patch_functions: patch_plugin_out.total_functions,
+        code_patch_name: Some(resolved.name),
+        code_patch_variant: Some(resolved.variant),
+        code_patch_romfs_files: romfs_files,
+        patch_only_fast_path: true,
+        total_functions: patch_plugin_out.total_functions,
+        shaders_compiled: 0,
+        shaders_reused: false,
+        shader_pack_bytes: 0,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
 pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary, String> {
     let t0 = Instant::now();
     let theme = Theme::for_stdout();
     let game_cfg = resolve_game_config(opts.game_config_path.as_deref())?;
 
-    let mut sm3dl_dir = opts.out_sd_root.clone();
-    for seg in game_cfg.sd_dir.split('/') {
-        sm3dl_dir.push(seg);
-    }
+    let sm3dl_dir = join_sd_dir(&opts.out_sd_root, &game_cfg.sd_dir);
 
     // Validate NRO upfront before touching output directory if provided (or if
     // already installed at <sd_dir>/<nro_name> on an existing Switch SD card).
@@ -668,60 +1147,71 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     // Keep the unpatched code SHA-256 so region-specific AOT tables still match
     // even when a user supplies an optional code.ips / code.bps patch.
     let code_hash = &prepared.code_hash;
+    let program_id = program_id_from_exheader(&ex_bytes_buf);
 
-    // Optional Luma3DS-compatible BPS1 / IPS / IPS32 code patch (explicit --ips or
-    // auto-discovered <TITLE_ID>.bps/.ips, luma/titles/<TITLE_ID>/code.bps/.ips,
-    // or code.bps/.ips) plus optional companion exheader.bin segment merge.
-    let resolved_ips_path = match opts.ips_patch_path {
-        Some(ref explicit) => {
-            if explicit.is_dir() {
-                Some(resolve_code_patch_in_dir(explicit, &code_bytes_buf)?)
-            } else if explicit.is_file() {
-                Some(explicit.clone())
-            } else {
-                return Err(format!("code patch not found: {}", explicit.display()));
+    // Optional Luma3DS-compatible BPS1 / IPS / IPS32 code patch (explicit --ips/--patch
+    // or zero-terminal auto-discovered flat files, extracted folders, or `.zip` archives).
+    let mut patch_search_dirs = opts.extra_patch_search_dirs.clone();
+    patch_search_dirs.push(sm3dl_dir.clone());
+    let resolved_patch = match opts.ips_patch_path {
+        Some(ref explicit) => Some(resolve_explicit_code_patch(
+            explicit,
+            Some(&opts.dump_path),
+            &code_bytes_buf,
+            program_id,
+        )?),
+        None => discover_code_patch(
+            Some(&opts.dump_path),
+            &patch_search_dirs,
+            &code_bytes_buf,
+            program_id,
+        )?,
+    };
+
+    let mut in_place_extended_code_range: Option<(u32, u32)> = None;
+    let mut dual_patch_prepared: Option<PreparedPatchBuffers> = None;
+    let mut applied_ips: Option<(String, IpsPatchStats, String)> = None;
+    let slot_dir = code_patch_slot_dir(&game_dir);
+    let slot_plugin_path = slot_dir.join(&game_cfg.plugin_name);
+
+    if let Some(ref resolved) = resolved_patch {
+        let prepared_patch = prepare_patched_buffers(&code_bytes_buf, &ex_bytes_buf, resolved)?;
+        applied_ips = Some((
+            resolved.patch_filename.clone(),
+            prepared_patch.stats.clone(),
+            prepared_patch.ips_sha.clone(),
+        ));
+        if opts.dual_payload {
+            // Keep vanilla `game/code.bin` & `game/exheader.bin` untouched and stage
+            // the patched code + ExHeader inside `game/patches/code_patch/`.
+            prepare_slot_dir_and_inputs(&slot_dir, &prepared_patch)?;
+            dual_patch_prepared = Some(prepared_patch);
+        } else {
+            // Legacy single-payload mode: overwrite `game/code.bin` & `game/exheader.bin`
+            // directly in place.
+            in_place_extended_code_range = prepared_patch.extended_code_range;
+            code_bytes_buf = prepared_patch.code_bytes;
+            ex_bytes_buf = prepared_patch.exheader_bytes;
+            fs::write(&code_path, &code_bytes_buf)
+                .map_err(|e| format!("write patched code.bin: {e}"))?;
+            if prepared_patch.exheader_modified {
+                fs::write(&exheader_path, &ex_bytes_buf)
+                    .map_err(|e| format!("write patched exheader.bin: {e}"))?;
             }
         }
-        None => find_code_ips_patch(&opts.dump_path, program_id_from_exheader(&ex_bytes_buf)),
-    };
-    let mut extended_code_range: Option<(u32, u32)> = None;
-    let applied_ips: Option<(String, IpsPatchStats, String)> = if let Some(ref ips_path) = resolved_ips_path {
-        let orig_code_snapshot = code_bytes_buf.clone();
-        let ips_bytes = fs::read(ips_path)
-            .map_err(|e| format!("read code patch {}: {e}", ips_path.display()))?;
-        let stats = apply_ips_patch(&mut code_bytes_buf, &ips_bytes)
-            .map_err(|e| format!("apply code patch {}: {e}", ips_path.display()))?;
-        let companion_ex_bytes = find_companion_exheader(
-            ips_path,
-            &opts.dump_path,
-            program_id_from_exheader(&ex_bytes_buf),
-        )
-        .map(|p| {
-            fs::read(&p).map_err(|e| format!("read companion exheader {}: {e}", p.display()))
-        })
-        .transpose()?;
-        let ex_outcome = patch_exheader_for_code_patch(
-            &mut ex_bytes_buf,
-            companion_ex_bytes.as_deref(),
-            &orig_code_snapshot,
-            &code_bytes_buf,
-        )?;
-        extended_code_range = ex_outcome.extended_code_range;
-        fs::write(&code_path, &code_bytes_buf)
-            .map_err(|e| format!("write patched code.bin: {e}"))?;
-        if ex_outcome.exheader_modified {
-            fs::write(&exheader_path, &ex_bytes_buf)
-                .map_err(|e| format!("write patched exheader.bin: {e}"))?;
+    } else if opts.dual_payload && slot_dir.exists() {
+        // Removing a code patch and re-running full setup cleanly removes any stale
+        // side-by-side patch slot so no mismatched AOT binary lingers.
+        let _ = fs::remove_dir_all(&slot_dir);
+        if let Some(patches_parent) = slot_dir.parent() {
+            if fs::read_dir(patches_parent)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir(patches_parent);
+            }
         }
-        let label = ips_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ips_path.display().to_string());
-        let ips_sha = starboard_arm32::sha256::sha256_hex(&ips_bytes);
-        Some((label, stats, ips_sha))
-    } else {
-        None
-    };
+    }
 
     let code_bytes: &[u8] = &code_bytes_buf;
     let ex_bytes: &[u8] = &ex_bytes_buf;
@@ -878,53 +1368,32 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         });
 
         let t_aot = Instant::now();
-        let aot_out = (|| {
-            let segs = parse_exheader_segments(ex_bytes)?;
-            let mut disc_opts = DiscoverOptions::for_aot();
-            disc_opts.extended_code_range = extended_code_range;
-            let (disc, _) = discover_program_with_options(code_bytes, ex_bytes, "ctr", disc_opts)?;
-
-            let closed_entries: HashSet<u32> = disc
-                .functions
-                .iter()
-                .filter(|f| f.closed_static_cfg)
-                .map(|f| f.entry)
-                .collect();
-            let mut ext_set: BTreeSet<u32> = BTreeSet::new();
-            for f in &disc.functions {
-                if f.closed_static_cfg {
-                    for &(_, tgt) in &f.direct_calls {
-                        if !closed_entries.contains(&tgt) {
-                            ext_set.insert(tgt);
-                        }
-                    }
-                }
-            }
-            let ext_entries: Vec<u32> = ext_set.into_iter().collect();
-            let excluded_empty: HashSet<u32> = HashSet::new();
-            let ir_funcs = build_ir_from_program(&disc, code_bytes, None, &excluded_empty);
-
-            let mut compile_opts = CompileOptions::default();
-            compile_opts.code_base = segs.text.address;
-            compile_opts.jobs = aot_jobs;
-            compile_opts.emit.sample_profile = opts.sample_profile;
-            // The matched release's own tables when its addresses differ (another region).
-            let (external, excluded) = game_cfg.tables_for_code_sha256(code_hash);
-            compile_opts.external_access = external;
-            compile_opts.excluded_literal_ranges = excluded;
-
-            let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
-                &code_bytes[..segs.text.size]
-            } else {
-                &[]
-            };
-            compile_program_to_switch_plugin(
-                &ir_funcs,
-                &ext_entries,
-                literal_bytes,
+        let aot_out: Result<(SwitchPluginOutput, Option<SwitchPluginOutput>), String> = (|| {
+            let main_out = compile_switch_aot_plugin(
+                code_bytes,
+                ex_bytes,
+                code_hash,
+                in_place_extended_code_range,
+                &game_cfg,
                 &plugin_path,
-                &compile_opts,
-            )
+                aot_jobs,
+                opts.sample_profile,
+            )?;
+            let patched_out = if let Some(ref dp) = dual_patch_prepared {
+                Some(compile_switch_aot_plugin(
+                    &dp.code_bytes,
+                    &dp.exheader_bytes,
+                    code_hash,
+                    dp.extended_code_range,
+                    &game_cfg,
+                    &slot_plugin_path,
+                    aot_jobs,
+                    opts.sample_profile,
+                )?)
+            } else {
+                None
+            };
+            Ok((main_out, patched_out))
         })();
         let aot_sec = t_aot.elapsed().as_secs_f64();
         // Release reserved cores to the shader worker pool immediately (even on error, so no
@@ -941,7 +1410,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             }
             guard.unwrap()
         };
-        if let (Ok(io_sec), Ok(ref plugin_out)) = (io_status, &aot_out) {
+        if let (Ok(io_sec), Ok((ref plugin_out, ref patched_out))) = (io_status, &aot_out) {
             let _ui = ui_lock.lock().unwrap();
             theme.print_step_done(
                 1,
@@ -955,8 +1424,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                 prepared.info.version_name.clone()
             });
             if let Some((ref ips_name, ref ips_stats, _)) = applied_ips {
+                let mode_note = if dual_patch_prepared.is_some() {
+                    format!(" -> game/{CODE_PATCH_SUBDIR}")
+                } else {
+                    String::new()
+                };
                 theme.print_detail(&format!(
-                    "Applied {} code patch: {} ({} {}, {} bytes)",
+                    "Applied {} code patch: {} ({} {}, {} bytes){mode_note}",
                     ips_stats.format,
                     ips_name,
                     ips_stats.records,
@@ -964,16 +1438,21 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     ips_stats.bytes_written,
                 ));
             }
-            theme.print_step_done(
-                2,
-                total_steps,
-                &format!(
+            let step2_msg = if let Some(ref po) = patched_out {
+                format!(
+                    "Compiled {} ({} vanilla + {} patched functions)",
+                    game_cfg.plugin_name,
+                    crate::ui::format_count(plugin_out.total_functions),
+                    crate::ui::format_count(po.total_functions),
+                )
+            } else {
+                format!(
                     "Compiled {} ({} functions)",
                     game_cfg.plugin_name,
                     crate::ui::format_count(plugin_out.total_functions),
-                ),
-                aot_sec,
-            );
+                )
+            };
+            theme.print_step_done(2, total_steps, &step2_msg, aot_sec);
             aot_printed.store(true, Ordering::Release);
         }
 
@@ -982,7 +1461,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     });
 
     let shader_outcome = shader_res?;
-    let plugin_out = aot_res?;
+    let (plugin_out, patched_plugin_out) = aot_res?;
     let _ = s1;
 
     // 3. Report multi-core Switch shader precompilation result.
@@ -1029,11 +1508,37 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         ShaderOutcome::Disabled => {}
     }
 
-    // Final step: resources.o2r, <nro_name>, config defaults, dirs.
+    // Final step: dual-payload patch manifest/RomFS/config, resources.o2r, <nro_name>, config defaults, dirs.
     let s4 = Instant::now();
     theme.print_step_progress(total_steps, total_steps, "Writing Switch SD card files...", 92);
     for dir in [&config_dir, &logs_dir, &savedata_dir, &shadercache_dir] {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+
+    let mut code_patch_slot_out: Option<PathBuf> = None;
+    let mut code_patch_plugin_out_path: Option<PathBuf> = None;
+    let mut code_patch_plugin_bytes = 0usize;
+    let mut code_patch_functions = 0usize;
+    let mut code_patch_name: Option<String> = None;
+    let mut code_patch_variant: Option<String> = None;
+    let mut code_patch_romfs_files = 0usize;
+    if let (Some(ref resolved), Some(ref dp), Some(ref po)) =
+        (&resolved_patch, &dual_patch_prepared, &patched_plugin_out)
+    {
+        code_patch_romfs_files = finalize_code_patch_slot(
+            &game_dir,
+            &config_dir,
+            &slot_dir,
+            &game_cfg,
+            resolved,
+            dp,
+        )?;
+        code_patch_slot_out = Some(slot_dir.clone());
+        code_patch_plugin_out_path = Some(slot_plugin_path.clone());
+        code_patch_plugin_bytes = po.elf_stats.total_bytes;
+        code_patch_functions = po.total_functions;
+        code_patch_name = Some(resolved.name.clone());
+        code_patch_variant = Some(resolved.variant.clone());
     }
 
     let o2r_bytes = build_store_zip(&[
@@ -1132,6 +1637,11 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             ips_stats.format, ips_stats.records, ips_stats.bytes_written,
         ));
     }
+    if let (Some(ref name), Some(ref variant)) = (&code_patch_name, &code_patch_variant) {
+        build_info.push_str(&format!(
+            "code patch slot: game/{CODE_PATCH_SUBDIR} (name={name}, variant={variant}, romfs_files={code_patch_romfs_files}, functions={code_patch_functions}, bytes={code_patch_plugin_bytes})\n",
+        ));
+    }
     fs::write(logs_dir.join("build-info.txt"), build_info.as_bytes())
         .map_err(|e| format!("write logs/build-info.txt: {e}"))?;
 
@@ -1164,6 +1674,14 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         nro_copied,
         icon_patched,
         ips_patch_applied: applied_ips.map(|(name, stats, _)| (name, stats.records)),
+        code_patch_slot_dir: code_patch_slot_out,
+        code_patch_plugin_path: code_patch_plugin_out_path,
+        code_patch_plugin_bytes,
+        code_patch_functions,
+        code_patch_name,
+        code_patch_variant,
+        code_patch_romfs_files,
+        patch_only_fast_path: false,
         total_functions: plugin_out.total_functions,
         shaders_compiled,
         shaders_reused,
@@ -1521,6 +2039,12 @@ mod tests {
 
         // A downloaded Starboard release zip in the same folder should not trigger a false hint.
         fs::write(root.join("sm3dl-switch-0.1.3-windows-x64.zip"), b"zip").unwrap();
+        let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
+        assert!(!msg.contains("Found archive"), "{msg}");
+
+        // A code patch zip should also not trigger a false "extract ROM" hint.
+        let patch_zip = build_store_zip(&[("v110/3ds/code.bps", b"BPS1stub")]);
+        fs::write(root.join("example_patch_v1.zip"), &patch_zip).unwrap();
         let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
         assert!(!msg.contains("Found archive"), "{msg}");
 
