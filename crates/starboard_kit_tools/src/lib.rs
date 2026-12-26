@@ -695,6 +695,86 @@ mod tests {
     }
 
     #[test]
+    fn switch_setup_in_place_clears_stale_slot_and_fast_patch_hints_modified_code() {
+        let dir = tmp_dir("inplace_cleanup_and_hint");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        let mut patched_code = code.clone();
+        patched_code[0..4].copy_from_slice(&0xE3A0_002Au32.to_le_bytes());
+        let bps = build_bps1_patch(&code, &patched_code);
+        let patch_path = dir.join("code.bps");
+        fs::write(&patch_path, &bps).unwrap();
+
+        let sd_root = dir.join("sd");
+        let slot_dir = sd_root.join("switch/demo/game/patches/code_patch");
+
+        // 1. Dual-payload setup stages `game/patches/code_patch/`.
+        switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: Some(patch_path.clone()),
+            extra_patch_search_dirs: Vec::new(),
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.3.0".to_string()),
+            shader_pack_tool: None,
+            skip_shaders: true,
+        })
+        .expect("dual-payload setup");
+        assert!(slot_dir.is_dir());
+
+        // 2. Switching to --in-place-patch on the same SD tree removes the stale slot.
+        switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: Some(patch_path.clone()),
+            extra_patch_search_dirs: Vec::new(),
+            dual_payload: false,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.3.0".to_string()),
+            shader_pack_tool: None,
+            skip_shaders: true,
+        })
+        .expect("in-place setup");
+        assert!(!slot_dir.exists(), "stale dual-payload slot must be cleared in --in-place-patch mode");
+
+        // 3. Running fast patch install against that in-place-patched game/code.bin hints clearly
+        //    that game/code.bin does not match a known vanilla release.
+        let install_dir = sd_root.join("switch/demo");
+        let err = match switch_setup::run_switch_patch_install(
+            &switch_setup::SwitchPatchInstallOptions {
+                install_dir,
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: Some(patch_path.clone()),
+                extra_patch_search_dirs: Vec::new(),
+                jobs: 1,
+                sample_profile: false,
+            },
+        ) {
+            Ok(_) => panic!("bps targeting vanilla code must fail against already-patched code.bin"),
+            Err(e) => e,
+        };
+        assert!(err.contains("--in-place-patch"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn repo_contains_no_private_or_third_party_title_references() {
         fn fnv1a64(s: &str) -> u64 {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;

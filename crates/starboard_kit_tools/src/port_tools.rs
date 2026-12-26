@@ -33,7 +33,9 @@ pub fn shader_text_key(stage: u32, text: &[u8]) -> u64 {
     value
 }
 
-pub fn read_pgs1(path: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+pub type Pgs1Sources = (Vec<u8>, Vec<u8>);
+
+pub fn read_pgs1(path: &Path) -> Result<Option<Pgs1Sources>, String> {
     let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if data.len() < 12 {
         return Ok(None);
@@ -180,7 +182,7 @@ impl Default for ShaderPackOptions {
             in_packs: Vec::new(),
             output: None,
             uam: "/opt/devkitpro/tools/bin/uam".into(),
-            jobs: cpus.min(8).max(1),
+            jobs: cpus.clamp(1, 8),
             selftest: false,
         }
     }
@@ -423,7 +425,7 @@ pub fn run_save_craft(
     } else {
         let primary = PathBuf::from("work/console-logs/2026-11-28-0148/savedata/GameData.bin");
         let save100 = PathBuf::from("work/save-100/GameData.bin");
-        if (cursor_val.map_or(false, |v| v >= 0x49) || !primary.exists()) && save100.exists() {
+        if (cursor_val.is_some_and(|v| v >= 0x49) || !primary.exists()) && save100.exists() {
             save100
         } else {
             primary
@@ -435,7 +437,7 @@ pub fn run_save_craft(
         return Err(format!("{}: save file too small", src_path.display()));
     }
     let src_str = src_path.to_string_lossy();
-    let default_records = if src_str.contains("save-100") || cursor_val.map_or(false, |v| v >= 0x49) {
+    let default_records = if src_str.contains("save-100") || cursor_val.is_some_and(|v| v >= 0x49) {
         0usize
     } else {
         136usize

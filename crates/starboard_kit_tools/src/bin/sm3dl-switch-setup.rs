@@ -16,32 +16,34 @@ use starboard_kit_tools::ips::looks_like_code_patch_path;
 use starboard_kit_tools::shader_pack::find_shader_pack_tool;
 use starboard_kit_tools::switch_setup::{
     default_out_sd_root, find_default_nro_named, find_existing_switch_install, locate_dump,
-    no_dump_found_message_for_tool_in_dirs, resolve_game_config, run_switch_patch_install,
-    run_switch_setup, setup_tool_name, wait_before_console_closes, SwitchPatchInstallOptions,
-    SwitchSetupOptions,
+    no_dump_found_message_for_tool_in_dirs, resolve_existing_switch_install_target,
+    resolve_game_config, run_switch_patch_install, run_switch_setup, setup_tool_name,
+    wait_before_console_closes, SwitchPatchInstallOptions, SwitchSetupOptions,
 };
 use starboard_kit_tools::ui::{format_count, init_terminal, Theme};
 
-fn resolve_tool_identity(game_config_path: Option<&PathBuf>) -> (String, String, String) {
+fn resolve_tool_identity(game_config_path: Option<&PathBuf>) -> (String, String, String, String) {
     match resolve_game_config(game_config_path.map(|p| p.as_path())) {
         Ok(cfg) => (
             cfg.display_name,
             setup_tool_name(&cfg.slug),
             cfg.nro_name,
+            cfg.sd_dir,
         ),
         Err(_) => (
             "Nintendo Switch Port".to_string(),
             "sm3dl-switch-setup".to_string(),
             "<nro_name>".to_string(),
+            "switch/<slug>".to_string(),
         ),
     }
 }
 
-fn game_config_arg(args: &[String]) -> Option<PathBuf> {
+fn game_config_arg(raw_args: &[OsString], args: &[String]) -> Option<PathBuf> {
     let mut i = 0;
     while i + 1 < args.len() {
         if args[i] == "--game-config" {
-            return Some(PathBuf::from(&args[i + 1]));
+            return Some(PathBuf::from(raw_args[i + 1].clone()));
         }
         i += 1;
     }
@@ -50,7 +52,7 @@ fn game_config_arg(args: &[String]) -> Option<PathBuf> {
 
 fn print_usage(game_config_path: Option<&PathBuf>) {
     let theme = Theme::for_stderr();
-    let (title, tool_name, nro_name) = resolve_tool_identity(game_config_path);
+    let (title, tool_name, nro_name, sd_dir) = resolve_tool_identity(game_config_path);
     eprint!(
         "{}",
         theme.format_banner(
@@ -60,10 +62,12 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
     );
     eprintln!(
         "\nUsage:\n\
-         \x20 {tool_name} [DUMP] [--nro PATH] [--out DIR] [options]\n\n\
+         \x20 {tool_name} [DUMP] [PATCH] [--nro PATH] [--out DIR] [options]\n\n\
          Arguments:\n\
          \x20 DUMP                 Path to your decrypted .3ds, .cci, .cia, .cxi, or extracted folder\n\
-         \x20                      (auto-detected if a single dump sits next to this tool)\n\n\
+         \x20                      (auto-detected if a single dump sits next to this tool; you may also\n\
+         \x20                      pass or drop an existing Switch SD folder to install a code patch)\n\
+         \x20 PATCH                Optional code patch (.bps/.ips, mod folder, or .zip) alongside DUMP\n\n\
          Options:\n\
          \x20 --nro PATH           Path to dump-free runtime NRO (default: ./{nro_name} next to tool)\n\
          \x20 --out DIR            Output SD card root directory (default: ./sd, or sd next to\n\
@@ -72,7 +76,7 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
          \x20 --ips, --patch PATH  Apply a Luma3DS code patch (.bps/.ips file, mod folder, or .zip archive)\n\
-         \x20                      (auto-discovered next to dump, next to tool, or in <sd>/<sd_dir>/;\n\
+         \x20                      (auto-discovered next to dump, next to tool, or in <sd>/{sd_dir}/;\n\
          \x20                      installed side-by-side in game/patches/code_patch/ and toggleable in Settings)\n\
          \x20 --in-place-patch     Overwrite game/code.bin & plugin directly instead of side-by-side dual payload\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
@@ -87,10 +91,10 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
 
 fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), String> {
     // Paths may be any bytes the OS allows (not only UTF-8): options are text,
-    // a dump path is kept as the OS gave it.
+    // path arguments are kept as the OS gave them.
     let args: Vec<String> = raw_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        print_usage(game_config_arg(&args).as_ref());
+        print_usage(game_config_arg(&raw_args, &args).as_ref());
         return Ok(());
     }
 
@@ -99,7 +103,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
-    let mut dump_path: Option<PathBuf> = None;
+    let mut positional: Vec<PathBuf> = Vec::new();
     let mut nro_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut game_config_path: Option<PathBuf> = None;
@@ -118,26 +122,34 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        let next = |idx: &mut usize, flag: &str| -> Result<String, String> {
+        let next_str = |idx: &mut usize, flag: &str| -> Result<String, String> {
             *idx += 1;
             args.get(*idx)
                 .cloned()
                 .ok_or_else(|| format!("missing argument for {flag}"))
         };
+        let next_path = |idx: &mut usize, flag: &str| -> Result<PathBuf, String> {
+            *idx += 1;
+            raw_args
+                .get(*idx)
+                .cloned()
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("missing argument for {flag}"))
+        };
         match a {
-            "--nro" => nro_path = Some(PathBuf::from(next(&mut i, a)?)),
-            "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
-            "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
-            "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
-            "--ips" | "--patch" => ips_patch_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--nro" => nro_path = Some(next_path(&mut i, a)?),
+            "--out" | "-o" => out_dir = Some(next_path(&mut i, a)?),
+            "--game-config" => game_config_path = Some(next_path(&mut i, a)?),
+            "--supported" => supported_path = Some(next_path(&mut i, a)?),
+            "--ips" | "--patch" => ips_patch_path = Some(next_path(&mut i, a)?),
             "--in-place-patch" => in_place_patch = true,
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
-            "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
+            "--shader-pack-tool" => shader_pack_tool = Some(next_path(&mut i, a)?),
             "--skip-shaders" => skip_shaders = true,
-            "--version" => version_override = Some(next(&mut i, a)?),
+            "--version" => version_override = Some(next_str(&mut i, a)?),
             "--jobs" | "-j" => {
-                jobs = next(&mut i, a)?
+                jobs = next_str(&mut i, a)?
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --jobs: {e}"))?;
                 if jobs == 0 {
@@ -147,24 +159,76 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other} (run with --help)"));
             }
-            pos => {
-                if dump_path.is_some() {
-                    return Err(format!("unexpected extra argument: {pos}"));
-                }
-                dump_path = Some(PathBuf::from(raw_args[i].clone()));
+            _ => {
+                positional.push(PathBuf::from(raw_args[i].clone()));
             }
         }
         i += 1;
     }
 
-    let (_, tool_name, _) = resolve_tool_identity(game_config_path.as_ref());
+    let (_, tool_name, _, _) = resolve_tool_identity(game_config_path.as_ref());
 
-    // If the user dragged and dropped a code patch (.bps/.ips/patch .zip/patch folder)
-    // onto the setup executable as the positional argument, treat it as --patch!
-    if ips_patch_path.is_none() {
-        if let Some(ref candidate) = dump_path {
-            if looks_like_code_patch_path(candidate) {
-                ips_patch_path = dump_path.take();
+    // Resolve 0, 1, or 2 positional arguments so users can drop either a dump,
+    // a code patch, an existing Switch SD folder, OR both a dump/SD folder and
+    // a code patch together (in either order) onto the setup tool!
+    let mut dump_path: Option<PathBuf> = None;
+    match positional.len() {
+        0 => {}
+        1 => {
+            let only = positional.remove(0);
+            if ips_patch_path.is_none() && looks_like_code_patch_path(&only) {
+                ips_patch_path = Some(only);
+            } else {
+                dump_path = Some(only);
+            }
+        }
+        2 => {
+            let second = positional.pop().unwrap();
+            let first = positional.pop().unwrap();
+            if ips_patch_path.is_some() {
+                return Err(format!("unexpected extra argument: {}", second.display()));
+            }
+            let first_patch = looks_like_code_patch_path(&first);
+            let second_patch = looks_like_code_patch_path(&second);
+            match (first_patch, second_patch) {
+                (true, false) => {
+                    ips_patch_path = Some(first);
+                    dump_path = Some(second);
+                }
+                (false, true) => {
+                    dump_path = Some(first);
+                    ips_patch_path = Some(second);
+                }
+                (true, true) => {
+                    return Err(format!(
+                        "two code patches supplied ('{}' and '{}'); pass at most one code patch",
+                        first.display(),
+                        second.display(),
+                    ));
+                }
+                (false, false) => {
+                    return Err(format!("unexpected extra argument: {}", second.display()));
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unexpected extra argument: {}",
+                positional[2].display()
+            ));
+        }
+    }
+
+    // If the user dragged or passed an existing Switch SD folder (e.g. `sd/` or
+    // `switch/<slug>/`), route directly to the < 1s existing-install patch path!
+    let mut explicit_existing_install: Option<(PathBuf, PathBuf)> = None;
+    if let Some(ref candidate) = dump_path {
+        if candidate.is_dir() {
+            if let Ok(cfg) = resolve_game_config(game_config_path.as_deref()) {
+                if let Some(target) = resolve_existing_switch_install_target(candidate, &cfg) {
+                    explicit_existing_install = Some(target);
+                    dump_path = None;
+                }
             }
         }
     }
@@ -189,9 +253,13 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         dirs
     };
 
-    let located_dump = match dump_path {
-        Some(p) => Some((p, false)),
-        None => locate_dump(&cwd, exe_dir.as_deref())?,
+    let located_dump = if explicit_existing_install.is_some() {
+        None
+    } else {
+        match dump_path {
+            Some(p) => Some((p, false)),
+            None => locate_dump(&cwd, exe_dir.as_deref())?,
+        }
     };
 
     let (summary, out_sd_root) = if let Some((dump_path, dump_next_to_tool)) = located_dump {
@@ -234,13 +302,16 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         // No .3ds/.cci/.cia/.cxi dump present: check for an existing Switch SD
         // installation so users can add a code patch in < 1s without their ROM!
         let cfg = resolve_game_config(game_config_path.as_deref())?;
-        if let Some((existing_sd_root, existing_install_dir)) = find_existing_switch_install(
-            out_dir.as_deref(),
-            &cwd,
-            exe_dir.as_deref(),
-            started_by_file_manager,
-            &cfg,
-        ) {
+        let existing_install = explicit_existing_install.or_else(|| {
+            find_existing_switch_install(
+                out_dir.as_deref(),
+                &cwd,
+                exe_dir.as_deref(),
+                started_by_file_manager,
+                &cfg,
+            )
+        });
+        if let Some((existing_sd_root, existing_install_dir)) = existing_install {
             let prefer_exe = started_by_file_manager
                 || exe_dir
                     .as_deref()
@@ -417,6 +488,17 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             ),
         );
     }
+    if !summary.skipped_code_patches.is_empty() {
+        let noun = if summary.skipped_code_patches.len() == 1 {
+            "Code patch"
+        } else {
+            "Code patches"
+        };
+        theme.print_warn(&format!(
+            "{noun} skipped ({}): did not match this dump's region or revision, so vanilla was built.",
+            summary.skipped_code_patches.join(", "),
+        ));
+    }
     if summary.nro_copied {
         theme.print_kv(
             "Runtime",
@@ -485,7 +567,7 @@ fn main() {
     let console_processes = console_process_count();
     let wait = cfg!(windows) && wait_before_console_closes(console_processes, raw_args.is_empty());
     let args_lossy: Vec<String> = raw_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let (_, tool_name, _) = resolve_tool_identity(game_config_arg(&args_lossy).as_ref());
+    let (_, tool_name, _, _) = resolve_tool_identity(game_config_arg(&raw_args, &args_lossy).as_ref());
     let result = run(raw_args, console_processes == 1);
     if let Err(e) = &result {
         Theme::for_stderr().eprint_err(&format!("{tool_name} error"), e);

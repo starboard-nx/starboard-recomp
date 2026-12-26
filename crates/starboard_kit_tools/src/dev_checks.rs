@@ -118,7 +118,7 @@ pub fn identify_pica_shader_source(source: &str) -> (String, String, usize) {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
-enum JVal {
+pub(crate) enum JVal {
     Null,
     Bool(bool),
     Int(i64),
@@ -126,6 +126,16 @@ enum JVal {
     Str(String),
     Arr(Vec<JVal>),
     Obj(BTreeMap<String, JVal>),
+}
+
+pub(crate) fn parse_json_str(text: &str) -> Result<JVal, String> {
+    let mut parser = JsonParser::new(text);
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.i != parser.bytes.len() {
+        return Err(format!("trailing bytes at offset {}", parser.i));
+    }
+    Ok(val)
 }
 
 struct JsonParser<'a> {
@@ -660,8 +670,8 @@ pub fn format_console_log_summary(dir: &Path) -> Result<String, String> {
             (Some(h), Some(p)) if h > p => Some(h - p),
             _ => hf,
         };
-        let base_gip = prev_gip.or_else(|| if hf.map_or(false, |h| h <= 200.0) { Some(0.0) } else { None });
-        let base_lb = prev_lb.or_else(|| if hf.map_or(false, |h| h <= 200.0) { Some(0.0) } else { None });
+        let base_gip = prev_gip.or_else(|| if hf.is_some_and(|h| h <= 200.0) { Some(0.0) } else { None });
+        let base_lb = prev_lb.or_else(|| if hf.is_some_and(|h| h <= 200.0) { Some(0.0) } else { None });
         if let (Some(g), Some(bg), Some(dh)) = (gip, base_gip, d_hf) {
             if dh != 0.0 {
                 f.insert("_guest_in_pica_ms".into(), format!("{}", (g - bg) * 1000.0 / dh));

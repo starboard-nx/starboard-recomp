@@ -180,7 +180,7 @@ impl ZipArchive {
         if cd_size > MAX_CD_BYTES {
             return Err(format!("ZIP central directory too large ({cd_size} bytes)"));
         }
-        if cd_offset.checked_add(cd_size).map_or(true, |end| end > file_len) {
+        if cd_offset.checked_add(cd_size).is_none_or(|end| end > file_len) {
             return Err("ZIP central directory extends past end of file".into());
         }
 
@@ -273,7 +273,7 @@ impl ZipArchive {
         if ent
             .local_header_offset
             .checked_add(30)
-            .map_or(true, |end| end > self.file_len)
+            .is_none_or(|end| end > self.file_len)
         {
             return Err(format!("ZIP local header for '{}' out of bounds", ent.name));
         }
@@ -298,7 +298,7 @@ impl ZipArchive {
             .ok_or_else(|| format!("ZIP data offset overflow for '{}'", ent.name))?;
         if data_off
             .checked_add(ent.compressed_size)
-            .map_or(true, |end| end > self.file_len)
+            .is_none_or(|end| end > self.file_len)
         {
             return Err(format!("ZIP payload for '{}' extends past EOF", ent.name));
         }

@@ -94,7 +94,7 @@ pub fn count_elf_gcs_instructions(data: &[u8]) -> Result<(usize, usize), String>
     let mut popm_count = 0usize;
     for (sh_offset, sh_size) in sections {
         let slice = &data[sh_offset..sh_offset + sh_size];
-        for chunk in slice.chunks_exact(4) {
+        for chunk in slice.as_chunks::<4>().0 {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let masked = word & MASK_GCSPR_MRS;
             if masked == MATCH_GCSPR_MRS {

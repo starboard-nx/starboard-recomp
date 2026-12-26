@@ -121,7 +121,7 @@ fn parse_segment(exheader: &[u8], off: usize, name: &str) -> Result<Seg, String>
         physical_pages: u32_le(exheader, off + 4)?,
         code_size: u32_le(exheader, off + 8)?,
     };
-    if seg.address % PAGE_SIZE != 0 {
+    if !seg.address.is_multiple_of(PAGE_SIZE) {
         return Err(format!("{name} address is not page aligned"));
     }
     if seg.physical_pages == 0 {

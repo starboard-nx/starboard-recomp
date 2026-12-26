@@ -37,8 +37,9 @@ use crate::ctr_extract::{
     load_supported_versions, prepare_dump_for_setup, program_id_from_exheader, SupportedVersion,
 };
 use crate::ips::{
-    apply_ips_patch, discover_code_patch_detailed, looks_like_code_patch_zip,
-    patch_exheader_for_code_patch, resolve_explicit_code_patch, IpsPatchStats, ResolvedCodePatch,
+    apply_ips_patch, discover_code_patch_detailed, find_code_patch_hint_in_dir,
+    looks_like_code_patch_zip, patch_exheader_for_code_patch, resolve_explicit_code_patch,
+    IpsPatchStats, ResolvedCodePatch,
 };
 use crate::manifest::{build_process_manifest, build_process_manifest_with_source_paths};
 use crate::shader_pack::{
@@ -498,6 +499,32 @@ fn find_unextracted_archive_in_dir(dir: &Path) -> Option<String> {
     archives.into_iter().next()
 }
 
+fn find_compressed_z3ds_in_dir(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut found = Vec::new();
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let fname_str = fname.to_string_lossy();
+        if fname_str.starts_with('.') {
+            continue;
+        }
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "z3ds" | "zcci" | "zcia" | "zcxi") {
+            found.push(fname_str.into_owned());
+        }
+    }
+    found.sort();
+    found.into_iter().next()
+}
+
 /// Whether `dir` is a folder that an archive program unpacks a single file to
 /// when that file is opened from inside the archive: Windows Explorer
 /// (`%TEMP%\Temp1_<archive>.zip\...`), 7-Zip (`%TEMP%\7zO<hex>`), WinRAR
@@ -550,7 +577,7 @@ pub fn no_dump_found_message_for_tool_in_dirs(
             dir.display()
         );
     }
-    let archive_hint = cwd
+    let extra_hint = cwd
         .and_then(find_unextracted_archive_in_dir)
         .or_else(|| exe_dir.and_then(find_unextracted_archive_in_dir))
         .map(|name| {
@@ -558,11 +585,29 @@ pub fn no_dump_found_message_for_tool_in_dirs(
                 "\nFound archive '{name}': extract your decrypted .3ds / .cci / .cia / .cxi dump from it first."
             )
         })
+        .or_else(|| {
+            cwd.and_then(find_compressed_z3ds_in_dir)
+                .or_else(|| exe_dir.and_then(find_compressed_z3ds_in_dir))
+                .map(|name| {
+                    format!(
+                        "\nFound compressed Z3DS image '{name}': decompress it to a standard decrypted .3ds / .cci / .cia / .cxi first."
+                    )
+                })
+        })
+        .or_else(|| {
+            cwd.and_then(find_code_patch_hint_in_dir)
+                .or_else(|| exe_dir.and_then(find_code_patch_hint_in_dir))
+                .map(|name| {
+                    format!(
+                        "\nFound code patch '{name}': place your decrypted dump here, or pass\n  {tool} --out <path-to-your-switch-sd-card> to add it to an existing Switch install."
+                    )
+                })
+        })
         .unwrap_or_default();
     format!(
         "no game dump supplied or found in the current folder.\n\
          Pass your decrypted .3ds / .cci / .cia / .cxi file (or extracted dump folder):\n\
-         \x20 {tool} <path-to-your-dump.3ds>{archive_hint}"
+         \x20 {tool} <path-to-your-dump.3ds>{extra_hint}"
     )
 }
 
@@ -645,6 +690,26 @@ pub fn is_existing_switch_install_dir(install_dir: &Path, game_cfg: &StarboardGa
     game_dir.join(&game_cfg.process_manifest_name).is_file()
         || game_dir.join(&game_cfg.plugin_name).is_file()
         || game_dir.join("exefs").join("icon").is_file()
+}
+
+/// If `path` points at an existing Switch SD card root (`<path>/<sd_dir>/game/...`)
+/// or directly at an existing title folder (`<path>/game/...`) -- and is not an
+/// extracted 3DS dump directory itself -- return `(out_sd_root, install_dir)`.
+pub fn resolve_existing_switch_install_target(
+    path: &Path,
+    game_cfg: &StarboardGameConfig,
+) -> Option<(PathBuf, PathBuf)> {
+    if !path.is_dir() || is_extracted_dump_dir(path) {
+        return None;
+    }
+    let nested = join_sd_dir(path, &game_cfg.sd_dir);
+    if is_existing_switch_install_dir(&nested, game_cfg) {
+        return Some((path.to_path_buf(), nested));
+    }
+    if is_existing_switch_install_dir(path, game_cfg) {
+        return Some((path.to_path_buf(), path.to_path_buf()));
+    }
+    None
 }
 
 /// Locate an existing Switch SD card installation when no `.3ds`/`.cci`/`.cia`/`.cxi`
@@ -745,20 +810,22 @@ fn prepare_patched_buffers(
     })
 }
 
-fn compile_switch_aot_plugin(
-    code_bytes: &[u8],
-    ex_bytes: &[u8],
-    vanilla_code_hash: &str,
+struct AotCompileRequest<'a> {
+    code_bytes: &'a [u8],
+    ex_bytes: &'a [u8],
+    vanilla_code_hash: &'a str,
     extended_code_range: Option<(u32, u32)>,
-    game_cfg: &StarboardGameConfig,
-    plugin_path: &Path,
+    game_cfg: &'a StarboardGameConfig,
+    plugin_path: &'a Path,
     jobs: usize,
     sample_profile: bool,
-) -> Result<SwitchPluginOutput, String> {
-    let segs = parse_exheader_segments(ex_bytes)?;
+}
+
+fn compile_switch_aot_plugin(req: &AotCompileRequest<'_>) -> Result<SwitchPluginOutput, String> {
+    let segs = parse_exheader_segments(req.ex_bytes)?;
     let mut disc_opts = DiscoverOptions::for_aot();
-    disc_opts.extended_code_range = extended_code_range;
-    let (disc, _) = discover_program_with_options(code_bytes, ex_bytes, "ctr", disc_opts)?;
+    disc_opts.extended_code_range = req.extended_code_range;
+    let (disc, _) = discover_program_with_options(req.code_bytes, req.ex_bytes, "ctr", disc_opts)?;
 
     let closed_entries: HashSet<u32> = disc
         .functions
@@ -778,19 +845,21 @@ fn compile_switch_aot_plugin(
     }
     let ext_entries: Vec<u32> = ext_set.into_iter().collect();
     let excluded_empty: HashSet<u32> = HashSet::new();
-    let ir_funcs = build_ir_from_program(&disc, code_bytes, None, &excluded_empty);
+    let ir_funcs = build_ir_from_program(&disc, req.code_bytes, None, &excluded_empty);
 
-    let mut compile_opts = CompileOptions::default();
-    compile_opts.code_base = segs.text.address;
-    compile_opts.jobs = jobs.max(1);
-    compile_opts.emit.sample_profile = sample_profile;
     // The matched release's own tables when its addresses differ (another region).
-    let (external, excluded) = game_cfg.tables_for_code_sha256(vanilla_code_hash);
-    compile_opts.external_access = external;
-    compile_opts.excluded_literal_ranges = excluded;
+    let (external, excluded) = req.game_cfg.tables_for_code_sha256(req.vanilla_code_hash);
+    let mut compile_opts = CompileOptions {
+        code_base: segs.text.address,
+        jobs: req.jobs.max(1),
+        external_access: external,
+        excluded_literal_ranges: excluded,
+        ..CompileOptions::default()
+    };
+    compile_opts.emit.sample_profile = req.sample_profile;
 
-    let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
-        &code_bytes[..segs.text.size]
+    let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= req.code_bytes.len() {
+        &req.code_bytes[..segs.text.size]
     } else {
         &[]
     };
@@ -798,7 +867,7 @@ fn compile_switch_aot_plugin(
         &ir_funcs,
         &ext_entries,
         literal_bytes,
-        plugin_path,
+        req.plugin_path,
         &compile_opts,
     )
 }
@@ -809,6 +878,47 @@ fn code_patch_slot_dir(game_dir: &Path) -> PathBuf {
         p.push(seg);
     }
     p
+}
+
+fn remove_code_patch_slot(slot_dir: &Path) {
+    if slot_dir.exists() {
+        let _ = fs::remove_dir_all(slot_dir);
+    }
+    if let Some(patches_parent) = slot_dir.parent() {
+        if fs::read_dir(patches_parent)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(patches_parent);
+        }
+    }
+}
+
+fn swap_staged_code_patch_slot(staging_dir: &Path, slot_dir: &Path) -> Result<(), String> {
+    let mut bak_name = slot_dir.as_os_str().to_os_string();
+    bak_name.push(".bak");
+    let bak_dir = PathBuf::from(bak_name);
+    if bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+    let had_existing = slot_dir.exists();
+    if had_existing {
+        fs::rename(slot_dir, &bak_dir).map_err(|e| {
+            let _ = fs::remove_dir_all(staging_dir);
+            format!("backup {}: {e}", slot_dir.display())
+        })?;
+    }
+    if let Err(e) = fs::rename(staging_dir, slot_dir) {
+        if had_existing {
+            let _ = fs::rename(&bak_dir, slot_dir);
+        }
+        let _ = fs::remove_dir_all(staging_dir);
+        return Err(format!("activate {}: {e}", slot_dir.display()));
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+    Ok(())
 }
 
 fn copy_romfs_overlays(overlays: &[(String, PathBuf)], dest_romfs: &Path) -> Result<usize, String> {
@@ -938,6 +1048,18 @@ pub fn run_switch_patch_install(
     let vanilla_code_hash = starboard_arm32::sha256::sha256_hex(&vanilla_code);
     let program_id = program_id_from_exheader(&vanilla_exheader);
 
+    let in_place_hint = if !game_cfg.supported_versions.is_empty()
+        && !game_cfg
+            .supported_versions
+            .iter()
+            .any(|v| v.code_sha256.eq_ignore_ascii_case(&vanilla_code_hash))
+    {
+        "\n(note: existing game/code.bin does not match a known vanilla release; if it was \
+         previously modified with --in-place-patch, re-run setup with your unpatched dump first)"
+    } else {
+        ""
+    };
+
     let mut search_dirs = opts.extra_patch_search_dirs.clone();
     search_dirs.push(opts.install_dir.clone());
     let resolved = match opts.ips_patch_path {
@@ -946,7 +1068,8 @@ pub fn run_switch_patch_install(
             None,
             &vanilla_code,
             program_id,
-        )?,
+        )
+        .map_err(|e| format!("{e}{in_place_hint}"))?,
         None => {
             let discovery =
                 discover_code_patch_detailed(None, &search_dirs, &vanilla_code, program_id)?;
@@ -965,7 +1088,7 @@ pub fn run_switch_patch_install(
                     return Err(format!(
                         "existing Switch install found at {}, and found {noun} ({}), \
                          but none match this install's code.bin ({} bytes, CRC-32 0x{code_crc:08X}{tid_note}); \
-                         this patch likely targets a different game region or revision.",
+                         this patch likely targets a different game region or revision.{in_place_hint}",
                         opts.install_dir.display(),
                         discovery.skipped_incompatible.join(", "),
                         vanilla_code.len(),
@@ -989,10 +1112,16 @@ pub fn run_switch_patch_install(
 
     let s1 = Instant::now();
     theme.print_step_progress(1, 2, "Reading existing install and applying code patch...", 20);
-    let prepared_patch = prepare_patched_buffers(&vanilla_code, &vanilla_exheader, &resolved)?;
+    let prepared_patch = prepare_patched_buffers(&vanilla_code, &vanilla_exheader, &resolved)
+        .map_err(|e| format!("{e}{in_place_hint}"))?;
     let slot_dir = code_patch_slot_dir(&game_dir);
     let slot_plugin_path = slot_dir.join(&game_cfg.plugin_name);
-    prepare_slot_dir_and_inputs(&slot_dir, &prepared_patch)?;
+    let staging_dir = slot_dir
+        .parent()
+        .unwrap_or(&game_dir)
+        .join(".code_patch.staging");
+    let staging_plugin_path = staging_dir.join(&game_cfg.plugin_name);
+    prepare_slot_dir_and_inputs(&staging_dir, &prepared_patch)?;
     theme.print_step_done(
         1,
         2,
@@ -1015,24 +1144,37 @@ pub fn run_switch_patch_install(
 
     let s2 = Instant::now();
     theme.print_step_progress(2, 2, "Compiling patched AOT plugin...", 60);
-    let patch_plugin_out = compile_switch_aot_plugin(
-        &prepared_patch.code_bytes,
-        &prepared_patch.exheader_bytes,
-        &vanilla_code_hash,
-        prepared_patch.extended_code_range,
-        &game_cfg,
-        &slot_plugin_path,
-        opts.jobs,
-        opts.sample_profile,
-    )?;
-    let romfs_files = finalize_code_patch_slot(
-        &game_dir,
-        &config_dir,
-        &slot_dir,
-        &game_cfg,
-        &resolved,
-        &prepared_patch,
-    )?;
+    let stage_result = (|| -> Result<(SwitchPluginOutput, usize), String> {
+        let patch_plugin_out = compile_switch_aot_plugin(&AotCompileRequest {
+            code_bytes: &prepared_patch.code_bytes,
+            ex_bytes: &prepared_patch.exheader_bytes,
+            vanilla_code_hash: &vanilla_code_hash,
+            extended_code_range: prepared_patch.extended_code_range,
+            game_cfg: &game_cfg,
+            plugin_path: &staging_plugin_path,
+            jobs: opts.jobs,
+            sample_profile: opts.sample_profile,
+        })?;
+        let romfs_files = finalize_code_patch_slot(
+            &game_dir,
+            &config_dir,
+            &staging_dir,
+            &game_cfg,
+            &resolved,
+            &prepared_patch,
+        )?;
+        Ok((patch_plugin_out, romfs_files))
+    })();
+    let (patch_plugin_out, romfs_files) = match stage_result {
+        Ok(res) => {
+            swap_staged_code_patch_slot(&staging_dir, &slot_dir)?;
+            res
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
+    };
     theme.print_step_done(
         2,
         2,
@@ -1221,7 +1363,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             dual_patch_prepared = Some(prepared_patch);
         } else {
             // Legacy single-payload mode: overwrite `game/code.bin` & `game/exheader.bin`
-            // directly in place.
+            // directly in place, removing any stale side-by-side patch slot so it cannot
+            // shadow the in-place build.
+            remove_code_patch_slot(&slot_dir);
             in_place_extended_code_range = prepared_patch.extended_code_range;
             code_bytes_buf = prepared_patch.code_bytes;
             ex_bytes_buf = prepared_patch.exheader_bytes;
@@ -1232,18 +1376,10 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     .map_err(|e| format!("write patched exheader.bin: {e}"))?;
             }
         }
-    } else if opts.dual_payload && slot_dir.exists() {
+    } else if slot_dir.exists() {
         // Removing a code patch and re-running full setup cleanly removes any stale
         // side-by-side patch slot so no mismatched AOT binary lingers.
-        let _ = fs::remove_dir_all(&slot_dir);
-        if let Some(patches_parent) = slot_dir.parent() {
-            if fs::read_dir(patches_parent)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_dir(patches_parent);
-            }
-        }
+        remove_code_patch_slot(&slot_dir);
     }
 
     let code_bytes: &[u8] = &code_bytes_buf;
@@ -1402,27 +1538,27 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
         let t_aot = Instant::now();
         let aot_out: Result<(SwitchPluginOutput, Option<SwitchPluginOutput>), String> = (|| {
-            let main_out = compile_switch_aot_plugin(
+            let main_out = compile_switch_aot_plugin(&AotCompileRequest {
                 code_bytes,
                 ex_bytes,
-                code_hash,
-                in_place_extended_code_range,
-                &game_cfg,
-                &plugin_path,
-                aot_jobs,
-                opts.sample_profile,
-            )?;
+                vanilla_code_hash: code_hash,
+                extended_code_range: in_place_extended_code_range,
+                game_cfg: &game_cfg,
+                plugin_path: &plugin_path,
+                jobs: aot_jobs,
+                sample_profile: opts.sample_profile,
+            })?;
             let patched_out = if let Some(ref dp) = dual_patch_prepared {
-                Some(compile_switch_aot_plugin(
-                    &dp.code_bytes,
-                    &dp.exheader_bytes,
-                    code_hash,
-                    dp.extended_code_range,
-                    &game_cfg,
-                    &slot_plugin_path,
-                    aot_jobs,
-                    opts.sample_profile,
-                )?)
+                Some(compile_switch_aot_plugin(&AotCompileRequest {
+                    code_bytes: &dp.code_bytes,
+                    ex_bytes: &dp.exheader_bytes,
+                    vanilla_code_hash: code_hash,
+                    extended_code_range: dp.extended_code_range,
+                    game_cfg: &game_cfg,
+                    plugin_path: &slot_plugin_path,
+                    jobs: aot_jobs,
+                    sample_profile: opts.sample_profile,
+                })?)
             } else {
                 None
             };
@@ -1503,8 +1639,24 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         (shader_res, aot_out)
     });
 
-    let shader_outcome = shader_res?;
-    let (plugin_out, patched_plugin_out) = aot_res?;
+    let shader_outcome = match shader_res {
+        Ok(v) => v,
+        Err(e) => {
+            if dual_patch_prepared.is_some() {
+                remove_code_patch_slot(&slot_dir);
+            }
+            return Err(e);
+        }
+    };
+    let (plugin_out, patched_plugin_out) = match aot_res {
+        Ok(v) => v,
+        Err(e) => {
+            if dual_patch_prepared.is_some() {
+                remove_code_patch_slot(&slot_dir);
+            }
+            return Err(e);
+        }
+    };
     let _ = s1;
 
     // 3. Report multi-core Switch shader precompilation result.
@@ -1940,8 +2092,7 @@ mod tests {
             0
         };
         let romfs_off: u64 = if !romfs.is_empty() {
-            let off = cursor;
-            off
+            cursor
         } else {
             0
         };
@@ -1998,8 +2149,8 @@ mod tests {
         fs::write(&nro_path, &orig).unwrap();
         fs::write(&icon_path, &new_icon).unwrap();
 
-        assert_eq!(patch_nro_aset_icon_file(&nro_path, &root.join("missing.jpg")).unwrap(), false);
-        assert_eq!(patch_nro_aset_icon_file(&nro_path, &icon_path).unwrap(), true);
+        assert!(!patch_nro_aset_icon_file(&nro_path, &root.join("missing.jpg")).unwrap());
+        assert!(patch_nro_aset_icon_file(&nro_path, &icon_path).unwrap());
         assert_eq!(inspect_nro_file(&nro_path).unwrap(), Some("0.1.0".to_string()));
         assert_eq!(fs::read(&nro_path).unwrap(), patched);
         let _ = fs::remove_dir_all(&root);
@@ -2088,16 +2239,57 @@ mod tests {
         let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
         assert!(!msg.contains("Found archive"), "{msg}");
 
-        // A code patch zip should also not trigger a false "extract ROM" hint.
+        // A code patch zip should not trigger a false "extract ROM" hint, and should
+        // instead explain how to add it to a dump or existing Switch SD install.
         let patch_zip = build_store_zip(&[("v110/3ds/code.bps", b"BPS1stub")]);
         fs::write(root.join("example_patch_v1.zip"), &patch_zip).unwrap();
         let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
         assert!(!msg.contains("Found archive"), "{msg}");
+        assert!(msg.contains("Found code patch 'example_patch_v1.zip'"), "{msg}");
+        assert!(msg.contains("--out <path-to-your-switch-sd-card>"), "{msg}");
+
+        // A compressed Azahar Z3DS image should produce a decompress hint.
+        fs::write(root.join("MyGame.z3ds"), b"Z3DS").unwrap();
+        let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
+        assert!(msg.contains("Found compressed Z3DS image 'MyGame.z3ds'"), "{msg}");
 
         // An unextracted game archive should produce a clear hint.
         fs::write(root.join("MyGame.7z"), b"7z").unwrap();
         let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
         assert!(msg.contains("Found archive 'MyGame.7z'"), "{msg}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_existing_switch_install_target_accepts_sd_root_and_title_dir_only() {
+        let root = std::env::temp_dir().join(format!("sm3dl-setup-exinst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = starboard_arm32_to_a64::game_config::parse_game_config_str(
+            r#"{ "slug": "demo", "display_name": "Demo" }"#,
+            "demo",
+        )
+        .unwrap();
+
+        let sd_root = root.join("sd");
+        let title_dir = sd_root.join("switch").join("demo");
+        let game_dir = title_dir.join("game");
+        fs::create_dir_all(game_dir.join("exefs")).unwrap();
+        fs::write(game_dir.join("code.bin"), b"c").unwrap();
+        fs::write(game_dir.join("exheader.bin"), vec![0u8; 0x800]).unwrap();
+        fs::write(game_dir.join("romfs.bin"), b"r").unwrap();
+        fs::write(game_dir.join("exefs").join("icon"), b"i").unwrap();
+
+        assert_eq!(
+            resolve_existing_switch_install_target(&sd_root, &cfg),
+            Some((sd_root.clone(), title_dir.clone()))
+        );
+        assert_eq!(
+            resolve_existing_switch_install_target(&title_dir, &cfg),
+            Some((title_dir.clone(), title_dir.clone()))
+        );
+        // An extracted dump folder itself must NOT be misclassified as an existing Switch install.
+        assert_eq!(resolve_existing_switch_install_target(&game_dir, &cfg), None);
 
         let _ = fs::remove_dir_all(&root);
     }

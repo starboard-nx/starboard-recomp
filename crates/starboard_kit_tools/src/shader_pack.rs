@@ -406,6 +406,12 @@ pub struct WorkerReleaseGate {
     pair: (Mutex<bool>, Condvar),
 }
 
+impl Default for WorkerReleaseGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorkerReleaseGate {
     pub fn new() -> Self {
         Self {

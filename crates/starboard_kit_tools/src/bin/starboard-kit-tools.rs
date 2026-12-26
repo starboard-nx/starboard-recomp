@@ -249,7 +249,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let mut dump_path: Option<PathBuf> = None;
+    let mut positional: Vec<PathBuf> = Vec::new();
     let mut nro_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut game_config_path: Option<PathBuf> = None;
@@ -290,15 +290,15 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
                 jobs = next(&mut i, a)?
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --jobs: {e}"))?;
+                if jobs == 0 {
+                    return Err("--jobs must be at least 1".to_string());
+                }
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option for setup-switch: {other}"));
             }
             pos => {
-                if dump_path.is_some() {
-                    return Err(format!("unexpected extra argument for setup-switch: {pos}"));
-                }
-                dump_path = Some(PathBuf::from(pos));
+                positional.push(PathBuf::from(pos));
             }
         }
         i += 1;
@@ -311,17 +311,82 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         }
     }
 
-    if ips_patch_path.is_none() {
-        if let Some(ref candidate) = dump_path {
-            if starboard_kit_tools::ips::looks_like_code_patch_path(candidate) {
-                ips_patch_path = dump_path.take();
+    let mut dump_path: Option<PathBuf> = None;
+    match positional.len() {
+        0 => {}
+        1 => {
+            let only = positional.remove(0);
+            if ips_patch_path.is_none() && starboard_kit_tools::ips::looks_like_code_patch_path(&only)
+            {
+                ips_patch_path = Some(only);
+            } else {
+                dump_path = Some(only);
+            }
+        }
+        2 => {
+            let second = positional.pop().unwrap();
+            let first = positional.pop().unwrap();
+            if ips_patch_path.is_some() {
+                return Err(format!(
+                    "unexpected extra argument for setup-switch: {}",
+                    second.display()
+                ));
+            }
+            let first_patch = starboard_kit_tools::ips::looks_like_code_patch_path(&first);
+            let second_patch = starboard_kit_tools::ips::looks_like_code_patch_path(&second);
+            match (first_patch, second_patch) {
+                (true, false) => {
+                    ips_patch_path = Some(first);
+                    dump_path = Some(second);
+                }
+                (false, true) => {
+                    dump_path = Some(first);
+                    ips_patch_path = Some(second);
+                }
+                (true, true) => {
+                    return Err(format!(
+                        "two code patches supplied ('{}' and '{}'); pass at most one code patch",
+                        first.display(),
+                        second.display(),
+                    ));
+                }
+                (false, false) => {
+                    return Err(format!(
+                        "unexpected extra argument for setup-switch: {}",
+                        second.display()
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unexpected extra argument for setup-switch: {}",
+                positional[2].display()
+            ));
+        }
+    }
+
+    let mut explicit_existing_install: Option<(PathBuf, PathBuf)> = None;
+    if let Some(ref candidate) = dump_path {
+        if candidate.is_dir() {
+            if let Ok(cfg) = switch_setup::resolve_game_config(game_config_path.as_deref()) {
+                if let Some(target) =
+                    switch_setup::resolve_existing_switch_install_target(candidate, &cfg)
+                {
+                    explicit_existing_install = Some(target);
+                    dump_path = None;
+                }
             }
         }
     }
 
-    let located_dump = match dump_path {
-        Some(p) => Some(p),
-        None => switch_setup::find_single_dump_in_dir(&cwd)?,
+    let located_dump = if explicit_existing_install.is_some() {
+        None
+    } else {
+        match dump_path {
+            Some(p) => Some(p),
+            None => switch_setup::find_single_dump_in_dir(&cwd)?,
+        }
     };
 
     let summary = if let Some(dump_path) = located_dump {
@@ -352,7 +417,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         })?
     } else {
         let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
-        let Some((existing_sd_root, existing_install_dir)) =
+        let existing_install = explicit_existing_install.or_else(|| {
             switch_setup::find_existing_switch_install(
                 out_dir.as_deref(),
                 &cwd,
@@ -360,9 +425,17 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
                 false,
                 &cfg,
             )
-        else {
+        });
+        let Some((existing_sd_root, existing_install_dir)) = existing_install else {
+            if let Some(ref patch) = ips_patch_path {
+                return Err(format!(
+                    "code patch '{}' found, but no game dump or existing Switch install ({}/game/) was found; pass a dump or --out <SD_DIR>",
+                    patch.display(),
+                    cfg.sd_dir,
+                ));
+            }
             return Err(
-                "usage: starboard-kit-tools setup-switch <DUMP> [--nro <nro>] [--out DIR]"
+                "usage: starboard-kit-tools setup-switch <DUMP> [PATCH] [--nro <nro>] [--out DIR]"
                     .to_string(),
             );
         };

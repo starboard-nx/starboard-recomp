@@ -1300,7 +1300,7 @@ pub fn run_perf_split(dir: &Path) -> Result<String, String> {
             let Ok(n) = digits.parse::<u64>() else {
                 return false;
             };
-            let is_reset = last_hf.map_or(false, |prev| n < prev);
+            let is_reset = last_hf.is_some_and(|prev| n < prev);
             last_hf = Some(n);
             is_reset
         }),
@@ -1487,7 +1487,7 @@ mod tests {
             );
         }
         fs::write(&plain, legacy).unwrap();
-        let out = format_held_split(&[plain.clone()]).unwrap();
+        let out = format_held_split(std::slice::from_ref(&plain)).unwrap();
         assert!(out.contains("held 1, even 2"), "{out}");
         assert!(
             out.contains("held: pica_submit 14.00  resumed game code 10.00  rest 4.00  gx_wait 3.00  boosted refreshes 40"),

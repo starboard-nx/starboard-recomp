@@ -1,7 +1,7 @@
 //! Zero-dependency decrypted 3DS ROM/dump extractor (`extract-dump`).
 //!
-//! Pure-Rust drop-in replacement for `kit/extract_dump.py` + `tools/sm3dl_release/ctr_rom.py`
-//! + Pillow. Handles decrypted `.3ds`/`.cci` (NCSD), `.cxi` (NCCH), `.cia` (first content),
+//! Pure-Rust drop-in replacement for `kit/extract_dump.py`, `tools/sm3dl_release/ctr_rom.py`,
+//! and Pillow. Handles decrypted `.3ds`/`.cci` (NCSD), `.cxi` (NCCH), `.cia` (first content),
 //! and extracted folders. Contains NO keys or decryption code: encrypted images are refused.
 
 use std::collections::BTreeMap;
@@ -21,6 +21,10 @@ const NCCH_HEADER_SIZE: usize = 0x200;
 const EXHEADER_SIZE: usize = 0x800;
 /// What a player is told when the dump is still encrypted.
 const ENCRYPTED_DUMP: &str = "this dump is still encrypted; decrypt it first (see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)";
+/// What a player is told when NCCH NoCrypto is set yet RomFS is still ciphertext
+/// (typically a 9.6+ seed-encrypted title decrypted without `seeddb.bin`).
+const SEED_ENCRYPTED_ROMFS: &str = "the selected title RomFS is still encrypted or has an invalid IVFC header \
+     (if this title uses seed encryption, decrypt it again with seeddb.bin)";
 const EXEFS_HEADER_SIZE: usize = 0x200;
 const EXEFS_SECTION_COUNT: usize = 10;
 const COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -237,7 +241,10 @@ fn parse_ncch(
     checked_region(romfs_offset, romfs_size, partition_base, partition_end, "RomFS")?;
     let ivfc = r.read_exact_at(romfs_offset, 4, "RomFS header")?;
     if &ivfc != b"IVFC" {
-        return Err("the selected title RomFS is not decrypted or has an invalid IVFC header".into());
+        if (header[0x18F] & 0x04) == 0 {
+            return Err(ENCRYPTED_DUMP.into());
+        }
+        return Err(SEED_ENCRYPTED_ROMFS.into());
     }
 
     Ok(NcchLayout {
@@ -258,6 +265,24 @@ fn find_title_layout(r: &mut WindowReader<'_>) -> Result<NcchLayout, String> {
         return parse_ncch(r, 0, r.size, 0);
     }
     if magic != b"NCSD" {
+        if &header[0..4] == b"Z3DS" {
+            return Err("this file is a compressed Z3DS image (Azahar format); decompress it to a standard decrypted .3ds / .cci / .cxi / .cia first".into());
+        }
+        if &header[0..4] == b"3DSX" {
+            return Err("this file is a 3DS homebrew executable (.3dsx), not a 3DS game dump".into());
+        }
+        if &header[0..4] == b"PFS0" || magic == b"HEAD" {
+            return Err("this file is a Nintendo Switch image, not a Nintendo 3DS game dump".into());
+        }
+        if &header[0..4] == b"PK\x03\x04"
+            || &header[0..6] == b"7z\xBC\xAF\x27\x1C"
+            || &header[0..4] == b"Rar!"
+        {
+            return Err("this file is a compressed archive; extract your decrypted .3ds / .cci / .cia / .cxi dump from it first".into());
+        }
+        if &header[0..4] == b"BPS1" || &header[0..5] == b"PATCH" || &header[0..5] == b"IPS32" {
+            return Err("this file is a code patch, not a 3DS game dump; pass it with --patch alongside your game dump or existing Switch install".into());
+        }
         return Err("the selected file is not a Nintendo 3DS NCSD/NCCH image".into());
     }
     let mut failures = Vec::new();
@@ -276,6 +301,9 @@ fn find_title_layout(r: &mut WindowReader<'_>) -> Result<NcchLayout, String> {
     if failures.iter().any(|e| e == ENCRYPTED_DUMP) {
         return Err(ENCRYPTED_DUMP.into());
     }
+    if failures.iter().any(|e| e == SEED_ENCRYPTED_ROMFS) {
+        return Err(SEED_ENCRYPTED_ROMFS.into());
+    }
     let detail = if failures.is_empty() {
         "the partition table is empty".to_string()
     } else {
@@ -284,7 +312,15 @@ fn find_title_layout(r: &mut WindowReader<'_>) -> Result<NcchLayout, String> {
     Err(format!("no usable decrypted application partition was found: {detail}"))
 }
 
-fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), String> {
+fn cia_non_base_kind(program_id: u64) -> Option<&'static str> {
+    match (program_id >> 32) as u32 {
+        0x0004_000E => Some("an update package"),
+        0x0004_008C => Some("downloadable content (DLC)"),
+        _ => None,
+    }
+}
+
+fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64, Option<u64>), String> {
     if file_size < 0x20 {
         return Err("the .cia file is truncated (smaller than a CIA header)".into());
     }
@@ -319,6 +355,19 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
         _ => return Err("the .cia has no readable title metadata".into()),
     };
     let header_offset = tmd_offset + 4 + sig_size;
+    let tmd_title_id = if header_offset
+        .checked_add(0x54)
+        .is_some_and(|end| end <= file_size)
+    {
+        file.seek(SeekFrom::Start(header_offset + 0x4C))
+            .map_err(|e| format!("seek cia title id: {e}"))?;
+        let mut tid_buf = [0u8; 8];
+        file.read_exact(&mut tid_buf)
+            .map_err(|_| "the .cia is shorter than its title metadata".to_string())?;
+        Some(u64_be(&tid_buf, 0)).filter(|&id| id != 0)
+    } else {
+        None
+    };
     let chunks = header_offset + 0xC4 + 64 * 0x24;
     if chunks + 16 > file_size {
         return Err("the .cia is shorter than its content table".into());
@@ -331,12 +380,66 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
     let content_type = u16_be(&chunk_buf, 6);
     let size = u64_be(&chunk_buf, 8);
     if (content_type & 1) != 0 {
+        if let Some(id) = tmd_title_id {
+            if let Some(kind) = cia_non_base_kind(id) {
+                return Err(format!(
+                    "this .cia is {kind} (title {id:016X}), not the game itself (and is also encrypted): \
+                     use a decrypted dump of the game cartridge or of the installed game"
+                ));
+            }
+        }
         return Err("this .cia is encrypted; a decrypted dump is needed (see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)".into());
     }
-    if size == 0 || content_offset.checked_add(size).map_or(true, |end| end > file_size) || size > content_size {
+    if size == 0 || content_offset.checked_add(size).is_none_or(|end| end > file_size) || size > content_size {
         return Err("the .cia is shorter than its first content".into());
     }
-    Ok((content_offset, size))
+    Ok((content_offset, size, tmd_title_id))
+}
+
+fn open_dump_window(
+    dump: &Path,
+    file: &mut File,
+    file_size: u64,
+) -> Result<(u64, u64, Option<u64>), String> {
+    let is_cia_ext = dump
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cia"));
+    if is_cia_ext {
+        // If a .3ds/.cci/.cxi image was accidentally given a .cia extension,
+        // recognize NCSD/NCCH magic directly instead of failing CIA parsing.
+        if file_size >= 0x104 {
+            file.seek(SeekFrom::Start(0x100))
+                .map_err(|e| format!("seek header: {e}"))?;
+            let mut magic = [0u8; 4];
+            if file.read_exact(&mut magic).is_ok()
+                && (&magic == b"NCSD" || &magic == b"NCCH")
+            {
+                return Ok((0, file_size, None));
+            }
+        }
+        return cia_first_content(file, file_size);
+    }
+    Ok((0, file_size, None))
+}
+
+fn format_layout_error(dump: &Path, tmd_title_id: Option<u64>, err: String) -> String {
+    if let Some(id) = tmd_title_id {
+        if let Some(kind) = cia_non_base_kind(id) {
+            return format!(
+                "this .cia is {kind} (title {id:016X}), not the game itself: \
+                 use a dump of the game cartridge or of the installed game"
+            );
+        }
+    }
+    if err.contains("3ds.hacks.guide") {
+        format!("cannot read {}: {err}", dump.display())
+    } else {
+        format!(
+            "cannot read {}: {err}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)",
+            dump.display()
+        )
+    }
 }
 
 /// A compressed `.code` whose footer holds no valid sizes. Seen on a dump of a
@@ -490,16 +593,16 @@ fn python_title_case(s: &str) -> String {
 /// field ("GENERIC RACER 7") in title case.
 fn smdh_text(field: &[u8]) -> String {
     let mut units = Vec::with_capacity(field.len() / 2);
-    for pair in field.chunks_exact(2) {
-        let u = u16::from_le_bytes([pair[0], pair[1]]);
+    for pair in field.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*pair);
         if u == 0 {
             break;
         }
         units.push(u);
     }
     let title = String::from_utf16_lossy(&units).trim().to_string();
-    let has_alpha = title.chars().any(|c| c.is_alphabetic());
-    let is_upper = has_alpha && title.chars().all(|c| !c.is_lowercase());
+    let has_upper = title.chars().any(char::is_uppercase);
+    let is_upper = has_upper && title.chars().all(|c| !c.is_lowercase());
     if is_upper {
         python_title_case(&title)
     } else {
@@ -620,50 +723,34 @@ pub struct SupportedVersion {
     pub exheader_sha256: String,
 }
 
-/// Minimal zero-dep parser for `kit/supported.json` text.
+/// Minimal zero-dep parser for `kit/supported.json` (or `starboard-game.json`) text.
 pub fn parse_supported_versions_str(
     text: &str,
     label: &str,
 ) -> Result<Vec<SupportedVersion>, String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    let Some(vpos) = rest.find("\"versions\"") else {
+    use crate::dev_checks::{parse_json_str, JVal};
+
+    let doc = parse_json_str(text).map_err(|e| format!("parse {label}: {e}"))?;
+    let JVal::Obj(root) = doc else {
+        return Err(format!("root is not a JSON object in {label}"));
+    };
+    let Some(JVal::Arr(items)) = root.get("versions").or_else(|| root.get("supported_versions"))
+    else {
         return Err(format!("missing 'versions' array in {label}"));
     };
-    rest = &rest[vpos..];
-    while let Some(obj_start) = rest.find('{') {
-        rest = &rest[obj_start + 1..];
-        let Some(obj_end) = rest.find('}') else { break };
-        let body = &rest[..obj_end];
-        rest = &rest[obj_end + 1..];
-        let extract_str = |key: &str| -> Option<String> {
-            let pat = format!("\"{key}\"");
-            let kpos = body.find(&pat)?;
-            let after_k = &body[kpos + pat.len()..];
-            let colon = after_k.find(':')?;
-            let after_c = after_k[colon + 1..].trim_start();
-            if !after_c.starts_with('"') {
-                return None;
-            }
-            let mut s = String::new();
-            let mut chars = after_c[1..].chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(esc) = chars.next() {
-                        s.push(esc);
-                    }
-                } else if c == '"' {
-                    return Some(s);
-                } else {
-                    s.push(c);
-                }
-            }
-            None
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let JVal::Obj(map) = item else {
+            continue;
+        };
+        let get_str = |k: &str| match map.get(k) {
+            Some(JVal::Str(s)) => Some(s.clone()),
+            _ => None,
         };
         if let (Some(name), Some(code_sha256), Some(exheader_sha256)) = (
-            extract_str("name"),
-            extract_str("code_sha256"),
-            extract_str("exheader_sha256"),
+            get_str("name"),
+            get_str("code_sha256"),
+            get_str("exheader_sha256"),
         ) {
             out.push(SupportedVersion {
                 name,
@@ -823,26 +910,14 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
     } else {
         let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
         let file_size = f.metadata().map_err(|e| format!("stat: {e}"))?.len();
-        let is_cia = dump
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cia"));
-        let (base, size) = if is_cia {
-            cia_first_content(&mut f, file_size)?
-        } else {
-            (0, file_size)
-        };
+        let (base, size, tmd_title_id) = open_dump_window(dump, &mut f, file_size)?;
         let mut r = WindowReader {
             file: &mut f,
             base,
             size,
         };
-        let layout = find_title_layout(&mut r).map_err(|e| {
-            format!(
-                "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)",
-                dump.display()
-            )
-        })?;
+        let layout = find_title_layout(&mut r)
+            .map_err(|e| format_layout_error(dump, tmd_title_id, e))?;
         let exheader = r.read_exact_at(layout.exheader_offset, EXHEADER_SIZE, "ExHeader")?;
         let raw_code = r.read_exact_at(layout.code_offset, layout.code_size as usize, "ExeFS .code")?;
         let code = if layout.compressed_code {
@@ -943,11 +1018,14 @@ fn dump_fingerprint_token(dump: &Path) -> Result<String, String> {
     }
 }
 
+type ReusedExtraction = (String, String, Vec<u8>, Vec<u8>, String);
+type PreparedDumpInputs = (Vec<u8>, Vec<u8>, Vec<u8>, RomfsCopySource);
+
 fn try_reuse_extraction(
     out: &Path,
     fp: &str,
     supported: Option<&[SupportedVersion]>,
-) -> Option<(String, String, Vec<u8>, Vec<u8>, String)> {
+) -> Option<ReusedExtraction> {
     let stamp_path = out.join(".extract-stamp.rust");
     let stamp = fs::read_to_string(&stamp_path).ok()?;
     for req in ["code.bin", "exheader.bin", "romfs.bin", "exefs/icon", "icon.jpg", "title.txt"] {
@@ -1124,7 +1202,7 @@ pub fn prepare_dump_for_setup(
         fs::remove_dir_all(out).map_err(|e| format!("remove {}: {e}", out.display()))?;
     }
 
-    let prep_res: Result<(Vec<u8>, Vec<u8>, Vec<u8>, RomfsCopySource), String> = if dump.is_dir() {
+    let prep_res: Result<PreparedDumpInputs, String> = if dump.is_dir() {
         (|| {
             for req in ["code.bin", "exheader.bin", "romfs.bin"] {
                 if !dump.join(req).is_file() {
@@ -1162,26 +1240,14 @@ pub fn prepare_dump_for_setup(
         (|| {
             let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
             let file_size = f.metadata().map_err(|e| format!("stat: {e}"))?.len();
-            let is_cia = dump
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("cia"));
-            let (base, size) = if is_cia {
-                cia_first_content(&mut f, file_size)?
-            } else {
-                (0, file_size)
-            };
+            let (base, size, tmd_title_id) = open_dump_window(dump, &mut f, file_size)?;
             let mut r = WindowReader {
                 file: &mut f,
                 base,
                 size,
             };
-            let layout = find_title_layout(&mut r).map_err(|e| {
-                format!(
-                    "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)",
-                    dump.display()
-                )
-            })?;
+            let layout = find_title_layout(&mut r)
+                .map_err(|e| format_layout_error(dump, tmd_title_id, e))?;
             let exheader_bytes = r.read_exact_at(layout.exheader_offset, EXHEADER_SIZE, "ExHeader")?;
             let raw_code = r.read_exact_at(layout.code_offset, layout.code_size as usize, "ExeFS .code")?;
             let code_bytes = if layout.compressed_code {
@@ -1683,5 +1749,148 @@ mod corrupt_input_tests {
         drop(file);
         let _ = fs::remove_file(&path);
         assert_eq!(result, Err("the .cia is shorter than its first content".to_string()));
+    }
+
+    #[test]
+    fn wrong_file_formats_and_seed_encrypted_romfs_produce_actionable_errors() {
+        let check_magic = |tag: &str, mut bytes: Vec<u8>, needle: &str| {
+            if bytes.len() < 0x200 {
+                bytes.resize(0x200, 0);
+            }
+            let (path, mut file) = temp_file(tag, &bytes);
+            let mut r = WindowReader {
+                file: &mut file,
+                base: 0,
+                size: bytes.len() as u64,
+            };
+            let err = find_title_layout(&mut r).err().expect("must reject");
+            drop(file);
+            let _ = fs::remove_file(&path);
+            assert!(err.contains(needle), "{tag}: {err}");
+        };
+
+        check_magic("z3ds", b"Z3DS\x01\x00".to_vec(), "compressed Z3DS image");
+        check_magic("3dsx", b"3DSX\x00\x00".to_vec(), ".3dsx");
+        check_magic("nsp", b"PFS0\x00\x00".to_vec(), "Nintendo Switch image");
+        let mut xci = vec![0u8; 0x200];
+        xci[0x100..0x104].copy_from_slice(b"HEAD");
+        check_magic("xci", xci, "Nintendo Switch image");
+        check_magic("zip", b"PK\x03\x04".to_vec(), "compressed archive");
+        check_magic("bps", b"BPS1".to_vec(), "code patch");
+
+        // Multi-partition NCSD whose partition 0 has NoCrypto=1, valid ExeFS ".code",
+        // but ciphertext RomFS (missing IVFC magic -> seeddb.bin hint) and partition 1 manual.
+        let mut rom = vec![0u8; 0xA000];
+        rom[0x100..0x104].copy_from_slice(b"NCSD");
+        rom[0x120..0x124].copy_from_slice(&0x20u32.to_le_bytes()); // part 0 at 0x4000
+        rom[0x124..0x128].copy_from_slice(&0x20u32.to_le_bytes()); // size 0x4000
+        rom[0x128..0x12C].copy_from_slice(&0x40u32.to_le_bytes()); // part 1 at 0x8000
+        rom[0x12C..0x130].copy_from_slice(&0x10u32.to_le_bytes()); // size 0x2000
+        let n = 0x4000;
+        rom[n + 0x100..n + 0x104].copy_from_slice(b"NCCH");
+        rom[n + 0x180..n + 0x184].copy_from_slice(&0x400u32.to_le_bytes());
+        rom[n + 0x18D] = 0x02; // executable
+        rom[n + 0x18F] = 0x04; // NoCrypto
+        rom[n + 0x1A0..n + 0x1A4].copy_from_slice(&0x08u32.to_le_bytes()); // ExeFS at +0x1000
+        rom[n + 0x1A4..n + 0x1A8].copy_from_slice(&0x02u32.to_le_bytes()); // 0x400 bytes
+        rom[n + 0x1000..n + 0x1005].copy_from_slice(b".code");
+        rom[n + 0x1008..n + 0x100C].copy_from_slice(&0u32.to_le_bytes());
+        rom[n + 0x100C..n + 0x1010].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[n + 0x1B0..n + 0x1B4].copy_from_slice(&0x10u32.to_le_bytes()); // RomFS at +0x2000
+        rom[n + 0x1B4..n + 0x1B8].copy_from_slice(&0x04u32.to_le_bytes());
+        rom[n + 0x2000..n + 0x2004].copy_from_slice(b"JUNK"); // not IVFC
+        rom[0x8100..0x8104].copy_from_slice(b"NCCH"); // partition 1 non-executable manual
+
+        let (path, mut file) = temp_file("seed-romfs", &rom);
+        let mut r = WindowReader { file: &mut file, base: 0, size: rom.len() as u64 };
+        let err = find_title_layout(&mut r).err().expect("must fail on bad IVFC");
+        drop(file);
+        let _ = fs::remove_file(&path);
+        assert_eq!(err, SEED_ENCRYPTED_ROMFS);
+        assert!(err.contains("seeddb.bin"), "{err}");
+
+        // Without NoCrypto flag, bad IVFC reports ENCRYPTED_DUMP and format_layout_error
+        // must not repeat the 3ds.hacks.guide URL twice.
+        rom[n + 0x18F] = 0x00;
+        let (path2, mut file2) = temp_file("enc-romfs", &rom);
+        let mut r2 = WindowReader { file: &mut file2, base: 0, size: rom.len() as u64 };
+        let err2 = find_title_layout(&mut r2).err().expect("must fail encrypted");
+        drop(file2);
+        let _ = fs::remove_file(&path2);
+        assert_eq!(err2, ENCRYPTED_DUMP);
+        let formatted = format_layout_error(Path::new("game.3ds"), None, err2);
+        assert_eq!(formatted.matches("3ds.hacks.guide").count(), 1, "{formatted}");
+    }
+
+    #[test]
+    fn cia_tmd_title_id_flags_encrypted_and_decrypted_updates_and_dlc() {
+        let build_cia = |title_id: u64, encrypted: bool| -> Vec<u8> {
+            let mut cia = vec![0u8; 0x3400];
+            cia[0..4].copy_from_slice(&0x2020u32.to_le_bytes()); // header size
+            cia[16..20].copy_from_slice(&0x0C00u32.to_le_bytes()); // tmd size
+            cia[24..32].copy_from_slice(&0x0400u64.to_le_bytes()); // content size
+            // TMD starts at 0x2040 with RSA-2048 sig (0x10004, sig_size=0x13C -> header_offset=0x2180)
+            cia[0x2040..0x2044].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+            cia[0x2180 + 0x4C..0x2180 + 0x54].copy_from_slice(&title_id.to_be_bytes());
+            let chunks = 0x2180 + 0xC4 + 64 * 0x24;
+            let content_type: u16 = if encrypted { 1 } else { 0 };
+            cia[chunks + 6..chunks + 8].copy_from_slice(&content_type.to_be_bytes());
+            cia[chunks + 8..chunks + 16].copy_from_slice(&0x0400u64.to_be_bytes());
+            cia
+        };
+
+        // Encrypted update CIA tells the user it is an update package before asking to decrypt.
+        let enc_upd = build_cia(0x0004_000E_0005_3F00, true);
+        let (p1, mut f1) = temp_file("cia-enc-upd", &enc_upd);
+        let err1 = cia_first_content(&mut f1, enc_upd.len() as u64).unwrap_err();
+        drop(f1);
+        let _ = fs::remove_file(&p1);
+        assert!(err1.contains("an update package (title 0004000E00053F00)"), "{err1}");
+        assert!(err1.contains("encrypted"), "{err1}");
+
+        // Encrypted DLC CIA tells the user it is DLC.
+        let enc_dlc = build_cia(0x0004_008C_0007_AE00, true);
+        let (p2, mut f2) = temp_file("cia-enc-dlc", &enc_dlc);
+        let err2 = cia_first_content(&mut f2, enc_dlc.len() as u64).unwrap_err();
+        drop(f2);
+        let _ = fs::remove_file(&p2);
+        assert!(err2.contains("downloadable content (DLC) (title 0004008C0007AE00)"), "{err2}");
+
+        // Decrypted DLC CIA returns TMD title ID and format_layout_error reports DLC cleanly.
+        let dec_dlc = build_cia(0x0004_008C_0007_AE00, false);
+        let (p3, mut f3) = temp_file("cia-dec-dlc", &dec_dlc);
+        let (_, _, tid) = cia_first_content(&mut f3, dec_dlc.len() as u64).unwrap();
+        drop(f3);
+        let _ = fs::remove_file(&p3);
+        assert_eq!(tid, Some(0x0004_008C_0007_AE00));
+        let msg = format_layout_error(Path::new("dlc.cia"), tid, "partition 0 is not executable".into());
+        assert!(msg.contains("downloadable content (DLC) (title 0004008C0007AE00)"), "{msg}");
+    }
+
+    #[test]
+    fn parse_supported_versions_accepts_versions_and_supported_versions_with_nested_objects() {
+        let good = "ab".repeat(32);
+        let game_cfg_json = format!(
+            r#"{{
+                "slug": "demo",
+                "supported_versions": [
+                    {{
+                        "name": "Korea Gold Edition, v0 (CTR-P-DEMO, title 0004000000143300)",
+                        "code_sha256": "{good}",
+                        "exheader_sha256": "{good}",
+                        "external_access": [{{"address": "0x00100000"}}]
+                    }}
+                ]
+            }}"#
+        );
+        let parsed = parse_supported_versions_str(&game_cfg_json, "game-config").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].name.contains("0004000000143300"));
+        assert_eq!(parsed[0].code_sha256, good);
+
+        // Pure Hangul / CJK SMDH titles without Latin uppercase stay untouched.
+        let ko = "\u{C288}\u{D37C} \u{B9C8}\u{B9AC}\u{C624}";
+        let ko_utf16: Vec<u8> = ko.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(smdh_text(&ko_utf16), ko);
     }
 }

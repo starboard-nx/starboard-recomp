@@ -129,12 +129,14 @@ fn parse_pat2_abi(rest: &[u8]) -> Option<(u32, u32)> {
     Some((plugin_abi, obs_abi))
 }
 
+type BinaryMarkerScan = (Option<&'static [u8]>, Result<Option<(u32, u32)>, String>);
+
 /// Single linear pass scanning binary bytes for embedded ABI markers and (when `check_forbidden`
 /// is true) all `FORBIDDEN_ELF_SYMBOL_MARKERS`.
 fn scan_binary_markers(
     data: &[u8],
     check_forbidden: bool,
-) -> (Option<&'static [u8]>, Result<Option<(u32, u32)>, String>) {
+) -> BinaryMarkerScan {
     let mut forbidden_mask: u8 = 0;
     let mut found: BTreeSet<(u32, u32)> = BTreeSet::new();
 
@@ -367,7 +369,7 @@ pub fn validate_release_url(url: &str) -> Result<(), String> {
 
 pub fn inspect_nro_bytes(data: &[u8]) -> Result<NroInfo, String> {
     let size = data.len();
-    if size < MIN_NRO_SIZE || size > MAX_NRO_SIZE {
+    if !(MIN_NRO_SIZE..=MAX_NRO_SIZE).contains(&size) {
         return Err(format!(
             "NRO size {size} is outside valid bounds [{MIN_NRO_SIZE}, {MAX_NRO_SIZE}]"
         ));

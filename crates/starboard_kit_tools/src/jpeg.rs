@@ -372,9 +372,9 @@ pub fn encode_rgb_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Vec<
     let ac_chroma = build_huff_lut(&STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS);
 
     let mut cos_lut = [[0.0f64; 8]; 8];
-    for u in 0..8 {
-        for x in 0..8 {
-            cos_lut[u][x] = (((2 * x + 1) * u) as f64 * PI / 16.0).cos();
+    for (u, row) in cos_lut.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            *cell = (((2 * x + 1) * u) as f64 * PI / 16.0).cos();
         }
     }
 
