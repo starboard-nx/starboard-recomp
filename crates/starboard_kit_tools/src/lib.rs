@@ -618,6 +618,83 @@ mod tests {
     }
 
     #[test]
+    fn switch_setup_and_fast_patch_report_incompatible_region_patch_zip_clearly() {
+        let dir = tmp_dir("incompat_region_patch");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        // Build a BPS1 patch zip targeting a different region's code.bin.
+        let mut other_region_code = code.clone();
+        other_region_code[0x10] ^= 0xFF;
+        let mut other_patched = other_region_code.clone();
+        other_patched[0..4].copy_from_slice(&0xE3A0_002Au32.to_le_bytes());
+        let other_bps = build_bps1_patch(&other_region_code, &other_patched);
+        let tool_dir = dir.join("tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+        let incompat_zip = zip_store::build_store_zip(&[("v100/3ds/code.bps", &other_bps)]);
+        let incompat_zip_path = tool_dir.join("other_region_mod.zip");
+        fs::write(&incompat_zip_path, &incompat_zip).unwrap();
+
+        let sd_root = dir.join("sd");
+        // 1. Full setup auto-discovery skips the incompatible zip cleanly, builds vanilla,
+        //    and surfaces the skipped filename on SwitchSetupSummary.
+        let summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![tool_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.3.0".to_string()),
+            shader_pack_tool: None,
+            skip_shaders: true,
+        })
+        .expect("vanilla setup succeeds when auto-discovered patch is for another region");
+        assert_eq!(summary.ips_patch_applied, None);
+        assert_eq!(
+            summary.skipped_code_patches,
+            vec!["other_region_mod.zip".to_string()]
+        );
+
+        // 2. Existing-install fast path with only that incompatible zip reports a clear
+        //    region/revision mismatch instead of claiming no code patch was found.
+        let install_dir = sd_root.join("switch/demo");
+        let fast_err = match switch_setup::run_switch_patch_install(
+            &switch_setup::SwitchPatchInstallOptions {
+                install_dir: install_dir.clone(),
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![tool_dir.clone()],
+                jobs: 1,
+                sample_profile: false,
+            },
+        ) {
+            Ok(_) => panic!("incompatible patch zip must fail fast patch install"),
+            Err(e) => e,
+        };
+        assert!(fast_err.contains("other_region_mod.zip"), "{fast_err}");
+        assert!(
+            fast_err.contains("different game region or revision"),
+            "{fast_err}"
+        );
+        assert!(
+            !fast_err.contains("no code patch"),
+            "must not falsely claim no code patch was found: {fast_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn repo_contains_no_private_or_third_party_title_references() {
         fn fnv1a64(s: &str) -> u64 {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;

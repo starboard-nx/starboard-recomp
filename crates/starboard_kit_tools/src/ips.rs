@@ -244,14 +244,14 @@ pub fn apply_bps_patch(data: &mut Vec<u8>, patch: &[u8]) -> Result<IpsPatchStats
 
     if data.len() != source_size {
         return Err(format!(
-            "BPS1 source size mismatch (patch expects {source_size} bytes, code.bin is {} bytes; check game version/revision)",
+            "BPS1 source size mismatch (patch expects {source_size} bytes, code.bin is {} bytes; this patch targets a different game region or revision)",
             data.len()
         ));
     }
     let actual_source_crc = crc32_ieee(data);
     if actual_source_crc != expected_source_crc {
         return Err(format!(
-            "BPS1 source CRC-32 mismatch (patch expects 0x{expected_source_crc:08X}, code.bin is 0x{actual_source_crc:08X}; check game version/revision)"
+            "BPS1 source CRC-32 mismatch (patch expects 0x{expected_source_crc:08X}, code.bin is 0x{actual_source_crc:08X}; this patch targets a different game region or revision)"
         ));
     }
     if target_size > MAX_PATCHED_CODE_SIZE {
@@ -732,41 +732,81 @@ fn find_luma_title_subdir(base_dir: &Path, tid_lower: &str, dir_lower: &str) -> 
     find_case_insensitive_entry(&title_dir, dir_lower, true)
 }
 
+fn is_ctr_title_id_hex(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && s[..4].eq_ignore_ascii_case("0004")
+}
+
+fn segment_title_id(seg_lower: &str) -> Option<&str> {
+    let stem = seg_lower
+        .strip_suffix(".bps")
+        .or_else(|| seg_lower.strip_suffix(".ips"))
+        .unwrap_or(seg_lower);
+    if is_ctr_title_id_hex(stem) {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
 fn path_has_tid_component(path: &Path, tid_lower: &str) -> bool {
     path.components().any(|c| {
         let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-        s == tid_lower
-            || s == format!("{tid_lower}.bps")
-            || s == format!("{tid_lower}.ips")
+        segment_title_id(&s) == Some(tid_lower)
     })
 }
 
-/// Select the matching `.bps` (or fallback `.ips`) code patch inside a mod directory.
-///
-/// For multi-revision mod archives (e.g. `v100/3ds/code.bps`, `v101/3ds/code.bps`,
-/// `v110/3ds/code.bps`), inspects each `.bps` header's `source_size` and IEEE CRC-32
-/// against `code` so the exact revision for the user's dump is selected automatically.
-/// Among matching `.bps` files, prefers exact `program_id` directories (if known),
-/// `code.bps` over variant names, and `3ds/` over `citra/`, then shallower depth
-/// and lexicographical order.
-pub fn resolve_code_patch_in_dir_for_program(
+fn path_targets_other_title_id(rel_path: &Path, tid_lower: &str) -> bool {
+    let mut saw_other = false;
+    for c in rel_path.components() {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if let Some(found) = segment_title_id(&s) {
+            if found == tid_lower {
+                return false;
+            }
+            saw_other = true;
+        }
+    }
+    saw_other
+}
+
+fn rel_path_targets_other_title_id(rel_lower: &str, tid_lower: &str) -> bool {
+    let mut saw_other = false;
+    for seg in rel_lower.split('/') {
+        if let Some(found) = segment_title_id(seg) {
+            if found == tid_lower {
+                return false;
+            }
+            saw_other = true;
+        }
+    }
+    saw_other
+}
+
+fn resolve_code_patch_in_dir_labeled(
     dir: &Path,
+    source_label: &str,
     code: &[u8],
     program_id: Option<u64>,
 ) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     collect_patch_files(dir, 0, &mut candidates);
     if candidates.is_empty() {
-        return Err(format!("no .bps or .ips code patch found inside {}", dir.display()));
+        return Err(format!(
+            "no .bps or .ips code patch found inside '{source_label}'"
+        ));
     }
 
     let code_crc = crc32_ieee(code);
     let tid_lower = program_id.map(|id| format!("{id:016x}"));
-    let mut saw_any_bps = false;
+    let mut bps_checked: usize = 0;
+    let mut skipped_other_tid_ips: usize = 0;
     let mut bps_matches: Vec<((u8, u8, u8, usize, String), PathBuf)> = Vec::new();
     let mut ips_fallback: Vec<((u8, u8, u8, usize, String), PathBuf)> = Vec::new();
 
     for (depth, path) in candidates {
+        let rel_path = path.strip_prefix(dir).unwrap_or(&path);
         let fname = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -782,11 +822,11 @@ pub fn resolve_code_patch_in_dir_for_program(
             _ => 2,
         };
         let tid_rank: u8 = match tid_lower.as_deref() {
-            Some(tid) if path_has_tid_component(&path, tid) => 0,
+            Some(tid) if path_has_tid_component(rel_path, tid) => 0,
             _ => 1,
         };
         if fname.ends_with(".bps") {
-            saw_any_bps = true;
+            bps_checked += 1;
             if let Ok(bytes) = fs::read(&path) {
                 if bps_matches_source(&bytes, code.len(), code_crc) {
                     let is_primary = fname == "code.bps"
@@ -805,6 +845,14 @@ pub fn resolve_code_patch_in_dir_for_program(
                 }
             }
         } else if fname.ends_with(".ips") && file_has_valid_patch_magic(&path) {
+            // IPS patches carry no source checksum: never apply an IPS whose path
+            // explicitly scopes it to a different 3DS Title ID (region or title).
+            if let Some(tid) = tid_lower.as_deref() {
+                if path_targets_other_title_id(rel_path, tid) {
+                    skipped_other_tid_ips += 1;
+                    continue;
+                }
+            }
             let is_primary = fname == "code.ips"
                 || tid_lower
                     .as_deref()
@@ -825,7 +873,7 @@ pub fn resolve_code_patch_in_dir_for_program(
         bps_matches.sort_by(|a, b| a.0.cmp(&b.0));
         return Ok(bps_matches.remove(0).1);
     }
-    if !saw_any_bps
+    if bps_checked == 0
         && !ips_fallback.is_empty()
         && (ips_fallback.len() == 1
             || ips_fallback.iter().any(|((tr, _, _, _, _), _)| *tr == 0)
@@ -834,11 +882,47 @@ pub fn resolve_code_patch_in_dir_for_program(
         ips_fallback.sort_by(|a, b| a.0.cmp(&b.0));
         return Ok(ips_fallback.remove(0).1);
     }
+    if bps_checked > 0 {
+        let tid_note = program_id
+            .map(|id| format!(", title {id:016X}"))
+            .unwrap_or_default();
+        let noun = if bps_checked == 1 {
+            ".bps patch"
+        } else {
+            ".bps patches"
+        };
+        return Err(format!(
+            "none of the {bps_checked} {noun} in '{source_label}' match this dump's code.bin ({} bytes, CRC-32 0x{code_crc:08X}{tid_note}); this patch likely targets a different game region or revision",
+            code.len()
+        ));
+    }
+    if skipped_other_tid_ips > 0 && ips_fallback.is_empty() {
+        let tid_hex = program_id
+            .map(|id| format!("{id:016X}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "no .ips patch in '{source_label}' matches this dump's title ID ({tid_hex}); the available .ips patches target a different game region or title"
+        ));
+    }
     Err(format!(
-        "no .bps patch inside {} matches this dump's code.bin ({} bytes, CRC-32 0x{code_crc:08X}); pass the specific .bps/.ips file directly",
-        dir.display(),
-        code.len()
+        "multiple .ips patches found in '{source_label}' and none matched this dump's title ID; pass the specific .ips file directly"
     ))
+}
+
+/// Select the matching `.bps` (or fallback `.ips`) code patch inside a mod directory.
+///
+/// For multi-revision mod archives (e.g. `v100/3ds/code.bps`, `v101/3ds/code.bps`,
+/// `v110/3ds/code.bps`), inspects each `.bps` header's `source_size` and IEEE CRC-32
+/// against `code` so the exact revision for the user's dump is selected automatically.
+/// Among matching `.bps` files, prefers exact `program_id` directories (if known),
+/// `code.bps` over variant names, and `3ds/` over `citra/`, then shallower depth
+/// and lexicographical order.
+pub fn resolve_code_patch_in_dir_for_program(
+    dir: &Path,
+    code: &[u8],
+    program_id: Option<u64>,
+) -> Result<PathBuf, String> {
+    resolve_code_patch_in_dir_labeled(dir, &dir.display().to_string(), code, program_id)
 }
 
 /// Select the matching `.bps` (or fallback `.ips`) code patch inside a mod directory.
@@ -1256,13 +1340,18 @@ fn collect_romfs_overlays_in_mod_root(
 fn build_resolved_patch_from_dir(
     root: &Path,
     outer_name: Option<&str>,
+    source_label: Option<&str>,
     dump_path: Option<&Path>,
     code: &[u8],
     program_id: Option<u64>,
     temp_guard: Option<TempDirGuard>,
 ) -> Result<ResolvedCodePatch, String> {
     let effective_root = unwrap_single_wrapper_dir(root);
-    let patch_path = resolve_code_patch_in_dir_for_program(&effective_root, code, program_id)?;
+    let label_owned = source_label
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| effective_root.display().to_string());
+    let patch_path =
+        resolve_code_patch_in_dir_labeled(&effective_root, &label_owned, code, program_id)?;
     let patch_bytes = fs::read(&patch_path)
         .map_err(|e| format!("read code patch {}: {e}", patch_path.display()))?;
     let patch_filename = patch_path
@@ -1425,10 +1514,16 @@ fn zip_patch_matches_code(zip_path: &Path, code: &[u8], program_id: Option<u64>)
         return false;
     }
 
-    // IPS-only ZIP: accept if at least one valid IPS entry exists and either
-    // there is only one IPS, one matches the dump's Title ID, or all are top-level.
+    // IPS-only ZIP: accept if at least one valid IPS entry exists (excluding any
+    // entry explicitly scoped to another 3DS Title ID) and either there is only
+    // one IPS, one matches the dump's Title ID, or all are top-level.
     let mut valid_ips: Vec<String> = Vec::new();
     for (idx, lower) in ips_entries {
+        if let Some(ref tid) = tid_lower {
+            if rel_path_targets_other_title_id(&lower, tid) {
+                continue;
+            }
+        }
         if let Ok(bytes) = archive.read_entry(idx, MAX_PATCH_FILE_BYTES) {
             if is_valid_patch_magic(&bytes) {
                 valid_ips.push(lower);
@@ -1487,10 +1582,12 @@ fn resolve_code_patch_zip(
     let stem = zip_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
+    let zip_label = zip_path.display().to_string();
     let root = guard.path().to_path_buf();
     build_resolved_patch_from_dir(
         &root,
         stem.as_deref(),
+        Some(&zip_label),
         dump_path,
         code,
         program_id,
@@ -1510,7 +1607,16 @@ pub fn resolve_explicit_code_patch(
         return Err(format!("code patch not found: {}", patch_path.display()));
     }
     if patch_path.is_dir() {
-        return build_resolved_patch_from_dir(patch_path, None, dump_path, code, program_id, None);
+        let dir_label = patch_path.display().to_string();
+        return build_resolved_patch_from_dir(
+            patch_path,
+            None,
+            Some(&dir_label),
+            dump_path,
+            code,
+            program_id,
+            None,
+        );
     }
     let is_zip = patch_path
         .extension()
@@ -1537,6 +1643,7 @@ fn is_reserved_non_patch_subdir(name_lower: &str) -> bool {
             | "licenses"
             | "exefs"
             | "romfs"
+            | "luma"
             | "__macosx"
     )
 }
@@ -1572,11 +1679,99 @@ fn find_flat_patch_in_dir(dir: &Path, program_id: Option<u64>) -> Option<PathBuf
     None
 }
 
+/// Outcome of zero-terminal code patch auto-discovery, including any candidate
+/// patch files, folders, or `.zip` archives found in the search directories that
+/// were skipped because they target a different game region, revision, or title ID.
+#[derive(Debug)]
+pub struct CodePatchDiscovery {
+    pub matched: Option<ResolvedCodePatch>,
+    pub skipped_incompatible: Vec<String>,
+}
+
+fn push_unique_label(out: &mut Vec<String>, label: String) {
+    if !out.iter().any(|existing| existing == &label) {
+        out.push(label);
+    }
+}
+
+fn collect_skipped_tid_scoped_patches(
+    dir: &Path,
+    program_id: Option<u64>,
+    skipped: &mut Vec<String>,
+) {
+    let Some(tid_lower) = program_id.map(|id| format!("{id:016x}")) else {
+        return;
+    };
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut names: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let fname = e.file_name().to_string_lossy().into_owned();
+                if fname.starts_with('.') {
+                    return None;
+                }
+                Some((fname, p))
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (fname, path) in names {
+            let lower = fname.to_ascii_lowercase();
+            if (lower.ends_with(".bps") || lower.ends_with(".ips"))
+                && segment_title_id(&lower).is_some_and(|found| found != tid_lower)
+                && file_has_valid_patch_magic(&path)
+            {
+                push_unique_label(skipped, fname);
+            }
+        }
+    }
+    if let Some(luma) = find_case_insensitive_entry(dir, "luma", true) {
+        if let Some(titles) = find_case_insensitive_entry(&luma, "titles", true) {
+            if let Ok(entries) = fs::read_dir(&titles) {
+                let mut tdirs: Vec<(String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if !p.is_dir() {
+                            return None;
+                        }
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        Some((name, p))
+                    })
+                    .collect();
+                tdirs.sort_by(|a, b| a.0.cmp(&b.0));
+                for (tname, tpath) in tdirs {
+                    let lower = tname.to_ascii_lowercase();
+                    if is_ctr_title_id_hex(&lower) && lower != tid_lower {
+                        for pname in ["code.bps", "code.ips"] {
+                            if let Some(found) = find_case_insensitive_entry(&tpath, pname, false) {
+                                if file_has_valid_patch_magic(&found) {
+                                    push_unique_label(
+                                        skipped,
+                                        format!("luma/titles/{tname}/{pname}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn discover_patch_in_single_dir(
     dir: &Path,
     dump_path: Option<&Path>,
     code: &[u8],
     program_id: Option<u64>,
+    skipped: &mut Vec<String>,
 ) -> Result<Option<ResolvedCodePatch>, String> {
     if !dir.is_dir() {
         return Ok(None);
@@ -1614,34 +1809,43 @@ fn discover_patch_in_single_dir(
 
     // 2. Extracted patch subfolders (e.g. `mod_v1.5/`, `patch/`, multi-revision `v100/`/`v110/`).
     for subdir in subdirs {
-        if let Ok(mut resolved) =
-            build_resolved_patch_from_dir(&subdir, None, dump_path, code, program_id, None)
+        match build_resolved_patch_from_dir(&subdir, None, None, dump_path, code, program_id, None)
         {
-            // If the user extracted a multi-revision archive directly into `dir`
-            // ("Extract Here", leaving `v100/`, `v110/`, and `romfs/` as siblings),
-            // also pick up sibling `romfs/` (and `layout/` for revision folders).
-            let sub_lower = subdir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if looks_like_structural_patch_dir(&sub_lower) {
-                let mut merged: BTreeMap<String, PathBuf> = BTreeMap::new();
-                if let Some(romfs_dir) = find_case_insensitive_entry(dir, "romfs", true) {
-                    let _ = collect_overlay_tree(&romfs_dir, "", &mut merged);
-                }
-                if sub_lower.starts_with('v') {
-                    if let Some(layout_dir) = find_case_insensitive_entry(dir, "layout", true) {
-                        let _ = collect_overlay_tree(&layout_dir, "layout", &mut merged);
+            Ok(mut resolved) => {
+                // If the user extracted a multi-revision archive directly into `dir`
+                // ("Extract Here", leaving `v100/`, `v110/`, and `romfs/` as siblings),
+                // also pick up sibling `romfs/` (and `layout/` for revision folders).
+                let sub_lower = subdir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if looks_like_structural_patch_dir(&sub_lower) {
+                    let mut merged: BTreeMap<String, PathBuf> = BTreeMap::new();
+                    if let Some(romfs_dir) = find_case_insensitive_entry(dir, "romfs", true) {
+                        let _ = collect_overlay_tree(&romfs_dir, "", &mut merged);
+                    }
+                    if sub_lower.starts_with('v') {
+                        if let Some(layout_dir) = find_case_insensitive_entry(dir, "layout", true) {
+                            let _ = collect_overlay_tree(&layout_dir, "layout", &mut merged);
+                        }
+                    }
+                    if !merged.is_empty() {
+                        for (k, v) in resolved.romfs_overlays {
+                            merged.insert(k, v);
+                        }
+                        resolved.romfs_overlays = merged.into_iter().collect();
                     }
                 }
-                if !merged.is_empty() {
-                    for (k, v) in resolved.romfs_overlays {
-                        merged.insert(k, v);
+                return Ok(Some(resolved));
+            }
+            Err(_) => {
+                if looks_like_code_patch_path(&subdir) {
+                    if let Some(name) = subdir.file_name().map(|n| n.to_string_lossy().into_owned())
+                    {
+                        push_unique_label(skipped, name);
                     }
-                    resolved.romfs_overlays = merged.into_iter().collect();
                 }
             }
-            return Ok(Some(resolved));
         }
     }
 
@@ -1651,30 +1855,29 @@ fn discover_patch_in_single_dir(
             if let Ok(resolved) = resolve_code_patch_zip(&zip_path, dump_path, code, program_id) {
                 return Ok(Some(resolved));
             }
+        } else if looks_like_code_patch_zip(&zip_path) {
+            if let Some(name) = zip_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+            {
+                push_unique_label(skipped, name);
+            }
         }
     }
+
+    collect_skipped_tid_scoped_patches(dir, program_id, skipped);
 
     Ok(None)
 }
 
-/// Zero-terminal auto-discovery for optional Luma3DS `.bps` / `.ips` code patches.
-///
-/// Searches (deduplicated, in priority order):
-///   1. Inside `dump_path` if it is an extracted dump directory (flat files only).
-///   2. `dump_path.parent()` (next to the dump).
-///   3. Each directory in `extra_search_dirs` (e.g. `cwd`, setup executable directory,
-///      and `<out_sd_root>/<sd_dir>/`).
-///
-/// In each directory, searches:
-///   - Flat `<TITLE_ID>.bps`/`.ips`, `luma/titles/<TITLE_ID>/code.bps`/`.ips`, `code.bps`/`.ips`.
-///   - Direct child extracted patch folders (matching exact revision via BPS1 size + CRC-32).
-///   - Direct child `.zip` code patch archives (safely skipping ROM and release ZIPs).
-pub fn discover_code_patch(
+/// Zero-terminal auto-discovery for optional Luma3DS `.bps` / `.ips` code patches,
+/// also returning the names of any incompatible patch files/folders/`.zip`s skipped.
+pub fn discover_code_patch_detailed(
     dump_path: Option<&Path>,
     extra_search_dirs: &[PathBuf],
     code: &[u8],
     program_id: Option<u64>,
-) -> Result<Option<ResolvedCodePatch>, String> {
+) -> Result<CodePatchDiscovery, String> {
     if let Some(dp) = dump_path.filter(|p| p.is_dir()) {
         let tid_lower = program_id.map(|id| format!("{id:016x}"));
         let tid_bps = tid_lower.as_deref().map(|t| format!("{t}.bps"));
@@ -1690,11 +1893,14 @@ pub fn discover_code_patch(
         {
             if let Some(found) = find_case_insensitive_entry(dp, name, false) {
                 if file_has_valid_patch_magic(&found) {
-                    return Ok(Some(build_resolved_patch_from_flat_file(
-                        &found,
-                        Some(dp),
-                        program_id,
-                    )?));
+                    return Ok(CodePatchDiscovery {
+                        matched: Some(build_resolved_patch_from_flat_file(
+                            &found,
+                            Some(dp),
+                            program_id,
+                        )?),
+                        skipped_incompatible: Vec::new(),
+                    });
                 }
             }
         }
@@ -1734,13 +1940,47 @@ pub fn discover_code_patch(
         push_unique(dir);
     }
 
+    let mut skipped_incompatible = Vec::new();
     for dir in &search_dirs {
-        if let Some(found) = discover_patch_in_single_dir(dir, dump_path, code, program_id)? {
-            return Ok(Some(found));
+        if let Some(found) = discover_patch_in_single_dir(
+            dir,
+            dump_path,
+            code,
+            program_id,
+            &mut skipped_incompatible,
+        )? {
+            return Ok(CodePatchDiscovery {
+                matched: Some(found),
+                skipped_incompatible: Vec::new(),
+            });
         }
     }
 
-    Ok(None)
+    Ok(CodePatchDiscovery {
+        matched: None,
+        skipped_incompatible,
+    })
+}
+
+/// Zero-terminal auto-discovery for optional Luma3DS `.bps` / `.ips` code patches.
+///
+/// Searches (deduplicated, in priority order):
+///   1. Inside `dump_path` if it is an extracted dump directory (flat files only).
+///   2. `dump_path.parent()` (next to the dump).
+///   3. Each directory in `extra_search_dirs` (e.g. `cwd`, setup executable directory,
+///      and `<out_sd_root>/<sd_dir>/`).
+///
+/// In each directory, searches:
+///   - Flat `<TITLE_ID>.bps`/`.ips`, `luma/titles/<TITLE_ID>/code.bps`/`.ips`, `code.bps`/`.ips`.
+///   - Direct child extracted patch folders (matching exact revision via BPS1 size + CRC-32).
+///   - Direct child `.zip` code patch archives (safely skipping ROM and release ZIPs).
+pub fn discover_code_patch(
+    dump_path: Option<&Path>,
+    extra_search_dirs: &[PathBuf],
+    code: &[u8],
+    program_id: Option<u64>,
+) -> Result<Option<ResolvedCodePatch>, String> {
+    Ok(discover_code_patch_detailed(dump_path, extra_search_dirs, code, program_id)?.matched)
 }
 
 #[cfg(test)]
@@ -2194,6 +2434,88 @@ mod tests {
         assert_eq!(found_flat.name, "code.bps");
         assert_eq!(found_flat.patch_file, "code.bps");
         assert!(found_flat.romfs_overlays.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_zip_mismatch_names_zip_and_wrong_tid_ips_never_applies() {
+        use crate::zip_store::build_store_zip;
+
+        let root = tmp_dir("region_mismatch_and_tid_guard");
+        let code_region_a = b"REGION_A_V100_CODE_IMAGE".to_vec();
+        let code_region_b = b"REGION_B_DIFFERENT_CODE_IMAGE_BYTES".to_vec();
+        let target = b"PATCHED__TARGET_CODE_IMG".to_vec();
+        let bps_a = build_test_bps(&code_region_a, &target);
+
+        let tid_a = Some(0x0004_0000_00F0_0001u64);
+        let tid_b = Some(0x0004_0000_00F0_0002u64);
+
+        // 1. Multi-revision BPS1 zip built for region A: explicit resolve against region B
+        //    must name the original zip (never a temp folder) and explain region/revision mismatch.
+        let zip_bps = build_store_zip(&[
+            ("v100/3ds/code.bps", &bps_a),
+            ("v110/3ds/code.bps", &bps_a),
+        ]);
+        let zip_bps_path = root.join("sample_mod_v1.zip");
+        fs::write(&zip_bps_path, &zip_bps).unwrap();
+
+        let err = resolve_explicit_code_patch(&zip_bps_path, None, &code_region_b, tid_b)
+            .unwrap_err();
+        assert!(err.contains("sample_mod_v1.zip"), "{err}");
+        assert!(!err.contains("starboard_patch_zip_"), "must not leak temp dir: {err}");
+        assert!(err.contains("2 .bps patches"), "{err}");
+        assert!(err.contains("0004000000F00002"), "{err}");
+        assert!(err.contains("different game region or revision"), "{err}");
+        assert!(!err.contains("pass the specific"), "{err}");
+
+        // Detailed auto-discovery skips the incompatible zip and records its filename.
+        let disc = discover_code_patch_detailed(None, &[root.clone()], &code_region_b, tid_b)
+            .expect("discover detailed");
+        assert!(disc.matched.is_none());
+        assert_eq!(disc.skipped_incompatible, vec!["sample_mod_v1.zip".to_string()]);
+        fs::remove_file(&zip_bps_path).unwrap();
+
+        // 2. Luma3DS folder scoped to tid_a (`luma/titles/0004000000f00001/code.ips`) MUST NOT
+        //    be applied during auto-discovery or explicit folder/zip resolution for tid_b!
+        let luma_a = root.join("luma").join("titles").join("0004000000f00001");
+        fs::create_dir_all(&luma_a).unwrap();
+        let ips_bytes = b"PATCH\x00\x00\x00\x00\x04\x11\x22\x33\x44EOF";
+        fs::write(luma_a.join("code.ips"), ips_bytes).unwrap();
+
+        let disc_b = discover_code_patch_detailed(None, &[root.clone()], &code_region_b, tid_b)
+            .expect("discover tid_b with tid_a luma");
+        assert!(
+            disc_b.matched.is_none(),
+            "wrong-TID luma/titles/<OTHER_TID>/code.ips must never match tid_b"
+        );
+        assert_eq!(
+            disc_b.skipped_incompatible,
+            vec!["luma/titles/0004000000f00001/code.ips".to_string()]
+        );
+
+        // Same luma/ tree MUST still match tid_a cleanly.
+        let disc_a = discover_code_patch_detailed(None, &[root.clone()], &code_region_a, tid_a)
+            .expect("discover tid_a with tid_a luma");
+        assert!(disc_a.matched.is_some());
+
+        // Explicit --patch on the luma folder for tid_b must reject with clear TID mismatch.
+        let luma_err =
+            resolve_explicit_code_patch(&root.join("luma"), None, &code_region_b, tid_b)
+                .unwrap_err();
+        assert!(luma_err.contains("0004000000F00002"), "{luma_err}");
+        assert!(luma_err.contains("different game region or title"), "{luma_err}");
+
+        // IPS-only ZIP scoped to tid_a must NOT match tid_b either.
+        let zip_ips = build_store_zip(&[("luma/titles/0004000000f00001/code.ips", ips_bytes)]);
+        let zip_ips_path = root.join("tid_a_only_ips.zip");
+        fs::write(&zip_ips_path, &zip_ips).unwrap();
+        assert!(!zip_patch_matches_code(&zip_ips_path, &code_region_b, tid_b));
+        assert!(zip_patch_matches_code(&zip_ips_path, &code_region_a, tid_a));
+        let zip_ips_err =
+            resolve_explicit_code_patch(&zip_ips_path, None, &code_region_b, tid_b).unwrap_err();
+        assert!(zip_ips_err.contains("tid_a_only_ips.zip"), "{zip_ips_err}");
+        assert!(zip_ips_err.contains("0004000000F00002"), "{zip_ips_err}");
 
         let _ = fs::remove_dir_all(&root);
     }

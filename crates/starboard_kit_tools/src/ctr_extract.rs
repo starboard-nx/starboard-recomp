@@ -22,7 +22,7 @@ const EXHEADER_SIZE: usize = 0x800;
 /// What a player is told when the dump is still encrypted.
 const ENCRYPTED_DUMP: &str = "this dump is still encrypted; decrypt it first (see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)";
 const EXEFS_HEADER_SIZE: usize = 0x200;
-const EXEFS_SECTION_COUNT: usize = 8;
+const EXEFS_SECTION_COUNT: usize = 10;
 const COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const MAX_DECOMPRESSED_CODE_SIZE: usize = 512 * 1024 * 1024;
 

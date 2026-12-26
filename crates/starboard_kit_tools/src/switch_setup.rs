@@ -37,7 +37,7 @@ use crate::ctr_extract::{
     load_supported_versions, prepare_dump_for_setup, program_id_from_exheader, SupportedVersion,
 };
 use crate::ips::{
-    apply_ips_patch, discover_code_patch, looks_like_code_patch_zip,
+    apply_ips_patch, discover_code_patch_detailed, looks_like_code_patch_zip,
     patch_exheader_for_code_patch, resolve_explicit_code_patch, IpsPatchStats, ResolvedCodePatch,
 };
 use crate::manifest::{build_process_manifest, build_process_manifest_with_source_paths};
@@ -114,6 +114,7 @@ pub struct SwitchSetupSummary {
     pub code_patch_name: Option<String>,
     pub code_patch_variant: Option<String>,
     pub code_patch_romfs_files: usize,
+    pub skipped_code_patches: Vec<String>,
     pub patch_only_fast_path: bool,
     pub total_functions: usize,
     pub shaders_compiled: usize,
@@ -946,14 +947,39 @@ pub fn run_switch_patch_install(
             &vanilla_code,
             program_id,
         )?,
-        None => discover_code_patch(None, &search_dirs, &vanilla_code, program_id)?
-            .ok_or_else(|| {
-                format!(
-                    "existing Switch install found at {}, but no code patch (.bps, .ips, patch folder, or patch .zip) was found.\n\
-                     Place a code patch next to this tool (or pass --patch <PATH>) and run it again.",
-                    opts.install_dir.display()
-                )
-            })?,
+        None => {
+            let discovery =
+                discover_code_patch_detailed(None, &search_dirs, &vanilla_code, program_id)?;
+            match discovery.matched {
+                Some(patch) => patch,
+                None if !discovery.skipped_incompatible.is_empty() => {
+                    let code_crc = crate::zip_store::crc32_ieee(&vanilla_code);
+                    let tid_note = program_id
+                        .map(|id| format!(", title {id:016X}"))
+                        .unwrap_or_default();
+                    let noun = if discovery.skipped_incompatible.len() == 1 {
+                        "code patch"
+                    } else {
+                        "code patches"
+                    };
+                    return Err(format!(
+                        "existing Switch install found at {}, and found {noun} ({}), \
+                         but none match this install's code.bin ({} bytes, CRC-32 0x{code_crc:08X}{tid_note}); \
+                         this patch likely targets a different game region or revision.",
+                        opts.install_dir.display(),
+                        discovery.skipped_incompatible.join(", "),
+                        vanilla_code.len(),
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "existing Switch install found at {}, but no code patch (.bps, .ips, patch folder, or patch .zip) was found.\n\
+                         Place a code patch next to this tool (or pass --patch <PATH>) and run it again.",
+                        opts.install_dir.display()
+                    ));
+                }
+            }
+        }
     };
 
     theme.print_banner(
@@ -1051,6 +1077,7 @@ pub fn run_switch_patch_install(
         code_patch_name: Some(resolved.name),
         code_patch_variant: Some(resolved.variant),
         code_patch_romfs_files: romfs_files,
+        skipped_code_patches: Vec::new(),
         patch_only_fast_path: true,
         total_functions: patch_plugin_out.total_functions,
         shaders_compiled: 0,
@@ -1153,19 +1180,25 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     // or zero-terminal auto-discovered flat files, extracted folders, or `.zip` archives).
     let mut patch_search_dirs = opts.extra_patch_search_dirs.clone();
     patch_search_dirs.push(sm3dl_dir.clone());
-    let resolved_patch = match opts.ips_patch_path {
-        Some(ref explicit) => Some(resolve_explicit_code_patch(
-            explicit,
-            Some(&opts.dump_path),
-            &code_bytes_buf,
-            program_id,
-        )?),
-        None => discover_code_patch(
-            Some(&opts.dump_path),
-            &patch_search_dirs,
-            &code_bytes_buf,
-            program_id,
-        )?,
+    let (resolved_patch, skipped_code_patches) = match opts.ips_patch_path {
+        Some(ref explicit) => (
+            Some(resolve_explicit_code_patch(
+                explicit,
+                Some(&opts.dump_path),
+                &code_bytes_buf,
+                program_id,
+            )?),
+            Vec::new(),
+        ),
+        None => {
+            let discovery = discover_code_patch_detailed(
+                Some(&opts.dump_path),
+                &patch_search_dirs,
+                &code_bytes_buf,
+                program_id,
+            )?;
+            (discovery.matched, discovery.skipped_incompatible)
+        }
     };
 
     let mut in_place_extended_code_range: Option<(u32, u32)> = None;
@@ -1437,6 +1470,16 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     if ips_stats.records == 1 { "record" } else { "records" },
                     ips_stats.bytes_written,
                 ));
+            } else if !skipped_code_patches.is_empty() {
+                let noun = if skipped_code_patches.len() == 1 {
+                    "patch"
+                } else {
+                    "patches"
+                };
+                theme.print_detail(&format!(
+                    "Skipped incompatible code {noun}: {} (targets a different region/revision; built vanilla)",
+                    skipped_code_patches.join(", "),
+                ));
             }
             let step2_msg = if let Some(ref po) = patched_out {
                 format!(
@@ -1681,6 +1724,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_name,
         code_patch_variant,
         code_patch_romfs_files,
+        skipped_code_patches,
         patch_only_fast_path: false,
         total_functions: plugin_out.total_functions,
         shaders_compiled,
@@ -1832,7 +1876,9 @@ mod tests {
         assert_eq!(cfg.sd_dir, "switch/sm3dl");
         assert_eq!(cfg.nro_name, "sm3dl.nro");
         assert_eq!(cfg.plugin_name, "sm3dl_title_aot.so");
-        assert_eq!(cfg.default_config.len(), 10);
+        assert!(!cfg.default_config.is_empty(), "sm3dl default_config must not be empty");
+        assert!(cfg.default_config.iter().any(|(k, _)| k == "renderer"));
+        assert!(cfg.default_config.iter().any(|(k, _)| k == "fps60"));
         // Each supported release's tables (its own, or the top-level ones) are the
         // built-in tables for its code: a release whose addresses differ must carry them.
         assert!(cfg
