@@ -828,6 +828,24 @@ fn verify_supported(
             }) {
                 return Ok(v.name.clone());
             }
+            // Cross-region shared-binary revisions (e.g. a regional Rev 1 reprint
+            // whose decompressed code.bin is bit-identical to another supported
+            // region's Rev 1 while carrying this region's verified title ID):
+            // accept when BOTH the game title ID and the code_sha256 independently
+            // match verified entries in supported.json for this title.
+            if supported.iter().any(|v| name_has_title_id(&v.name, &hex)) {
+                if let Some(code_match) = supported
+                    .iter()
+                    .find(|v| v.code_sha256.eq_ignore_ascii_case(code_hash))
+                {
+                    let label = if regions.is_empty() {
+                        format!("title {hex} (compatible with {})", code_match.name)
+                    } else {
+                        format!("{regions}, title {hex} (compatible with {})", code_match.name)
+                    };
+                    return Ok(label);
+                }
+            }
         }
     }
     let sup_names: Vec<&str> = supported.iter().map(|v| v.name.as_str()).collect();
@@ -1632,6 +1650,68 @@ mod dump_message_tests {
 
         let unknown = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "", None, "").unwrap_err();
         assert!(unknown.starts_with("this copy of the game is this release, which is not supported yet"), "{unknown}");
+    }
+
+    #[test]
+    fn cross_row_shared_code_sha256_accepts_verified_regional_reprint() {
+        let list = vec![
+            SupportedVersion {
+                name: "USA, v1.1 (0004000000125500)".into(),
+                code_sha256: "11".repeat(32),
+                exheader_sha256: "22".repeat(32),
+            },
+            SupportedVersion {
+                name: "Japan, v1.0 (00040000000D6E00)".into(),
+                code_sha256: "33".repeat(32),
+                exheader_sha256: "44".repeat(32),
+            },
+        ];
+
+        // Japan v1.1 reprint: carries Japan's verified title ID + USA v1.1's bit-identical code.bin.
+        let jp_rev1 = verify_supported(
+            &list,
+            &"11".repeat(32),
+            &"99".repeat(32),
+            "Japan",
+            Some(0x0004_0000_000D_6E00),
+            "",
+        )
+        .unwrap();
+        assert!(jp_rev1.contains("00040000000D6E00"), "{jp_rev1}");
+        assert!(jp_rev1.contains("USA, v1.1"), "{jp_rev1}");
+
+        // Unlisted title ID with a known code_sha256 must still be rejected.
+        assert!(verify_supported(
+            &list,
+            &"11".repeat(32),
+            &"99".repeat(32),
+            "Korea",
+            Some(0x0004_0000_00FF_FFFF),
+            "",
+        )
+        .is_err());
+
+        // Known title ID with an unverified code_sha256 must still be rejected.
+        assert!(verify_supported(
+            &list,
+            &"77".repeat(32),
+            &"99".repeat(32),
+            "Japan",
+            Some(0x0004_0000_000D_6E00),
+            "",
+        )
+        .is_err());
+
+        // Update package (0004000E) must still be rejected even with a matching code_sha256.
+        assert!(verify_supported(
+            &list,
+            &"11".repeat(32),
+            &"99".repeat(32),
+            "Japan",
+            Some(0x0004_000E_000D_6E00),
+            "",
+        )
+        .is_err());
     }
 }
 
