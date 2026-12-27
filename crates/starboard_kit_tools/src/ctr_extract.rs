@@ -22,9 +22,9 @@ const EXHEADER_SIZE: usize = 0x800;
 /// What a player is told when the dump is still encrypted.
 const ENCRYPTED_DUMP: &str = "this dump is still encrypted; decrypt it first (see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)";
 /// What a player is told when NCCH NoCrypto is set yet RomFS is still ciphertext
-/// (typically a 9.6+ seed-encrypted title decrypted without `seeddb.bin`).
+/// (typically a 9.6+ seed-encrypted title decrypted without its console title seed).
 const SEED_ENCRYPTED_ROMFS: &str = "the selected title RomFS is still encrypted or has an invalid IVFC header \
-     (if this title uses seed encryption, decrypt it again with seeddb.bin)";
+     (if this title uses seed encryption, decrypt it again on your own 3DS console with GodMode9 so your console supplies the title seed)";
 const EXEFS_HEADER_SIZE: usize = 0x200;
 const EXEFS_SECTION_COUNT: usize = 10;
 const COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -446,8 +446,8 @@ fn format_layout_error(dump: &Path, tmd_title_id: Option<u64>, err: String) -> S
 /// title with seed encryption that was decrypted without the title's seed: the
 /// ExeFS header and icon (primary key) decrypt, the code (seeded key) does not.
 const CODE_FOOTER_NOT_VALID: &str = "the dump's game code (ExeFS .code) is still encrypted or damaged: \
-     its compression footer does not hold valid sizes. A title with seed encryption needs its seed \
-     (seeddb.bin) when it is decrypted: decrypt the dump again with the title's seed";
+     its compression footer does not hold valid sizes. A title with seed encryption needs its console \
+     title seed when it is decrypted: decrypt the dump again on your own 3DS console with GodMode9";
 
 /// Decode CTR backwards-LZSS compressed ExeFS `.code` (exact port of `ctr_rom.decompress_exefs_code`).
 pub fn decompress_exefs_code(compressed: &[u8]) -> Result<Vec<u8>, String> {
@@ -1489,7 +1489,7 @@ mod dump_message_tests {
         // Sizes that fit but a footer longer than the code.
         code[n - 4..].copy_from_slice(&0x10u32.to_le_bytes());
         assert_eq!(decompress_exefs_code(&code).unwrap_err(), CODE_FOOTER_NOT_VALID);
-        assert!(CODE_FOOTER_NOT_VALID.contains("seeddb.bin"));
+        assert!(CODE_FOOTER_NOT_VALID.contains("GodMode9"));
     }
 
     /// An SMDH whose only short titles are in the given entries.
@@ -1859,7 +1859,7 @@ mod corrupt_input_tests {
         check_magic("bps", b"BPS1".to_vec(), "code patch");
 
         // Multi-partition NCSD whose partition 0 has NoCrypto=1, valid ExeFS ".code",
-        // but ciphertext RomFS (missing IVFC magic -> seeddb.bin hint) and partition 1 manual.
+        // but ciphertext RomFS (missing IVFC magic -> console title seed hint) and partition 1 manual.
         let mut rom = vec![0u8; 0xA000];
         rom[0x100..0x104].copy_from_slice(b"NCSD");
         rom[0x120..0x124].copy_from_slice(&0x20u32.to_le_bytes()); // part 0 at 0x4000
@@ -1887,7 +1887,7 @@ mod corrupt_input_tests {
         drop(file);
         let _ = fs::remove_file(&path);
         assert_eq!(err, SEED_ENCRYPTED_ROMFS);
-        assert!(err.contains("seeddb.bin"), "{err}");
+        assert!(err.contains("GodMode9"), "{err}");
 
         // Without NoCrypto flag, bad IVFC reports ENCRYPTED_DUMP and format_layout_error
         // must not repeat the 3ds.hacks.guide URL twice.

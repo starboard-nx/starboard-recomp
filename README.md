@@ -36,6 +36,7 @@ STARBOARD_GAME_CONFIG=/path/to/starboard-game.json \
 
 > [!IMPORTANT]
 > Contains no game files, assets, firmware, keys, or decryption tools. Encrypted images are rejected.
+> Not affiliated with Nintendo. Nintendo 3DS and Nintendo Switch are trademarks of Nintendo.
 
 Licensed under [GPL-3.0-or-later](LICENSE) (see [LICENSES/README.md](LICENSES/README.md)).
 
