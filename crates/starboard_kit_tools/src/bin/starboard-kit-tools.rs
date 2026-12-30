@@ -260,6 +260,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
     let mut shader_pack_tool: Option<PathBuf> = None;
+    let mut extra_fragment_states_path: Option<PathBuf> = None;
     let mut skip_shaders = false;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -284,6 +285,9 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(PathBuf::from(next(&mut i, a)?)),
+            "--extra-fragment-states" => {
+                extra_fragment_states_path = Some(PathBuf::from(next(&mut i, a)?))
+            }
             "--skip-shaders" => skip_shaders = true,
             "--version" => version_override = Some(next(&mut i, a)?),
             "--jobs" | "-j" => {
@@ -398,6 +402,13 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             shader_pack_tool =
                 starboard_kit_tools::shader_pack::find_shader_pack_tool(exe_dir.as_deref(), &cwd);
         }
+        if extra_fragment_states_path.is_none() && game_config_path.is_none() {
+            extra_fragment_states_path =
+                starboard_kit_tools::shader_pack::find_extra_fragment_states(
+                    exe_dir.as_deref(),
+                    &cwd,
+                );
+        }
         let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
         switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
             dump_path,
@@ -413,6 +424,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             sample_profile,
             version_override,
             shader_pack_tool,
+            extra_fragment_states_path,
             skip_shaders,
         })?
     } else {

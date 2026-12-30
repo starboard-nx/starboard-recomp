@@ -250,6 +250,7 @@ mod tests {
                 sample_profile: false,
                 version_override: Some("0.2.0".to_string()),
                 shader_pack_tool: None,
+                extra_fragment_states_path: None,
                 skip_shaders: true,
             })
         };
@@ -427,6 +428,7 @@ mod tests {
                 sample_profile: false,
                 version_override: Some("0.3.0".to_string()),
                 shader_pack_tool: None,
+                extra_fragment_states_path: None,
                 skip_shaders: true,
             })
         };
@@ -525,6 +527,7 @@ mod tests {
             sample_profile: false,
             version_override: Some("0.3.0".to_string()),
             shader_pack_tool: None,
+            extra_fragment_states_path: None,
             skip_shaders: true,
         })
         .expect("initial vanilla install");
@@ -656,6 +659,7 @@ mod tests {
             sample_profile: false,
             version_override: Some("0.3.0".to_string()),
             shader_pack_tool: None,
+            extra_fragment_states_path: None,
             skip_shaders: true,
         })
         .expect("vanilla setup succeeds when auto-discovered patch is for another region");
@@ -728,6 +732,7 @@ mod tests {
             sample_profile: false,
             version_override: Some("0.3.0".to_string()),
             shader_pack_tool: None,
+            extra_fragment_states_path: None,
             skip_shaders: true,
         })
         .expect("dual-payload setup");
@@ -748,6 +753,7 @@ mod tests {
             sample_profile: false,
             version_override: Some("0.3.0".to_string()),
             shader_pack_tool: None,
+            extra_fragment_states_path: None,
             skip_shaders: true,
         })
         .expect("in-place setup");
@@ -831,6 +837,7 @@ mod tests {
             sample_profile: false,
             version_override: Some("0.4.0".to_string()),
             shader_pack_tool: None,
+            extra_fragment_states_path: None,
             skip_shaders: true,
         })
         .expect("vanilla build succeeds when hd_hud .7z lacks companion layout");
@@ -919,6 +926,285 @@ mod tests {
         let patch_json = fs::read_to_string(slot_dir.join("patch.json")).unwrap();
         assert!(patch_json.contains("\"variant\": \"hd_hud\""), "{patch_json}");
         assert!(patch_json.contains("\"has_romfs\": true"), "{patch_json}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switch_setup_stages_extra_fragment_states_and_stamps_shader_pack() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("switch_extra_states_e2e");
+        let kit_dir = dir.join("kit");
+        fs::create_dir_all(&kit_dir).unwrap();
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = kit_dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        // Synthetic valid DKSH response payload for the mock --uam-worker:
+        // 5-byte response header [ok=1, dksh_len=96] + 96-byte DKSH blob.
+        let mut dksh = vec![0x42u8; 96];
+        dksh[0..4].copy_from_slice(&shader_pack::DKSH_MAGIC.to_le_bytes());
+        dksh[4..8].copy_from_slice(&24u32.to_le_bytes());
+        dksh[8..12].copy_from_slice(&64u32.to_le_bytes());
+        dksh[12..16].copy_from_slice(&32u32.to_le_bytes());
+        dksh[16..20].copy_from_slice(&24u32.to_le_bytes());
+        dksh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dksh[44..48].copy_from_slice(&1024u32.to_le_bytes());
+        let mut worker_resp = Vec::with_capacity(5 + dksh.len());
+        worker_resp.push(1);
+        worker_resp.extend_from_slice(&(dksh.len() as u32).to_le_bytes());
+        worker_resp.extend_from_slice(&dksh);
+
+        let glsl = b"void main(){}";
+        let mut spjb = Vec::new();
+        spjb.extend_from_slice(&shader_pack::SPJB_MAGIC.to_le_bytes());
+        spjb.extend_from_slice(&shader_pack::SPJB_VERSION.to_le_bytes());
+        spjb.extend_from_slice(&13u32.to_le_bytes());
+        spjb.push(1);
+        let uam_id = b"e876af5a8ae43fb2";
+        spjb.push(uam_id.len() as u8);
+        spjb.extend_from_slice(uam_id);
+        spjb.extend_from_slice(&(romfs.len() as u64).to_le_bytes());
+        spjb.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        spjb.extend_from_slice(&1u32.to_le_bytes());
+        spjb.push(1);
+        spjb.extend_from_slice(&0x1234_5678u64.to_le_bytes());
+        spjb.extend_from_slice(&(glsl.len() as u32).to_le_bytes());
+        spjb.extend_from_slice(glsl);
+
+        let spjb_path = dir.join("bundle.spjb");
+        let resp_path = dir.join("worker.resp");
+        let extract_log = dir.join("extract.log");
+        fs::write(&spjb_path, &spjb).unwrap();
+        fs::write(&resp_path, &worker_resp).unwrap();
+
+        let mock_tool = dir.join("mock-shader-pack.sh");
+        let req_bytes = 5 + glsl.len();
+        fs::write(
+            &mock_tool,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   --info)\n\
+                     printf 'uam_identity=e876af5a8ae43fb2\\nrecipe_version=13\\nper_warp_scratch=16384\\n'\n\
+                     ;;\n\
+                   --extract)\n\
+                     printf '%s\\n' \"$@\" > \"{}\"\n\
+                     cat \"{}\"\n\
+                     ;;\n\
+                   --uam-worker)\n\
+                     dd bs=1 count={req_bytes} >/dev/null 2>&1\n\
+                     cat \"{}\"\n\
+                     ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n",
+                extract_log.display(),
+                spjb_path.display(),
+                resp_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sd_root = dir.join("sd");
+        let shadercache_dir = sd_root.join("switch/demo/shadercache");
+        let staged_extra = shadercache_dir.join(shader_pack::EXTRA_FRAGMENT_STATES_FILE);
+        let stamp_path = shadercache_dir.join("precompile-fast.stamp");
+
+        let run_setup = |tool: Option<std::path::PathBuf>, skip_shaders: bool| {
+            switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+                dump_path: cxi_path.clone(),
+                nro_path: None,
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                supported_path: None,
+                ips_patch_path: None,
+                extra_patch_search_dirs: Vec::new(),
+                dual_payload: true,
+                allow_any: false,
+                jobs: 1,
+                sample_profile: false,
+                version_override: Some("0.5.0".to_string()),
+                shader_pack_tool: tool,
+                extra_fragment_states_path: None,
+                skip_shaders,
+            })
+        };
+
+        // 1. No kit/extra_fragment_states.txt -> byte-identical legacy stamp (no extra=),
+        //    no shadercache/extra_fragment_states.txt, and no --extra-fragment-states flag.
+        let s_none = run_setup(Some(mock_tool.clone()), false).expect("setup without extra");
+        assert_eq!(s_none.shaders_compiled, 1);
+        assert!(!s_none.shaders_reused);
+        assert!(!staged_extra.exists());
+        let stamp_none = fs::read_to_string(&stamp_path).unwrap();
+        assert_eq!(
+            stamp_none,
+            format!(
+                "recipe=13 uam=e876af5a8ae43fb2 fast=1 romfs={} code={}\n",
+                romfs.len(),
+                code.len()
+            )
+        );
+        let args_none = fs::read_to_string(&extract_log).unwrap();
+        assert!(!args_none.contains("--extra-fragment-states"), "{args_none}");
+
+        // 2. Empty kit/extra_fragment_states.txt -> reuses exact same stamp cleanly.
+        let kit_extra = kit_dir.join(shader_pack::EXTRA_FRAGMENT_STATES_FILE);
+        fs::write(&kit_extra, b"").unwrap();
+        let s_empty = run_setup(Some(mock_tool.clone()), false).expect("setup with empty extra");
+        assert!(s_empty.shaders_reused);
+        assert!(!staged_extra.exists());
+        assert_eq!(fs::read_to_string(&stamp_path).unwrap(), stamp_none);
+
+        // 3. Non-empty kit/extra_fragment_states.txt -> copies into shadercache/, passes
+        //    --extra-fragment-states to --extract, and appends exact C++-matching extra= hex.
+        let states_a = b"080=1 0e0=5 explicit_depth=1\n";
+        fs::write(&kit_extra, states_a).unwrap();
+        let _ = fs::remove_file(&extract_log);
+        let s_a = run_setup(Some(mock_tool.clone()), false).expect("setup with extra A");
+        assert_eq!(s_a.shaders_compiled, 1);
+        assert!(!s_a.shaders_reused);
+        assert_eq!(fs::read(&staged_extra).unwrap(), states_a);
+        let stamp_a = fs::read_to_string(&stamp_path).unwrap();
+        assert_eq!(
+            stamp_a,
+            format!(
+                "recipe=13 uam=e876af5a8ae43fb2 fast=1 romfs={} code={} extra=1381e4385a22822d\n",
+                romfs.len(),
+                code.len()
+            )
+        );
+        let args_a = fs::read_to_string(&extract_log).unwrap();
+        assert!(args_a.contains("--extra-fragment-states"), "{args_a}");
+        assert!(args_a.contains(&staged_extra.display().to_string()), "{args_a}");
+
+        // 4. Re-running with unchanged kit/extra_fragment_states.txt reuses the pack without
+        //    invoking --extract again.
+        let _ = fs::remove_file(&extract_log);
+        let s_a_reuse = run_setup(Some(mock_tool.clone()), false).expect("reuse with extra A");
+        assert!(s_a_reuse.shaders_reused);
+        assert!(!extract_log.exists(), "cached pack must skip --extract");
+
+        // 5. Updating kit/extra_fragment_states.txt invalidates stamp, updates staged file,
+        //    re-extracts, and emits the new fingerprint.
+        let states_b = b"080=3 0e0=5 explicit_depth=1\n";
+        fs::write(&kit_extra, states_b).unwrap();
+        let s_b = run_setup(Some(mock_tool.clone()), false).expect("setup with extra B");
+        assert!(!s_b.shaders_reused);
+        assert_eq!(fs::read(&staged_extra).unwrap(), states_b);
+        assert_eq!(
+            fs::read_to_string(&stamp_path).unwrap(),
+            format!(
+                "recipe=13 uam=e876af5a8ae43fb2 fast=1 romfs={} code={} extra=dfcee2b077f23593\n",
+                romfs.len(),
+                code.len()
+            )
+        );
+
+        // 6. Even with skip_shaders=true, kit/extra_fragment_states.txt is still staged for
+        //    on-console precompilation.
+        let sd_skip = dir.join("sd_skip");
+        switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_skip.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: Vec::new(),
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.5.0".to_string()),
+            shader_pack_tool: None,
+            extra_fragment_states_path: None,
+            skip_shaders: true,
+        })
+        .expect("setup with skip_shaders");
+        assert_eq!(
+            fs::read(
+                sd_skip
+                    .join("switch/demo/shadercache")
+                    .join(shader_pack::EXTRA_FRAGMENT_STATES_FILE)
+            )
+            .unwrap(),
+            states_b
+        );
+
+        // 7. A legacy starboard-shader-pack rejecting --extra-fragment-states falls back cleanly:
+        //    shadercache/extra_fragment_states.txt is still staged, pack builds, and stamp omits
+        //    extra= so the console knows the extra states were not compiled into the pack.
+        let legacy_tool = dir.join("mock-legacy-shader-pack.sh");
+        fs::write(
+            &legacy_tool,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   --info)\n\
+                     printf 'uam_identity=e876af5a8ae43fb2\\nrecipe_version=13\\nper_warp_scratch=16384\\n'\n\
+                     ;;\n\
+                   --extract)\n\
+                     for a in \"$@\"; do\n\
+                       if [ \"$a\" = \"--extra-fragment-states\" ]; then\n\
+                         echo 'unknown argument: --extra-fragment-states' >&2\n\
+                         exit 2\n\
+                       fi\n\
+                     done\n\
+                     cat \"{}\"\n\
+                     ;;\n\
+                   --uam-worker)\n\
+                     dd bs=1 count={req_bytes} >/dev/null 2>&1\n\
+                     cat \"{}\"\n\
+                     ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n",
+                spjb_path.display(),
+                resp_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&legacy_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sd_legacy = dir.join("sd_legacy");
+        let s_legacy = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_legacy.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: Vec::new(),
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.5.0".to_string()),
+            shader_pack_tool: Some(legacy_tool),
+            extra_fragment_states_path: None,
+            skip_shaders: false,
+        })
+        .expect("legacy shader pack tool fallback");
+        assert_eq!(s_legacy.shaders_compiled, 1);
+        assert_eq!(
+            fs::read(
+                sd_legacy
+                    .join("switch/demo/shadercache")
+                    .join(shader_pack::EXTRA_FRAGMENT_STATES_FILE)
+            )
+            .unwrap(),
+            states_b
+        );
+        assert_eq!(
+            fs::read_to_string(sd_legacy.join("switch/demo/shadercache/precompile-fast.stamp"))
+                .unwrap(),
+            stamp_none
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

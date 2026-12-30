@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process;
 
 use starboard_kit_tools::ips::looks_like_code_patch_path;
-use starboard_kit_tools::shader_pack::find_shader_pack_tool;
+use starboard_kit_tools::shader_pack::{find_extra_fragment_states, find_shader_pack_tool};
 use starboard_kit_tools::switch_setup::{
     default_out_sd_root, find_default_nro_named, find_existing_switch_install, locate_dump,
     no_dump_found_message_for_tool_in_dirs, resolve_existing_switch_install_target,
@@ -82,6 +82,8 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
          \x20 --jobs N             Parallel worker threads (default: available CPUs)\n\
          \x20 --shader-pack-tool P Path to starboard-shader-pack helper (auto-detected if present)\n\
+         \x20 --extra-fragment-states P\n\
+         \x20                      Optional extra_fragment_states.txt for shader precompilation\n\
          \x20 --skip-shaders       Skip PC-side Switch shader precompilation\n\
          \x20 --version STR        Override version.txt string\n\
          \x20 --aot-sample-profile Emit sampling profiler instrumentation in title AOT plugin\n\
@@ -114,6 +116,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     let mut sample_profile = false;
     let mut version_override: Option<String> = None;
     let mut shader_pack_tool: Option<PathBuf> = None;
+    let mut extra_fragment_states_path: Option<PathBuf> = None;
     let mut skip_shaders = false;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -146,6 +149,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
             "--shader-pack-tool" => shader_pack_tool = Some(next_path(&mut i, a)?),
+            "--extra-fragment-states" => extra_fragment_states_path = Some(next_path(&mut i, a)?),
             "--skip-shaders" => skip_shaders = true,
             "--version" => version_override = Some(next_str(&mut i, a)?),
             "--jobs" | "-j" => {
@@ -271,6 +275,9 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         if !skip_shaders && shader_pack_tool.is_none() {
             shader_pack_tool = find_shader_pack_tool(exe_dir.as_deref(), &cwd);
         }
+        if extra_fragment_states_path.is_none() && game_config_path.is_none() {
+            extra_fragment_states_path = find_extra_fragment_states(exe_dir.as_deref(), &cwd);
+        }
 
         let out_sd_root = out_dir.unwrap_or_else(|| {
             default_out_sd_root(
@@ -295,6 +302,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             sample_profile,
             version_override,
             shader_pack_tool,
+            extra_fragment_states_path,
             skip_shaders,
         })?;
         (summary, out_sd_root)

@@ -11,8 +11,10 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_embedded_game_config)");
     println!("cargo:rustc-check-cfg=cfg(has_embedded_default_shader)");
+    println!("cargo:rustc-check-cfg=cfg(has_embedded_extra_fragment_states)");
     println!("cargo:rerun-if-env-changed=STARBOARD_GAME_CONFIG");
     println!("cargo:rerun-if-env-changed=STARBOARD_DEFAULT_SHADER_GLSL");
+    println!("cargo:rerun-if-env-changed=STARBOARD_EXTRA_FRAGMENT_STATES");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -21,9 +23,9 @@ fn main() {
     let explicit_cfg = env::var_os("STARBOARD_GAME_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    if let Some(cfg_path) = explicit_cfg {
+    if let Some(ref cfg_path) = explicit_cfg {
         println!("cargo:rerun-if-changed={}", cfg_path.display());
-        let data = fs::read(&cfg_path).unwrap_or_else(|e| {
+        let data = fs::read(cfg_path).unwrap_or_else(|e| {
             panic!(
                 "failed to read STARBOARD_GAME_CONFIG {}: {e}",
                 cfg_path.display()
@@ -70,6 +72,39 @@ fn main() {
         fs::write(out_dir.join("default.shader.glsl"), data)
             .expect("write OUT_DIR/default.shader.glsl");
         println!("cargo:rustc-cfg=has_embedded_default_shader");
+    }
+
+    // 3. Optional embedded extra_fragment_states.txt (explicit env var, or sibling of
+    //    STARBOARD_GAME_CONFIG in the title kit directory when env var is unset).
+    let chosen_extra_states = match env::var_os("STARBOARD_EXTRA_FRAGMENT_STATES") {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => explicit_cfg.as_ref().and_then(|cfg_path| {
+            let parent = cfg_path.parent()?;
+            let sibling = parent.join("extra_fragment_states.txt");
+            if sibling.is_file() {
+                Some(sibling)
+            } else {
+                if parent.is_dir() {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+                None
+            }
+        }),
+    };
+    if let Some(extra_path) = chosen_extra_states {
+        println!("cargo:rerun-if-changed={}", extra_path.display());
+        let data = fs::read(&extra_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read extra_fragment_states.txt {}: {e}",
+                extra_path.display()
+            )
+        });
+        if !data.is_empty() {
+            fs::write(out_dir.join("embedded_extra_fragment_states.txt"), data)
+                .expect("write OUT_DIR/embedded_extra_fragment_states.txt");
+            println!("cargo:rustc-cfg=has_embedded_extra_fragment_states");
+        }
     }
 }
 

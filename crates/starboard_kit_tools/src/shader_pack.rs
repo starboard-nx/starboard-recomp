@@ -24,6 +24,7 @@ pub const DKP1_MAGIC: u32 = 0x3150_4B44; // "DKP1"
 pub const DKP1_VERSION: u32 = 1;
 pub const DKSH_MAGIC: u32 = 0x4853_4B44; // "DKSH"
 pub const PER_WARP_SCRATCH_LIMIT: u32 = 16 * 1024;
+pub const EXTRA_FRAGMENT_STATES_FILE: &str = "extra_fragment_states.txt";
 
 #[derive(Debug, Clone)]
 pub struct ShaderJob {
@@ -39,6 +40,7 @@ pub struct ShaderJobBundle {
     pub uam_identity: String,
     pub romfs_size: u64,
     pub code_size: u64,
+    pub extra_states_fingerprint: u64,
     pub jobs: Vec<ShaderJob>,
 }
 
@@ -79,23 +81,93 @@ pub fn find_shader_pack_tool(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathB
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Auto-discover an optional non-empty `extra_fragment_states.txt` next to the
+/// setup executable, in `<exe_dir>/tools/`, in `<exe_dir>/kit/`, in `cwd`,
+/// in `<cwd>/tools/`, or in `<cwd>/kit/`.
+pub fn find_extra_fragment_states(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(6);
+    if let Some(d) = exe_dir {
+        candidates.push(d.join(EXTRA_FRAGMENT_STATES_FILE));
+        candidates.push(d.join("tools").join(EXTRA_FRAGMENT_STATES_FILE));
+        candidates.push(d.join("kit").join(EXTRA_FRAGMENT_STATES_FILE));
+    }
+    candidates.push(cwd.join(EXTRA_FRAGMENT_STATES_FILE));
+    candidates.push(cwd.join("tools").join(EXTRA_FRAGMENT_STATES_FILE));
+    candidates.push(cwd.join("kit").join(EXTRA_FRAGMENT_STATES_FILE));
+    candidates
+        .into_iter()
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+/// Exact Rust mirror of `Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprintFromBytes`.
+///
+/// Computes 64-bit FNV-1a over `content` followed by the 8 little-endian bytes of
+/// `content.len() as u64`. Returns `0` for empty input so absent or empty
+/// `extra_fragment_states.txt` files omit the optional `extra=` stamp field, and
+/// maps a colliding `0` digest to `1`.
+pub fn compute_extra_fragment_states_fingerprint_from_bytes(content: &[u8]) -> u64 {
+    if content.is_empty() {
+        return 0;
+    }
+    const FNV_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
+    const FNV_PRIME: u64 = 1_099_511_628_211;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &ch in content {
+        hash ^= u64::from(ch);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    let size = content.len() as u64;
+    for byte in size.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// Exact Rust mirror of `Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint`.
+///
+/// Returns `0` when `path` is empty, unreadable, or refers to a 0-byte file.
+pub fn compute_extra_fragment_states_fingerprint(path: &Path) -> u64 {
+    if path.as_os_str().is_empty() {
+        return 0;
+    }
+    match fs::read(path) {
+        Ok(bytes) => compute_extra_fragment_states_fingerprint_from_bytes(&bytes),
+        Err(_) => 0,
+    }
+}
+
 /// Exact Rust mirror of `Sm3dlNativeGame::BuildShaderPrecompileStamp`.
+///
+/// Omits the optional ` extra=<16-hex>` suffix when `extra_states_fingerprint == 0`
+/// so builds without `extra_fragment_states.txt` produce byte-identical stamps.
 pub fn build_precompile_stamp(
     uam_identity: &str,
     fast_math: bool,
     romfs_size: u64,
     code_size: u64,
     recipe_version: u32,
+    extra_states_fingerprint: u64,
 ) -> String {
     let uam = if uam_identity.is_empty() {
         "none"
     } else {
         uam_identity
     };
-    format!(
-        "recipe={recipe_version} uam={uam} fast={} romfs={romfs_size} code={code_size}\n",
-        if fast_math { 1 } else { 0 }
-    )
+    let fast = if fast_math { 1 } else { 0 };
+    if extra_states_fingerprint != 0 {
+        format!(
+            "recipe={recipe_version} uam={uam} fast={fast} romfs={romfs_size} code={code_size} extra={extra_states_fingerprint:016x}\n"
+        )
+    } else {
+        format!(
+            "recipe={recipe_version} uam={uam} fast={fast} romfs={romfs_size} code={code_size}\n"
+        )
+    }
 }
 
 /// Returns the pack and stamp filenames inside `shadercache/` for `fast_math`.
@@ -216,6 +288,7 @@ pub fn parse_job_bundle(bytes: &[u8]) -> Result<ShaderJobBundle, String> {
         uam_identity,
         romfs_size,
         code_size,
+        extra_states_fingerprint: 0,
         jobs,
     })
 }
@@ -276,6 +349,40 @@ pub fn query_tool_info(tool_path: &Path) -> Result<(String, u32), String> {
     }
 }
 
+fn run_extract_command(
+    tool_path: &Path,
+    romfs_path: &Path,
+    code_path: &Path,
+    fast_math: bool,
+    extra_fragment_states: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(tool_path);
+    cmd.arg("--extract")
+        .arg("--romfs")
+        .arg(romfs_path)
+        .arg("--code")
+        .arg(code_path)
+        .arg("--fast")
+        .arg(if fast_math { "1" } else { "0" });
+    if let Some(extra_path) = extra_fragment_states {
+        cmd.arg("--extra-fragment-states").arg(extra_path);
+    }
+    cmd.arg("--out")
+        .arg("-")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("spawn {} --extract: {e}", tool_path.display()))
+}
+
+fn stderr_rejects_extra_fragment_states_flag(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("--extra-fragment-states")
+        && (lower.contains("unknown argument")
+            || lower.contains("unknown option")
+            || lower.contains("unrecognized"))
+}
+
 /// Runs `starboard-shader-pack --extract` and parses its binary `SPJB` output.
 pub fn extract_shader_jobs(
     tool_path: &Path,
@@ -283,22 +390,48 @@ pub fn extract_shader_jobs(
     code_path: &Path,
     fast_math: bool,
 ) -> Result<ShaderJobBundle, String> {
-    let output = Command::new(tool_path)
-        .arg("--extract")
-        .arg("--romfs")
-        .arg(romfs_path)
-        .arg("--code")
-        .arg(code_path)
-        .arg("--fast")
-        .arg(if fast_math { "1" } else { "0" })
-        .arg("--out")
-        .arg("-")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("spawn {} --extract: {e}", tool_path.display()))?;
+    extract_shader_jobs_with_extra(tool_path, romfs_path, code_path, fast_math, None)
+}
+
+/// Runs `starboard-shader-pack --extract` with an optional `extra_fragment_states.txt`
+/// file and parses its binary `SPJB` output.
+///
+/// When `extra_fragment_states` is absent or empty, omits `--extra-fragment-states`
+/// and produces `extra_states_fingerprint == 0`. If a legacy `starboard-shader-pack`
+/// binary rejects `--extra-fragment-states`, falls back cleanly without it and leaves
+/// `extra_states_fingerprint == 0` so the console stamp stays accurate.
+pub fn extract_shader_jobs_with_extra(
+    tool_path: &Path,
+    romfs_path: &Path,
+    code_path: &Path,
+    fast_math: bool,
+    extra_fragment_states: Option<&Path>,
+) -> Result<ShaderJobBundle, String> {
+    let extra_fp = extra_fragment_states
+        .map(compute_extra_fragment_states_fingerprint)
+        .unwrap_or(0);
+    let active_extra = if extra_fp != 0 {
+        extra_fragment_states
+    } else {
+        None
+    };
+
+    let output = run_extract_command(tool_path, romfs_path, code_path, fast_math, active_extra)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if active_extra.is_some() && stderr_rejects_extra_fragment_states_flag(&stderr) {
+            let fallback = run_extract_command(tool_path, romfs_path, code_path, fast_math, None)?;
+            if !fallback.status.success() {
+                let fb_stderr = String::from_utf8_lossy(&fallback.stderr);
+                return Err(format!(
+                    "{} --extract failed ({}): {}",
+                    tool_path.display(),
+                    fallback.status,
+                    fb_stderr.trim()
+                ));
+            }
+            return parse_job_bundle(&fallback.stdout);
+        }
         return Err(format!(
             "{} --extract failed ({}): {}",
             tool_path.display(),
@@ -306,7 +439,9 @@ pub fn extract_shader_jobs(
             stderr.trim()
         ));
     }
-    parse_job_bundle(&output.stdout)
+    let mut bundle = parse_job_bundle(&output.stdout)?;
+    bundle.extra_states_fingerprint = extra_fp;
+    Ok(bundle)
 }
 
 /// Atomically writes a `DKP1` v1 shader pack matching `WriteDeko3dShaderPack` byte-for-byte.
@@ -487,6 +622,7 @@ where
         bundle.romfs_size,
         bundle.code_size,
         bundle.recipe_version,
+        bundle.extra_states_fingerprint,
     );
     if let Some((pack_path, stamp_path, count, bytes)) =
         existing_pack_entry_count(shadercache_dir, bundle.fast_math, &expected_stamp)
@@ -691,15 +827,112 @@ mod tests {
     }
 
     #[test]
+    fn extra_fragment_states_fingerprint_matches_cpp_fnv1a64_vectors() {
+        assert_eq!(compute_extra_fragment_states_fingerprint_from_bytes(b""), 0);
+        assert_eq!(
+            compute_extra_fragment_states_fingerprint_from_bytes(b"a"),
+            0xdedf_9f98_2e43_402d
+        );
+        assert_eq!(
+            compute_extra_fragment_states_fingerprint_from_bytes(b"hello\n"),
+            0x7e67_7548_fac3_9155
+        );
+        assert_eq!(
+            compute_extra_fragment_states_fingerprint_from_bytes(
+                b"080=1 0e0=5 explicit_depth=1\n"
+            ),
+            0x1381_e438_5a22_822d
+        );
+        assert_eq!(
+            compute_extra_fragment_states_fingerprint_from_bytes(
+                b"080=3 0e0=5 explicit_depth=1\n"
+            ),
+            0xdfce_e2b0_77f2_3593
+        );
+        assert_eq!(
+            compute_extra_fragment_states_fingerprint_from_bytes(&[0x00, 0xFF, 0x80, 0x7F]),
+            0x17e8_005e_6cff_a909
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "starboard_extra_fp_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.txt");
+        let empty = dir.join("empty.txt");
+        let populated = dir.join("extra_fragment_states.txt");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&populated, b"080=1 0e0=5 explicit_depth=1\n").unwrap();
+
+        assert_eq!(compute_extra_fragment_states_fingerprint(Path::new("")), 0);
+        assert_eq!(compute_extra_fragment_states_fingerprint(&missing), 0);
+        assert_eq!(compute_extra_fragment_states_fingerprint(&empty), 0);
+        assert_eq!(
+            compute_extra_fragment_states_fingerprint(&populated),
+            0x1381_e438_5a22_822d
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stamp_format_matches_cpp_runtime() {
         assert_eq!(
-            build_precompile_stamp("e876af5a8ae43fb2", true, 300_000_000, 3_200_000, 2),
+            build_precompile_stamp("e876af5a8ae43fb2", true, 300_000_000, 3_200_000, 2, 0),
             "recipe=2 uam=e876af5a8ae43fb2 fast=1 romfs=300000000 code=3200000\n"
         );
         assert_eq!(
-            build_precompile_stamp("", false, 0, 100, 1),
+            build_precompile_stamp("", false, 0, 100, 1, 0),
             "recipe=1 uam=none fast=0 romfs=0 code=100\n"
         );
+        // Zero-padded 16-digit lowercase hex when non-zero (matching C++ " extra=%016llx").
+        assert_eq!(
+            build_precompile_stamp("abc123", true, 300, 100, 13, 1),
+            "recipe=13 uam=abc123 fast=1 romfs=300 code=100 extra=0000000000000001\n"
+        );
+        assert_eq!(
+            build_precompile_stamp(
+                "e876af5a8ae43fb2",
+                true,
+                300_000_000,
+                3_200_000,
+                13,
+                0x1381_e438_5a22_822d
+            ),
+            "recipe=13 uam=e876af5a8ae43fb2 fast=1 romfs=300000000 code=3200000 extra=1381e4385a22822d\n"
+        );
+    }
+
+    #[test]
+    fn find_extra_fragment_states_respects_precedence_and_skips_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "starboard_find_extra_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let exe = root.join("exe");
+        let cwd = root.join("cwd");
+        fs::create_dir_all(exe.join("tools")).unwrap();
+        fs::create_dir_all(cwd.join("kit")).unwrap();
+
+        assert_eq!(find_extra_fragment_states(Some(&exe), &cwd), None);
+
+        // Empty 0-byte file must be skipped.
+        fs::write(exe.join(EXTRA_FRAGMENT_STATES_FILE), b"").unwrap();
+        assert_eq!(find_extra_fragment_states(Some(&exe), &cwd), None);
+
+        // Non-empty cwd/kit/extra_fragment_states.txt is discovered.
+        let cwd_kit = cwd.join("kit").join(EXTRA_FRAGMENT_STATES_FILE);
+        fs::write(&cwd_kit, b"080=1\n").unwrap();
+        assert_eq!(find_extra_fragment_states(Some(&exe), &cwd), Some(cwd_kit));
+
+        // exe/tools/extra_fragment_states.txt takes priority over cwd/kit/.
+        let exe_tools = exe.join("tools").join(EXTRA_FRAGMENT_STATES_FILE);
+        fs::write(&exe_tools, b"080=2\n").unwrap();
+        assert_eq!(find_extra_fragment_states(Some(&exe), &cwd), Some(exe_tools));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -740,7 +973,7 @@ mod tests {
         assert_eq!(k1, 0x9000);
         assert_eq!(&raw[off0..off0 + sz0], ok_v.as_slice());
 
-        let stamp = build_precompile_stamp("e876af5a8ae43fb2", true, 123, 456, 2);
+        let stamp = build_precompile_stamp("e876af5a8ae43fb2", true, 123, 456, 2, 0);
         fs::write(&stamp_path, stamp.as_bytes()).unwrap();
         let reuse = existing_pack_entry_count(&dir, true, &stamp).unwrap();
         assert_eq!(reuse.2, 2);
@@ -775,6 +1008,7 @@ mod tests {
         assert_eq!(bundle.uam_identity, "e876af5a8ae43fb2");
         assert_eq!(bundle.romfs_size, 123456);
         assert_eq!(bundle.code_size, 7890);
+        assert_eq!(bundle.extra_states_fingerprint, 0);
         assert_eq!(bundle.jobs.len(), 2);
         assert_eq!(bundle.jobs[0].stage, 0);
         assert_eq!(bundle.jobs[0].key, 0x1111);
@@ -801,5 +1035,114 @@ mod tests {
         assert_eq!(woke.load(Ordering::SeqCst), 4);
         // Waiting after release returns immediately.
         gate.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_shader_jobs_passes_extra_states_and_falls_back_for_legacy_tool() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starboard_extract_extra_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut spjb = Vec::new();
+        spjb.extend_from_slice(&SPJB_MAGIC.to_le_bytes());
+        spjb.extend_from_slice(&SPJB_VERSION.to_le_bytes());
+        spjb.extend_from_slice(&13u32.to_le_bytes());
+        spjb.push(1);
+        let id = b"testuam123456789";
+        spjb.push(id.len() as u8);
+        spjb.extend_from_slice(id);
+        spjb.extend_from_slice(&4096u64.to_le_bytes());
+        spjb.extend_from_slice(&1024u64.to_le_bytes());
+        spjb.extend_from_slice(&1u32.to_le_bytes());
+        spjb.push(1);
+        spjb.extend_from_slice(&0x5555u64.to_le_bytes());
+        let glsl = b"void main(){}";
+        spjb.extend_from_slice(&(glsl.len() as u32).to_le_bytes());
+        spjb.extend_from_slice(glsl);
+
+        let spjb_path = dir.join("bundle.spjb");
+        let args_log = dir.join("args.log");
+        let romfs_path = dir.join("romfs.bin");
+        let code_path = dir.join("code.bin");
+        let extra_path = dir.join(EXTRA_FRAGMENT_STATES_FILE);
+        let empty_extra_path = dir.join("empty_extra.txt");
+        fs::write(&spjb_path, &spjb).unwrap();
+        fs::write(&romfs_path, b"R").unwrap();
+        fs::write(&code_path, b"C").unwrap();
+        fs::write(&extra_path, b"080=1 0e0=5 explicit_depth=1\n").unwrap();
+        fs::write(&empty_extra_path, b"").unwrap();
+
+        // Modern tool mock accepting --extra-fragment-states.
+        let modern_tool = dir.join("mock-modern-shader-pack.sh");
+        fs::write(
+            &modern_tool,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat \"{}\"\n",
+                args_log.display(),
+                spjb_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&modern_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Non-empty extra_fragment_states.txt -> passes flag and records fingerprint.
+        let b_extra = extract_shader_jobs_with_extra(
+            &modern_tool,
+            &romfs_path,
+            &code_path,
+            true,
+            Some(&extra_path),
+        )
+        .unwrap();
+        assert_eq!(b_extra.extra_states_fingerprint, 0x1381_e438_5a22_822d);
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains("--extra-fragment-states"), "{logged}");
+        assert!(logged.contains(&extra_path.display().to_string()), "{logged}");
+
+        // 2. Empty extra_fragment_states.txt -> omits flag and sets fingerprint=0.
+        let b_empty = extract_shader_jobs_with_extra(
+            &modern_tool,
+            &romfs_path,
+            &code_path,
+            true,
+            Some(&empty_extra_path),
+        )
+        .unwrap();
+        assert_eq!(b_empty.extra_states_fingerprint, 0);
+        let logged_empty = fs::read_to_string(&args_log).unwrap();
+        assert!(!logged_empty.contains("--extra-fragment-states"), "{logged_empty}");
+
+        // 3. Legacy tool mock rejecting --extra-fragment-states -> falls back cleanly with fp=0.
+        let legacy_tool = dir.join("mock-legacy-shader-pack.sh");
+        fs::write(
+            &legacy_tool,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--extra-fragment-states\" ]; then\n    echo 'unknown argument: --extra-fragment-states' >&2\n    exit 2\n  fi\ndone\nprintf '%s\\n' \"$@\" > \"{}\"\ncat \"{}\"\n",
+                args_log.display(),
+                spjb_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&legacy_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let b_legacy = extract_shader_jobs_with_extra(
+            &legacy_tool,
+            &romfs_path,
+            &code_path,
+            true,
+            Some(&extra_path),
+        )
+        .unwrap();
+        assert_eq!(b_legacy.extra_states_fingerprint, 0);
+        let logged_legacy = fs::read_to_string(&args_log).unwrap();
+        assert!(!logged_legacy.contains("--extra-fragment-states"), "{logged_legacy}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

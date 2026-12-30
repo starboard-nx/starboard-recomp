@@ -44,8 +44,10 @@ use crate::ips::{
 };
 use crate::manifest::{build_process_manifest, build_process_manifest_with_source_paths};
 use crate::shader_pack::{
-    build_precompile_stamp, compile_shader_bundle_coordinated, existing_pack_entry_count,
-    extract_shader_jobs, query_tool_info, ShaderPackResult, WorkerReleaseGate,
+    build_precompile_stamp, compile_shader_bundle_coordinated,
+    compute_extra_fragment_states_fingerprint_from_bytes, existing_pack_entry_count,
+    extract_shader_jobs_with_extra, query_tool_info, ShaderPackResult, WorkerReleaseGate,
+    EXTRA_FRAGMENT_STATES_FILE,
 };
 use crate::ui::Theme;
 use crate::zip_store::build_store_zip;
@@ -59,6 +61,22 @@ const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/default.shader.glsl"));
 #[cfg(not(has_embedded_default_shader))]
 const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] = b"";
+
+#[cfg(has_embedded_extra_fragment_states)]
+fn embedded_extra_fragment_states() -> Option<&'static [u8]> {
+    let bytes: &'static [u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/embedded_extra_fragment_states.txt"));
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+#[cfg(not(has_embedded_extra_fragment_states))]
+fn embedded_extra_fragment_states() -> Option<&'static [u8]> {
+    None
+}
 
 /// Subdirectory inside `game/` where side-by-side patched payloads are staged.
 pub const CODE_PATCH_SUBDIR: &str = "patches/code_patch";
@@ -86,6 +104,7 @@ pub struct SwitchSetupOptions {
     pub sample_profile: bool,
     pub version_override: Option<String>,
     pub shader_pack_tool: Option<PathBuf>,
+    pub extra_fragment_states_path: Option<PathBuf>,
     pub skip_shaders: bool,
 }
 
@@ -161,6 +180,100 @@ pub fn resolve_game_config(path: Option<&Path>) -> Result<StarboardGameConfig, S
         }
         Err("no embedded game config and no starboard-game.json found; pass --game-config <path>".into())
     }
+}
+
+/// Resolve optional `extra_fragment_states.txt` bytes for Switch shader
+/// precompilation and `shadercache/extra_fragment_states.txt` staging.
+///
+/// Resolution order:
+/// 1. Explicit `opts.extra_fragment_states_path` (errors if unreadable; empty -> `None`).
+/// 2. Sibling `extra_fragment_states.txt` next to `opts.game_config_path` (empty -> `None`).
+/// 3. Sibling `extra_fragment_states.txt` next to `opts.supported_path` (empty -> `None`).
+/// 4. When `opts.game_config_path` is `None`: compile-time embedded
+///    `extra_fragment_states.txt` (if non-empty), or sibling of an auto-discovered
+///    `starboard-game.json` when no config is embedded.
+pub fn resolve_extra_fragment_states_bytes(
+    opts: &SwitchSetupOptions,
+) -> Result<Option<Vec<u8>>, String> {
+    let read_non_empty = |path: &Path| -> Result<Option<Vec<u8>>, String> {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("read extra fragment states {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(bytes))
+        }
+    };
+
+    if let Some(ref explicit) = opts.extra_fragment_states_path {
+        return read_non_empty(explicit);
+    }
+
+    if let Some(ref cfg_path) = opts.game_config_path {
+        if let Some(parent) = cfg_path.parent() {
+            let sibling = parent.join(EXTRA_FRAGMENT_STATES_FILE);
+            if sibling.is_file() {
+                return read_non_empty(&sibling);
+            }
+        }
+    }
+
+    if let Some(ref sup_path) = opts.supported_path {
+        if let Some(parent) = sup_path.parent() {
+            let sibling = parent.join(EXTRA_FRAGMENT_STATES_FILE);
+            if sibling.is_file() {
+                return read_non_empty(&sibling);
+            }
+        }
+    }
+
+    if opts.game_config_path.is_none() {
+        if let Some(embedded) = embedded_extra_fragment_states() {
+            return Ok(Some(embedded.to_vec()));
+        }
+        #[cfg(not(has_embedded_game_config))]
+        {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            if let Some(found_cfg) = find_default_game_config(exe_dir.as_deref(), &cwd) {
+                if let Some(parent) = found_cfg.parent() {
+                    let sibling = parent.join(EXTRA_FRAGMENT_STATES_FILE);
+                    if sibling.is_file() {
+                        return read_non_empty(&sibling);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Stages `extra_fragment_states.txt` into `<shadercache_dir>/extra_fragment_states.txt`
+/// when `bytes` is `Some` and non-empty, returning `(staged_path, fingerprint)`.
+/// Writes raw bytes (never copying macOS extended attributes) and skips rewriting when
+/// the destination already holds identical bytes.
+fn stage_extra_fragment_states(
+    shadercache_dir: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<Option<(PathBuf, u64)>, String> {
+    let Some(raw) = bytes.filter(|b| !b.is_empty()) else {
+        return Ok(None);
+    };
+    let fp = compute_extra_fragment_states_fingerprint_from_bytes(raw);
+    if fp == 0 {
+        return Ok(None);
+    }
+    fs::create_dir_all(shadercache_dir)
+        .map_err(|e| format!("create {}: {e}", shadercache_dir.display()))?;
+    let dst = shadercache_dir.join(EXTRA_FRAGMENT_STATES_FILE);
+    let already_matches = fs::read(&dst).is_ok_and(|existing| existing.as_slice() == raw);
+    if !already_matches {
+        fs::write(&dst, raw).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    }
+    Ok(Some((dst, fp)))
 }
 
 /// Copies only a file's bytes. `fs::copy` on macOS also copies extended
@@ -1251,6 +1364,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let t0 = Instant::now();
     let theme = Theme::for_stdout();
     let game_cfg = resolve_game_config(opts.game_config_path.as_deref())?;
+    let extra_fragment_states_bytes = resolve_extra_fragment_states_bytes(opts)?;
 
     let sm3dl_dir = join_sd_dir(&opts.out_sd_root, &game_cfg.sd_dir);
 
@@ -1476,6 +1590,14 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             };
             let _ = io_sec;
 
+            // Stage optional kit `extra_fragment_states.txt` into `shadercache/`
+            // even when PC shader precompilation is skipped so on-console precompile
+            // picks it up directly. When absent or empty, touch nothing.
+            let staged_extra = stage_extra_fragment_states(
+                &shadercache_dir,
+                extra_fragment_states_bytes.as_deref(),
+            )?;
+
             // Immediately start shader extraction & multi-core compilation concurrently with AOT
             // so idle cores during CFG discovery, fixpoint analysis, and linking are saturated.
             let Some(tool) = active_shader_tool else {
@@ -1487,12 +1609,17 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                 Ok(v) => v,
                 Err(e) => return Ok(ShaderOutcome::Warn(e, t_sh.elapsed().as_secs_f64())),
             };
+            let (staged_extra_path, extra_fp) = match staged_extra {
+                Some((path, fp)) => (Some(path), fp),
+                None => (None, 0),
+            };
             let expected_stamp = build_precompile_stamp(
                 &uam_id,
                 fast_shaders,
                 romfs_size,
                 code_size,
                 recipe_ver,
+                extra_fp,
             );
             if let Some((pack_path, stamp_path, count, bytes)) =
                 existing_pack_entry_count(&shadercache_dir, fast_shaders, &expected_stamp)
@@ -1508,7 +1635,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     elapsed_secs: 0.0,
                 }));
             }
-            let bundle = match extract_shader_jobs(tool, &romfs_path, &code_path, fast_shaders) {
+            let bundle = match extract_shader_jobs_with_extra(
+                tool,
+                &romfs_path,
+                &code_path,
+                fast_shaders,
+                staged_extra_path.as_deref(),
+            ) {
                 Ok(b) => b,
                 Err(e) => return Ok(ShaderOutcome::Warn(e, t_sh.elapsed().as_secs_f64())),
             };
@@ -2350,6 +2483,103 @@ mod tests {
         );
         // An extracted dump folder itself must NOT be misclassified as an existing Switch install.
         assert_eq!(resolve_existing_switch_install_target(&game_dir, &cfg), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_extra_fragment_states_checks_explicit_kit_and_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "sm3dl-setup-extra-states-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let kit_a = root.join("kit_a");
+        let kit_b = root.join("kit_b");
+        fs::create_dir_all(&kit_a).unwrap();
+        fs::create_dir_all(&kit_b).unwrap();
+
+        let cfg_a = kit_a.join("starboard-game.json");
+        let sup_b = kit_b.join("supported.json");
+        fs::write(&cfg_a, b"{}").unwrap();
+        fs::write(&sup_b, b"{}").unwrap();
+
+        let base_opts = |cfg: Option<PathBuf>, sup: Option<PathBuf>, explicit: Option<PathBuf>| {
+            SwitchSetupOptions {
+                dump_path: root.join("dump.cxi"),
+                nro_path: None,
+                out_sd_root: root.join("sd"),
+                game_config_path: cfg,
+                supported_path: sup,
+                ips_patch_path: None,
+                extra_patch_search_dirs: Vec::new(),
+                dual_payload: true,
+                allow_any: false,
+                jobs: 1,
+                sample_profile: false,
+                version_override: None,
+                shader_pack_tool: None,
+                extra_fragment_states_path: explicit,
+                skip_shaders: true,
+            }
+        };
+
+        // Absent in kit_a -> None.
+        assert_eq!(
+            resolve_extra_fragment_states_bytes(&base_opts(Some(cfg_a.clone()), None, None))
+                .unwrap(),
+            None
+        );
+
+        // Empty 0-byte file in kit_a -> None.
+        let extra_a = kit_a.join(EXTRA_FRAGMENT_STATES_FILE);
+        fs::write(&extra_a, b"").unwrap();
+        assert_eq!(
+            resolve_extra_fragment_states_bytes(&base_opts(Some(cfg_a.clone()), None, None))
+                .unwrap(),
+            None
+        );
+
+        // Non-empty sibling of game_config_path -> resolved.
+        fs::write(&extra_a, b"080=1 0e0=5 explicit_depth=1\n").unwrap();
+        assert_eq!(
+            resolve_extra_fragment_states_bytes(&base_opts(Some(cfg_a.clone()), None, None))
+                .unwrap(),
+            Some(b"080=1 0e0=5 explicit_depth=1\n".to_vec())
+        );
+
+        // Sibling of supported_path resolves when game_config dir has none.
+        let extra_b = kit_b.join(EXTRA_FRAGMENT_STATES_FILE);
+        fs::write(&extra_b, b"080=3 0e0=5 explicit_depth=1\n").unwrap();
+        fs::remove_file(&extra_a).unwrap();
+        assert_eq!(
+            resolve_extra_fragment_states_bytes(&base_opts(
+                Some(cfg_a.clone()),
+                Some(sup_b.clone()),
+                None
+            ))
+            .unwrap(),
+            Some(b"080=3 0e0=5 explicit_depth=1\n".to_vec())
+        );
+
+        // Explicit path wins over sibling and errors when missing.
+        let explicit_ok = root.join("custom_states.txt");
+        fs::write(&explicit_ok, b"custom\n").unwrap();
+        assert_eq!(
+            resolve_extra_fragment_states_bytes(&base_opts(
+                Some(cfg_a.clone()),
+                Some(sup_b.clone()),
+                Some(explicit_ok)
+            ))
+            .unwrap(),
+            Some(b"custom\n".to_vec())
+        );
+        assert!(resolve_extra_fragment_states_bytes(&base_opts(
+            Some(cfg_a),
+            None,
+            Some(root.join("no_such_file.txt"))
+        ))
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
