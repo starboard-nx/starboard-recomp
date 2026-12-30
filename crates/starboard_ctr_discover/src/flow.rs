@@ -1122,7 +1122,7 @@ impl EmbeddedPrecomp {
                 {
                     const_pc_candidates.push(slot);
                 }
-                if (raw & 0x0FFF_FFF0) == 0x008F_F100 && (raw & 0xF) != 15 {
+                if add_pc_lsl_info(raw).is_some() {
                     add_pc_candidates.push(slot);
                 }
                 if item.rd == 15
@@ -1510,8 +1510,94 @@ pub fn base_relative_switch_tables_indexed(
     result
 }
 
+/// Matches `ADD{cond} pc, pc, Rm, LSL #shift` (`cond != 0xF`, `Rm != 15`,
+/// `shift` in `2..=4`), returning `(Rm, shift)`.
+#[inline]
+fn add_pc_lsl_info(raw: u32) -> Option<(u8, u32)> {
+    if (raw >> 28) == 0xF || (raw & 0x0FFF_F070) != 0x008F_F000 {
+        return None;
+    }
+    let rm = (raw & 0xF) as u8;
+    let shift = (raw >> 7) & 0x1F;
+    if rm == 15 || !(2..=4).contains(&shift) {
+        return None;
+    }
+    Some((rm, shift))
+}
+
+/// If `cand` multiplies `idx_reg` in place by a small constant factor via
+/// `add{al|branch_cond} r, r, r, lsl #s` (`s` in `0..=3`) or
+/// `mov{al|branch_cond} r, r, lsl #s` (`s` in `1..=3`) with `S = 0`, returns
+/// `Some(factor)`.
+fn index_scale_factor(cand: DecodedArm, idx_reg: u8, branch_cond: u32) -> Option<u32> {
+    if cand.setflags || (u32::from(cand.cond) != 0xE && u32::from(cand.cond) != branch_cond) {
+        return None;
+    }
+    let raw = cand.raw;
+    // Register-shifted immediate (`I=0`, bit 4 == 0, shift_type == LSL (00), S=0).
+    if (raw & 0x0E10_0070) != 0x0000_0000 {
+        return None;
+    }
+    let op = (raw >> 21) & 0xF;
+    let rn = ((raw >> 16) & 0xF) as u8;
+    let rd = ((raw >> 12) & 0xF) as u8;
+    let rm = (raw & 0xF) as u8;
+    let shift = (raw >> 7) & 0x1F;
+    if rd != idx_reg || rm != idx_reg || shift > 3 {
+        return None;
+    }
+    if op == 0x4 && rn == idx_reg {
+        Some(1 + (1u32 << shift))
+    } else if op == 0xD && rn == 0 && shift >= 1 {
+        Some(1u32 << shift)
+    } else {
+        None
+    }
+}
+
 /// Unconditional `ADD pc, pc, Rm, LSL #2` followed by `NOP` and a contiguous run of
 /// unconditional `B` trampolines (e.g. ARMCC soft-float helper jump tables like `__fpl_fcheck_NaN2`).
+fn uncond_b_trampoline_add_pc_table(img: &CodeImage, pc: u32) -> Option<Vec<u32>> {
+    let nop_w = img.word_at_pc(pc.wrapping_add(4))?;
+    if nop_w != 0xE1A0_0000 && nop_w != 0xE320_F000 {
+        return None;
+    }
+    let base = pc.wrapping_add(8);
+    let mut cases = Vec::new();
+    let mut last_target: Option<u32> = None;
+    for k in 0..256u32 {
+        let cpc = base.wrapping_add(k * 4);
+        let Some(cs) = img.pc_to_slot(cpc) else { break };
+        let cw = img.words[cs];
+        if (cw & 0xFF00_0000) != 0xEA00_0000 {
+            break;
+        }
+        cases.push(cpc);
+        last_target = img.decoded[cs].branch_target(cpc);
+    }
+    if cases.len() < 2 {
+        return None;
+    }
+    // If the final `B` in the table targets the immediately following word (`base + cases.len()*4`),
+    // include that word as the final fallthrough arm (ARMCC omits a redundant `B +0` at the end).
+    let next_pc = base.wrapping_add((cases.len() as u32) * 4);
+    if last_target == Some(next_pc) {
+        if let Some(ns) = img.pc_to_slot(next_pc) {
+            let nd = img.decoded[ns];
+            if (nd.raw >> 28) == 0xE && !matches!(nd.kind, InsnKind::Unknown | InsnKind::Svc) {
+                cases.push(next_pc);
+            }
+        }
+    }
+    Some(cases)
+}
+
+/// Computed-PC `ADD{cond} pc, pc, Rm, LSL #shift` jump tables:
+/// - Unconditional `ADD pc, pc, Rm, LSL #2; NOP` + contiguous `B` trampolines.
+/// - Bounded `CMP Rm, #N; [scale Rm]; ADD{LO|LS} pc, pc, Rm, LSL #shift`.
+/// - GCC `libgcc`-style unrolled computed-PC jump:
+///   `RSBS Rm, Rn, #N; [ADD{NE} Rm, Rm, Rm, LSL #s]; ADD{NE} pc, pc, Rm, LSL #shift; NOP`
+///   (e.g. `__aeabi_uidiv`, `__aeabi_idiv`, `__aeabi_uremod`).
 pub fn add_pc_branch_tables(img: &CodeImage, reachable: &[bool]) -> BTreeMap<u32, Vec<u32>> {
     let all_slots: Vec<usize> = (0..img.num_slots).collect();
     add_pc_branch_tables_indexed(img, reachable, &all_slots)
@@ -1528,70 +1614,55 @@ pub fn add_pc_branch_tables_indexed(
             continue;
         }
         let raw = img.decoded[slot].raw;
-        if (raw & 0x0FFF_FFF0) != 0x008F_F100 || (raw & 0xF) == 15 {
+        let Some((_, shift)) = add_pc_lsl_info(raw) else {
             continue;
-        }
+        };
         let pc = img.slot_to_pc(slot);
-        if (raw >> 28) != 0xE {
-            if let Some(cases) = bounded_add_pc_table(img, pc, raw) {
+        let cond = raw >> 28;
+        if cond != 0xE {
+            if let Some(cases) = bounded_add_pc_table(img, pc, raw)
+                .or_else(|| rsbs_strided_add_pc_table(img, pc, raw))
+            {
                 result.insert(pc, cases);
             }
             continue;
         }
-        let Some(nop_w) = img.word_at_pc(pc.wrapping_add(4)) else {
-            continue;
-        };
-        if nop_w != 0xE1A0_0000 && nop_w != 0xE320_F000 {
-            continue;
-        }
-        let base = pc.wrapping_add(8);
-        let mut cases = Vec::new();
-        let mut last_target: Option<u32> = None;
-        for k in 0..256u32 {
-            let cpc = base.wrapping_add(k * 4);
-            let Some(cs) = img.pc_to_slot(cpc) else { break };
-            let cw = img.words[cs];
-            if (cw & 0xFF00_0000) != 0xEA00_0000 {
-                break;
-            }
-            cases.push(cpc);
-            last_target = img.decoded[cs].branch_target(cpc);
-        }
-        if cases.len() < 2 {
-            continue;
-        }
-        // If the final `B` in the table targets the immediately following word (`base + cases.len()*4`),
-        // include that word as the final fallthrough arm (ARMCC omits a redundant `B +0` at the end).
-        let next_pc = base.wrapping_add((cases.len() as u32) * 4);
-        if last_target == Some(next_pc) {
-            if let Some(ns) = img.pc_to_slot(next_pc) {
-                let nd = img.decoded[ns];
-                if (nd.raw >> 28) == 0xE && !matches!(nd.kind, InsnKind::Unknown | InsnKind::Svc) {
-                    cases.push(next_pc);
-                }
+        if shift == 2 {
+            if let Some(cases) = uncond_b_trampoline_add_pc_table(img, pc) {
+                result.insert(pc, cases);
+                continue;
             }
         }
-        result.insert(pc, cases);
+        if let Some(cases) = rsbs_strided_add_pc_table(img, pc, raw) {
+            result.insert(pc, cases);
+        }
     }
     result
 }
 
-/// Bounded `cmp Rm, #N; addlo/addls pc, pc, Rm, lsl #2`: the word after the `add` is the
-/// default arm, and the N (lo) or N + 1 (ls) words from `pc + 8` are the arms, one
-/// instruction each: a `B` or a whole arm such as `pop {..., pc}` (e.g. arm 0 returns
-/// directly while subsequent arms branch).
+/// Bounded `cmp Rm, #N; [scale Rm]; addlo/addls pc, pc, Rm, lsl #shift`: the word after the
+/// `add` is the default arm, and the N (lo) or N + 1 (ls) strided slots from `pc + 8` are
+/// the arms (each a `B` or inline arm such as `pop {..., pc}`).
 fn bounded_add_pc_table(img: &CodeImage, pc: u32, raw: u32) -> Option<Vec<u32>> {
     let cond = raw >> 28;
     if cond != 0x3 && cond != 0x9 {
         return None;
     }
-    let idx_reg = (raw & 0xF) as u8;
+    let (idx_reg, shift) = add_pc_lsl_info(raw)?;
+    let mut scale: u32 = 1;
     let mut bound = None;
     for dist in 1..=64u32 {
         let cs = img.pc_to_slot(pc.wrapping_sub(dist * 4))?;
         let cand = img.decoded[cs];
         if matches!(cand.kind, InsnKind::Call) {
             break;
+        }
+        if let Some(factor) = index_scale_factor(cand, idx_reg, cond) {
+            scale = scale.checked_mul(factor)?;
+            if scale > 16 {
+                return None;
+            }
+            continue;
         }
         if cand.setflags {
             if matches!(cand.kind, InsnKind::DataProcessing)
@@ -1616,13 +1687,104 @@ fn bounded_add_pc_table(img: &CodeImage, pc: u32, raw: u32) -> Option<Vec<u32>> 
     if !(2..=256).contains(&count) {
         return None;
     }
+    let unit_words = 1u32 << (shift - 2);
+    let step_words = scale.checked_mul(unit_words)?;
+    if step_words == 0 || step_words > 16 {
+        return None;
+    }
+    let step_bytes = step_words.checked_mul(4)?;
     let base = pc.wrapping_add(8);
     let mut cases = Vec::with_capacity(count as usize);
     for k in 0..count {
-        let cpc = base.wrapping_add(k * 4);
+        let cpc = base.checked_add(k.checked_mul(step_bytes)?)?;
         let d = img.decoded[img.pc_to_slot(cpc)?];
         if (d.raw >> 28) != 0xE || matches!(d.kind, InsnKind::Unknown | InsnKind::Svc) {
             return None;
+        }
+        cases.push(cpc);
+    }
+    Some(cases)
+}
+
+/// GCC `libgcc`-style computed-PC unrolled jump (e.g. `__aeabi_uidiv`, `__aeabi_idiv`,
+/// `__aeabi_uremod`):
+/// `rsbs Rm, Rn, #N; [addne Rm, Rm, Rm, lsl #1]; [mov Rx, #0]; addne pc, pc, Rm, lsl #shift; nop`
+/// (or unconditional `rsb/rsbs ...; add pc, pc, Rm, lsl #shift; nop`).
+fn rsbs_strided_add_pc_table(img: &CodeImage, pc: u32, raw: u32) -> Option<Vec<u32>> {
+    let cond = raw >> 28;
+    if cond != 0x1 && cond != 0xE {
+        return None;
+    }
+    let (idx_reg, shift) = add_pc_lsl_info(raw)?;
+    let nop_w = img.word_at_pc(pc.wrapping_add(4))?;
+    if nop_w != 0xE1A0_0000 && nop_w != 0xE320_F000 {
+        return None;
+    }
+
+    let mut scale: u32 = 1;
+    let mut bound: Option<u32> = None;
+    for dist in 1..=16u32 {
+        let cs = img.pc_to_slot(pc.wrapping_sub(dist * 4))?;
+        let cand = img.decoded[cs];
+        if matches!(cand.kind, InsnKind::Call)
+            || (matches!(cand.kind, InsnKind::Branch | InsnKind::IndirectBranch)
+                && cand.is_always())
+            || cand.writes_pc()
+        {
+            break;
+        }
+        if let Some(factor) = index_scale_factor(cand, idx_reg, cond) {
+            scale = scale.checked_mul(factor)?;
+            if scale > 16 {
+                return None;
+            }
+            continue;
+        }
+        // Match unconditional `RSB{S} idx_reg, Rn, #imm` (`cond=AL`, `I=1`, `op=3`).
+        let craw = cand.raw;
+        if (craw & 0xFFE0_0000) == 0xE260_0000 && ((craw >> 12) & 0xF) as u8 == idx_reg {
+            let s_bit = (craw & (1 << 20)) != 0;
+            if cond == 0x1 && !s_bit {
+                break;
+            }
+            let rot = ((craw >> 8) & 0xF) * 2;
+            let imm = (craw & 0xFF).rotate_right(rot);
+            bound = Some(imm);
+            break;
+        }
+        if cand.setflags && cond == 0x1 {
+            break;
+        }
+        let writes_idx = match cand.linear_register_writes_mask() {
+            Some(mask) => (mask & (1u16 << idx_reg)) != 0,
+            None => true,
+        };
+        if writes_idx {
+            break;
+        }
+    }
+
+    let max_k = bound?;
+    if !(1..=63).contains(&max_k) {
+        return None;
+    }
+    let unit_words = 1u32 << (shift - 2);
+    let step_words = scale.checked_mul(unit_words)?;
+    if step_words == 0 || step_words > 16 {
+        return None;
+    }
+    let step_bytes = step_words.checked_mul(4)?;
+    let count = max_k.checked_add(1)?;
+    let base = pc.wrapping_add(8);
+    let mut cases = Vec::with_capacity(count as usize);
+    for k in 0..count {
+        let cpc = base.checked_add(k.checked_mul(step_bytes)?)?;
+        for w in 0..step_words {
+            let wpc = cpc.checked_add(w * 4)?;
+            let d = img.decoded[img.pc_to_slot(wpc)?];
+            if (d.raw >> 28) == 0xF || matches!(d.kind, InsnKind::Unknown | InsnKind::Svc) {
+                return None;
+            }
         }
         cases.push(cpc);
     }

@@ -1278,7 +1278,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.begin_cond(raw, false)
             };
-            if !indirect_call && self.try_emit_direct_add_pc_switch(raw, pc) {
+            if !indirect_call && self.try_emit_direct_add_pc_switch(block, raw, pc) {
                 self.end_cond(skip);
                 if cond != 0xE {
                     self.emit_goto_or_branch(pc.wrapping_add(4));
@@ -2207,30 +2207,66 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    /// AF2: Direct O(1) in-function jump table for `ADD{cond} pc, pc, Rm, lsl #2`
-    /// branch-table switches (avoids exiting to `sm3dl_afast_run_loop` and re-entering).
-    fn try_emit_direct_add_pc_switch(&mut self, raw: u32, pc: u32) -> bool {
-        if !self.small_function || self.ctx.cfg.block_entry_hooks || (raw & 0x0FFF_FFF0) != 0x008F_F100 {
+    /// AF2: Direct O(1) in-function jump table for `ADD{cond} pc, pc, Rm, lsl #{2,3,4}`
+    /// branch-table and strided unrolled switches (e.g. GCC `libgcc` `__aeabi_uidiv` /
+    /// `__aeabi_idiv` / `__aeabi_uremod`), avoiding exiting to `sm3dl_afast_run_loop`.
+    fn try_emit_direct_add_pc_switch(&mut self, block: &IrBlock, raw: u32, pc: u32) -> bool {
+        if !self.small_function || self.ctx.cfg.block_entry_hooks {
             return false;
         }
+        let Some(unit_bytes) = crate::emitter::add_pc_switch_unit_bytes(raw) else {
+            return false;
+        };
         let rm = (raw & 0xF) as u8;
-        if rm == 15 {
-            return false;
-        }
         let base_pc = pc.wrapping_add(8);
-        let mut entries: Vec<u32> = Vec::new();
-        for k in 0..512u32 {
-            let Some(target) = base_pc.checked_add(k * 4) else {
-                break;
-            };
-            if !self.block_pcs.contains(&target) {
-                break;
+
+        // Prefer discovered `SwitchCase` edges (which handle both contiguous 1-word tables
+        // and strided unrolled tables like 3-word/12-byte GCC libgcc division steps),
+        // falling back to a contiguous `block_pcs` scan when IR was built manually.
+        let mut entries: Vec<Option<u32>> = Vec::new();
+        let mut max_sw_idx: Option<u32> = None;
+        let mut sw_pairs: Vec<(u32, u32)> = Vec::new();
+        for e in &block.successors {
+            if e.kind != EdgeKind::SwitchCase {
+                continue;
             }
-            entries.push(target);
+            let Some(target) = e.target else {
+                continue;
+            };
+            if !self.block_pcs.contains(&target) || target < base_pc {
+                continue;
+            }
+            let delta = target - base_pc;
+            if (delta & (unit_bytes - 1)) != 0 {
+                continue;
+            }
+            let idx = delta / unit_bytes;
+            if idx < 512 {
+                sw_pairs.push((idx, target));
+                max_sw_idx = Some(max_sw_idx.map_or(idx, |m| m.max(idx)));
+            }
         }
-        if entries.len() < 2 {
+        if sw_pairs.len() >= 2 {
+            let len = (max_sw_idx.unwrap() + 1) as usize;
+            entries.resize(len, None);
+            for (idx, target) in sw_pairs {
+                entries[idx as usize] = Some(target);
+            }
+        } else {
+            for k in 0..512u32 {
+                let Some(target) = base_pc.checked_add(k * unit_bytes) else {
+                    break;
+                };
+                if !self.block_pcs.contains(&target) {
+                    break;
+                }
+                entries.push(Some(target));
+            }
+        }
+        if entries.iter().filter(|e| e.is_some()).count() < 2 {
             return false;
         }
+
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
@@ -2238,8 +2274,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.x3_gen_valid = false;
         }
         let mut rm_w = self.reg_or_load(9, rm, pc);
-        if rm_w == 12 {
-            self.hot().mov_w(9, 12);
+        if rm_w == 12 || rm_w == 13 {
+            self.hot().mov_w(9, rm_w);
             rm_w = 9;
         }
         let fallback_lbl = self.new_label();
@@ -2260,9 +2296,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         self.scratch.cold.align(4);
         self.scratch.cold.bind(jtab_lbl);
-        for &t in &entries {
-            let blbl = self.blk_label(t);
-            self.scratch.cold.word_label_diff(blbl, jtab_lbl);
+        for entry in &entries {
+            let dst_lbl = match entry {
+                Some(t) => self.blk_label(*t),
+                None => fallback_lbl,
+            };
+            self.scratch.cold.word_label_diff(dst_lbl, jtab_lbl);
         }
         true
     }

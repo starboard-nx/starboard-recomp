@@ -1218,4 +1218,117 @@ mod tests {
         assert!(cb.closed_static_cfg, "vtable callback must have closed static CFG (not poisoned by ascii_runs)");
         assert!(prog.blocks.iter().any(|b| b.pc == 0x0010_0024));
     }
+
+    /// GCC `libgcc` `__aeabi_uidiv` / `__aeabi_idiv` (`rsbs Rm, Rm, #31; addne Rm, Rm, Rm, lsl #1;
+    /// mov Rx, #0; addne pc, pc, Rm, lsl #2; nop`) and 2-insn `lsl #3` modulo unrolls must
+    /// recover all 32 step targets as closed `switch_case` block starts with zero `indirect_sites`.
+    #[test]
+    fn discovers_libgcc_strided_addne_pc_division_and_mod_tables() {
+        // 0x0010_0000: GCC libgcc __aeabi_uidiv body (32 stride-3 steps = 12 bytes/step)
+        let mut words: Vec<u32> = vec![
+            0xE16F_3F10, // 0x00: clz r3, r0
+            0xE16F_2F11, // 0x04: clz r2, r1
+            0xE042_3003, // 0x08: sub r3, r2, r3
+            0xE273_301F, // 0x0C: rsbs r3, r3, #31
+            0x1083_3083, // 0x10: addne r3, r3, r3, lsl #1
+            0xE3A0_2000, // 0x14: mov r2, #0
+        ];
+        let addne_uidiv_pc = 0x0010_0000u32 + (words.len() as u32) * 4; // 0x0010_0018
+        words.push(0x108F_F103); // 0x18: addne pc, pc, r3, lsl #2
+        words.push(0xE320_F000); // 0x1C: nop
+        let uidiv_base = addne_uidiv_pc + 8; // 0x0010_0020
+        for step in 0..32u32 {
+            let sh = 31 - step;
+            words.push(0xE150_0001 | (sh << 7)); // cmp r0, r1, lsl #sh
+            words.push(0xE0A2_2002); // adc r2, r2, r2
+            words.push(0x2040_0001 | (sh << 7)); // subhs r0, r0, r1, lsl #sh
+        }
+        words.push(0xE1A0_0002); // mov r0, r2
+        words.push(0xE12F_FF1E); // bx lr
+
+        // Second function: GCC libgcc 2-insn LSL #3 modulo unroll (8 bytes/step)
+        let mod_entry = 0x0010_0000u32 + (words.len() as u32) * 4;
+        words.push(0xE16F_3F10); // clz r3, r0
+        words.push(0xE16F_2F11); // clz r2, r1
+        words.push(0xE042_3003); // sub r3, r2, r3
+        words.push(0xE273_301F); // rsbs r3, r3, #31
+        let addne_mod_pc = 0x0010_0000u32 + (words.len() as u32) * 4;
+        words.push(0x108F_F183); // addne pc, pc, r3, lsl #3
+        words.push(0xE320_F000); // nop
+        let mod_base = addne_mod_pc + 8;
+        for step in 0..32u32 {
+            let sh = 31 - step;
+            words.push(0xE150_0001 | (sh << 7)); // cmp r0, r1, lsl #sh
+            words.push(0x2040_0001 | (sh << 7)); // subhs r0, r0, r1, lsl #sh
+        }
+        words.push(0xE12F_FF1E); // bx lr
+
+        let text_bytes = words.len() * 4;
+        let text_pages = text_bytes.div_ceil(0x1000);
+        let ro_addr = 0x0010_0000 + (text_pages as u32) * 0x1000;
+        let mut code = vec![0u8; (text_pages + 1) * 0x1000];
+        for (i, w) in words.iter().enumerate() {
+            code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Expose mod_entry via a .rodata function pointer so both functions are discovered.
+        let ro_off = (ro_addr - 0x0010_0000) as usize;
+        code[ro_off..ro_off + 4].copy_from_slice(&mod_entry.to_le_bytes());
+        let ex = make_exheader(0x0010_0000, text_bytes as u32, ro_addr, 4);
+
+        let (prog, _) = discover_program_with_options(&code, &ex, "ctr", DiscoverOptions::for_aot()).unwrap();
+
+        let fn_div = prog.functions.iter().find(|f| f.entry == 0x0010_0000).expect("uidiv function");
+        assert!(fn_div.closed_static_cfg, "uidiv must be closed_static_cfg");
+        assert!(
+            fn_div.indirect_sites.is_empty(),
+            "uidiv addne pc must resolve as switch_case, got {:?}",
+            fn_div.indirect_sites
+        );
+        let div_blk = prog
+            .blocks
+            .iter()
+            .find(|b| b.successors.iter().any(|e| e.site == addne_uidiv_pc))
+            .expect("uidiv addne block");
+        let div_sw: Vec<u32> = div_blk
+            .successors
+            .iter()
+            .filter(|e| e.kind == "switch_case")
+            .filter_map(|e| e.target)
+            .collect();
+        let want_div: Vec<u32> = (0..32u32).map(|k| uidiv_base + k * 12).collect();
+        assert_eq!(div_sw, want_div);
+        for &t in &want_div {
+            assert!(
+                prog.blocks.iter().any(|b| b.pc == t),
+                "uidiv step target 0x{t:08X} must be a discovered block start"
+            );
+        }
+
+        let fn_mod = prog.functions.iter().find(|f| f.entry == mod_entry).expect("mod function");
+        assert!(fn_mod.closed_static_cfg, "mod must be closed_static_cfg");
+        assert!(
+            fn_mod.indirect_sites.is_empty(),
+            "mod addne pc lsl #3 must resolve as switch_case, got {:?}",
+            fn_mod.indirect_sites
+        );
+        let mod_blk = prog
+            .blocks
+            .iter()
+            .find(|b| b.successors.iter().any(|e| e.site == addne_mod_pc))
+            .expect("mod addne block");
+        let mod_sw: Vec<u32> = mod_blk
+            .successors
+            .iter()
+            .filter(|e| e.kind == "switch_case")
+            .filter_map(|e| e.target)
+            .collect();
+        let want_mod: Vec<u32> = (0..32u32).map(|k| mod_base + k * 8).collect();
+        assert_eq!(mod_sw, want_mod);
+        for &t in &want_mod {
+            assert!(
+                prog.blocks.iter().any(|b| b.pc == t),
+                "mod step target 0x{t:08X} must be a discovered block start"
+            );
+        }
+    }
 }

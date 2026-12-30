@@ -4296,6 +4296,21 @@ pub enum LdrPcMode {
     IndirectTail { flags_tail_ok: bool },
 }
 
+/// If `raw` is `ADD{cond} pc, pc, Rm, LSL #shift` (`cond != 0xF`, `Rm != 15`,
+/// `shift` in `2..=4`), returns the per-index byte stride `1 << shift` (4, 8, or 16).
+#[inline]
+pub(crate) fn add_pc_switch_unit_bytes(raw: u32) -> Option<u32> {
+    if (raw >> 28) == 0xF || (raw & 0x0FFF_F070) != 0x008F_F000 {
+        return None;
+    }
+    let rm = raw & 0xF;
+    let shift = (raw >> 7) & 0x1F;
+    if rm == 15 || !(2..=4).contains(&shift) {
+        return None;
+    }
+    Some(1u32 << shift)
+}
+
 /// CZ-1: Classify a terminal `LDR pc, ...` block instruction (`op26 == 1`, not media, load, `rd == 15`).
 pub fn block_ldr_pc_mode(block: &IrBlock, raw: u32) -> LdrPcMode {
     let rn = ((raw >> 16) & 0xF) as u8;
@@ -4951,10 +4966,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         for (bi, blk) in blocks.iter().enumerate() {
             if let Some(last) = blk.insns.last() {
-                if (last.raw & 0x0FFF_FFF0) == 0x008F_F100 && (last.raw & 0xF) != 15 {
+                if let Some(unit_bytes) = add_pc_switch_unit_bytes(last.raw) {
                     let base_pc = last.pc.wrapping_add(8);
                     for k in 0..512u32 {
-                        let Some(target) = base_pc.checked_add(k * 4) else { break };
+                        let Some(target) = base_pc.checked_add(k * unit_bytes) else { break };
                         let Some(&t_idx) = block_order.get(&target) else { break };
                         rcache_disallowed[t_idx] = true;
                         non_entry_disallowed[t_idx] = true;
@@ -5748,10 +5763,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         for blk in blocks {
             if let Some(last) = blk.insns.last() {
                 let r = last.raw;
-                if (r >> 28) != 0xF && (r & 0x0FFF_FFF0) == 0x008F_F100 && (r & 0xF) != 15 {
+                if let Some(unit_bytes) = add_pc_switch_unit_bytes(r) {
                     let base_pc = last.pc.wrapping_add(8);
                     for k in 0..512u32 {
-                        let Some(target) = base_pc.checked_add(k * 4) else { break };
+                        let Some(target) = base_pc.checked_add(k * unit_bytes) else { break };
                         if !block_pcs.contains(&target) {
                             break;
                         }
@@ -6224,7 +6239,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         && (r & 0x0C10_0000) == 0x0410_0000
                         && ((r >> 12) & 0xF) == 15
                         && !is_ldr_pc_stack_pop(r))
-                        || ((r & 0x0FFF_FFF0) == 0x008F_F100 && (r & 0xF) != 15)
+                        || add_pc_switch_unit_bytes(r).is_some()
                 });
                 if blk.successors.is_empty() || ends_pc_switch {
                     rexits[bi] = ALL_GPR_VFP_REGS;

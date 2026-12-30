@@ -5737,3 +5737,254 @@ fn test_nested_wcache_outer_loop_with_inner_stream_write_loop() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
 }
+
+#[test]
+fn translated_libgcc_strided_add_pc_div_and_mod() {
+    use std::collections::HashSet;
+    use starboard_ctr_discover::{discover_program_with_options, DiscoverOptions};
+    use crate::ir::build_ir_from_program;
+
+    // Build real GCC libgcc ARMv6K __aeabi_uidiv (3-insn stride via addne pc, pc, r3, lsl #2),
+    // __aeabi_idiv (3-insn stride via addne pc, pc, r2, lsl #2), and 2-insn LSL #3 modulo,
+    // run them through full discovery -> IR -> A64 codegen, and execute natively.
+    let mut words: Vec<u32> = Vec::new();
+    // 1. __aeabi_uidiv at PROGRAM_BASE (exact GCC libgcc ARM_DIV_BODY sequence)
+    let uidiv_entry = PROGRAM_BASE;
+    words.push(0xE251_2001); // 0: subs r2, r1, #1
+    words.push(0x012F_FF1E); // 1: bxeq lr (r1 == 1)
+    let blo_div0_patch = words.len();
+    words.push(0);           // 2: blo div0 (r1 == 0)
+    words.push(0xE150_0001); // 3: cmp r0, r1
+    let bls_small_patch = words.len();
+    words.push(0);           // 4: bls small (r0 <= r1)
+    words.push(0xE111_0002); // 5: tst r1, r2
+    let beq_pow2_patch = words.len();
+    words.push(0);           // 6: beq pow2 (power-of-2 divisor)
+    let uidiv_body_entry = PROGRAM_BASE + (words.len() as u32) * 4;
+    words.push(0xE16F_3F10); // 7: clz r3, r0
+    words.push(0xE16F_2F11); // 8: clz r2, r1
+    words.push(0xE042_3003); // 9: sub r3, r2, r3
+    words.push(0xE273_301F); // 10: rsbs r3, r3, #31
+    words.push(0x1083_3083); // 11: addne r3, r3, r3, lsl #1
+    words.push(0xE3A0_2000); // 12: mov r2, #0
+    words.push(0x108F_F103); // 13: addne pc, pc, r3, lsl #2
+    words.push(0xE320_F000); // 14: nop
+    for step in 0..32u32 {
+        let sh = 31 - step;
+        words.push(0xE150_0001 | (sh << 7)); // cmp r0, r1, lsl #sh
+        words.push(0xE0A2_2002);             // adc r2, r2, r2
+        words.push(0x2040_0001 | (sh << 7)); // subhs r0, r0, r1, lsl #sh
+    }
+    words.push(0xE1A0_0002); // mov r0, r2
+    words.push(0xE12F_FF1E); // bx lr
+    let small_idx = words.len();
+    words.push(0x03A0_0001); // moveq r0, #1
+    words.push(0x13A0_0000); // movne r0, #0
+    words.push(0xE12F_FF1E); // bx lr
+    let pow2_idx = words.len();
+    words.push(0xE16F_2F11); // clz r2, r1
+    words.push(0xE262_201F); // rsb r2, r2, #31
+    words.push(0xE1A0_0230); // lsr r0, r0, r2
+    words.push(0xE12F_FF1E); // bx lr
+    let div0_idx = words.len();
+    words.push(0xE350_0000); // cmp r0, #0
+    words.push(0x13E0_0000); // mvnne r0, #0
+    words.push(0xE12F_FF1E); // bx lr
+
+    let patch_b = |words: &mut [u32], site: usize, cond: u32, target: usize| {
+        let disp = ((target as isize) - ((site as isize) + 2)) as i32;
+        words[site] = (cond << 28) | 0x0A00_0000 | ((disp as u32) & 0x00FF_FFFF);
+    };
+    patch_b(&mut words, blo_div0_patch, 3, div0_idx);
+    patch_b(&mut words, bls_small_patch, 9, small_idx);
+    patch_b(&mut words, beq_pow2_patch, 0, pow2_idx);
+
+    // 2. __aeabi_idiv (signed, using r2 as index register: addne pc, pc, r2, lsl #2)
+    let idiv_entry = PROGRAM_BASE + (words.len() as u32) * 4;
+    words.push(0xE351_0000); // cmp r1, #0
+    let idiv_div0_patch = words.len();
+    words.push(0);           // beq idiv_div0
+    words.push(0xE020_C001); // eor r12, r0, r1
+    words.push(0x4261_1000); // rsbmi r1, r1, #0 (wait: flags from cmp r1, #0 -> N=1 if r1<0)
+    words.push(0xE251_2001); // subs r2, r1, #1
+    let idiv_one_patch = words.len();
+    words.push(0);           // beq idiv_one
+    words.push(0xE1B0_3000); // movs r3, r0
+    words.push(0x4260_3000); // rsbmi r3, r0, #0
+    words.push(0xE153_0001); // cmp r3, r1
+    let idiv_small_patch = words.len();
+    words.push(0);           // bls idiv_small
+    words.push(0xE111_0002); // tst r1, r2
+    let idiv_pow2_patch = words.len();
+    words.push(0);           // beq idiv_pow2
+    words.push(0xE16F_2F13); // clz r2, r3
+    words.push(0xE16F_0F11); // clz r0, r1
+    words.push(0xE040_2002); // sub r2, r0, r2
+    words.push(0xE272_201F); // rsbs r2, r2, #31
+    words.push(0x1082_2082); // addne r2, r2, r2, lsl #1
+    words.push(0xE3A0_0000); // mov r0, #0
+    words.push(0x108F_F102); // addne pc, pc, r2, lsl #2
+    words.push(0xE320_F000); // nop
+    for step in 0..32u32 {
+        let sh = 31 - step;
+        words.push(0xE153_0001 | (sh << 7)); // cmp r3, r1, lsl #sh
+        words.push(0xE0A0_0000);             // adc r0, r0, r0
+        words.push(0x2043_3001 | (sh << 7)); // subhs r3, r3, r1, lsl #sh
+    }
+    words.push(0xE35C_0000); // cmp r12, #0
+    words.push(0x4260_0000); // rsbmi r0, r0, #0
+    words.push(0xE12F_FF1E); // bx lr
+    let idiv_one_idx = words.len();
+    words.push(0xE13C_0000); // teq r12, r0
+    words.push(0x4260_0000); // rsbmi r0, r0, #0
+    words.push(0xE12F_FF1E); // bx lr
+    let idiv_small_idx = words.len();
+    words.push(0x33A0_0000); // movlo r0, #0
+    words.push(0x01A0_0FCC); // asreq r0, r12, #31
+    words.push(0x0380_0001); // orreq r0, r0, #1
+    words.push(0xE12F_FF1E); // bx lr
+    let idiv_pow2_idx = words.len();
+    words.push(0xE16F_2F11); // clz r2, r1
+    words.push(0xE262_201F); // rsb r2, r2, #31
+    words.push(0xE35C_0000); // cmp r12, #0
+    words.push(0xE1A0_0233); // lsr r0, r3, r2
+    words.push(0x4260_0000); // rsbmi r0, r0, #0
+    words.push(0xE12F_FF1E); // bx lr
+    let idiv_div0_idx = words.len();
+    words.push(0xE3A0_0000); // mov r0, #0
+    words.push(0xE12F_FF1E); // bx lr
+    patch_b(&mut words, idiv_div0_patch, 0, idiv_div0_idx);
+    patch_b(&mut words, idiv_one_patch, 0, idiv_one_idx);
+    patch_b(&mut words, idiv_small_patch, 9, idiv_small_idx);
+    patch_b(&mut words, idiv_pow2_patch, 0, idiv_pow2_idx);
+
+    // 3. Unsigned modulo (2-insn LSL #3 strided unroll, r0 > r1 >= 2)
+    let umod_entry = PROGRAM_BASE + (words.len() as u32) * 4;
+    words.push(0xE16F_3F10); // clz r3, r0
+    words.push(0xE16F_2F11); // clz r2, r1
+    words.push(0xE042_3003); // sub r3, r2, r3
+    words.push(0xE273_301F); // rsbs r3, r3, #31
+    words.push(0x108F_F183); // addne pc, pc, r3, lsl #3
+    words.push(0xE320_F000); // nop
+    for step in 0..32u32 {
+        let sh = 31 - step;
+        words.push(0xE150_0001 | (sh << 7)); // cmp r0, r1, lsl #sh
+        words.push(0x2040_0001 | (sh << 7)); // subhs r0, r0, r1, lsl #sh
+    }
+    words.push(0xE12F_FF1E); // bx lr
+
+    let text_bytes = words.len() * 4;
+    let text_pages = text_bytes.div_ceil(0x1000);
+    let ro_addr = PROGRAM_BASE + (text_pages as u32) * 0x1000;
+    let mut code = vec![0u8; (text_pages + 1) * 0x1000];
+    for (i, w) in words.iter().enumerate() {
+        code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let ro_off = (ro_addr - PROGRAM_BASE) as usize;
+    code[ro_off..ro_off + 4].copy_from_slice(&idiv_entry.to_le_bytes());
+    code[ro_off + 4..ro_off + 8].copy_from_slice(&umod_entry.to_le_bytes());
+    code[ro_off + 8..ro_off + 12].copy_from_slice(&uidiv_body_entry.to_le_bytes());
+
+    let mut ex = vec![0u8; 0x800];
+    ex[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+    ex[0x14..0x18].copy_from_slice(&(text_pages as u32).to_le_bytes());
+    ex[0x18..0x1C].copy_from_slice(&(text_bytes as u32).to_le_bytes());
+    ex[0x20..0x24].copy_from_slice(&ro_addr.to_le_bytes());
+    ex[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    ex[0x28..0x2C].copy_from_slice(&12u32.to_le_bytes());
+    ex[0x30..0x34].copy_from_slice(&(ro_addr + 0x1000).to_le_bytes());
+    ex[0x34..0x38].copy_from_slice(&0u32.to_le_bytes());
+    ex[0x38..0x3C].copy_from_slice(&0u32.to_le_bytes());
+
+    let (prog, _) = discover_program_with_options(&code, &ex, "ctr", DiscoverOptions::for_aot()).unwrap();
+    let funcs = build_ir_from_program(&prog, &code, None, &HashSet::new());
+    assert!(funcs.iter().any(|f| f.entry == uidiv_entry), "uidiv compiled");
+    assert!(funcs.iter().any(|f| f.entry == idiv_entry), "idiv compiled");
+    assert!(funcs.iter().any(|f| f.entry == umod_entry), "umod compiled");
+
+    let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &code))) else { return };
+
+    // Test __aeabi_uidiv across r3 = 0, 1, 7 (exact 0x09141954 / 13 hardware case!), 15, 31, and edge cases.
+    let uidiv_cases: &[(u32, u32)] = &[
+        (0xFFFF_FFFF, 3),        // clz(a)=0, clz(b)=30 -> shift=30 -> r3=1
+        (0x8000_0001, 1),        // b == 1
+        (0x8000_0003, 3),        // r3 = 1
+        (0x8000_0001, 2),        // pow2
+        (0x0914_1954, 13),       // clz=4, 28 -> shift=24 -> r3=7 (step 7!)
+        (0xFFFF_FFFD, 3),        // r3 = 1
+        (0x0003_4567, 3),        // clz=14, 30 -> shift=16 -> r3=15
+        (15, 11),                // clz=28, 28 -> shift=0 -> r3=31
+        (0x8000_0001, 0x8000_0000), // clz=0, 0 -> shift=0 -> r3=31
+        (0xC000_0005, 5),        // clz=0, 29 -> shift=29 -> r3=2
+        (0xFFFF_FFFF, 0x0000_0003),
+        (100, 100),              // a == b
+        (5, 13),                 // a < b
+        (0x1234_5678, 16),       // pow2
+        (0x0001_0003, 0x0000_0003), // clz=15, 30 -> shift=15 -> r3=16
+        (0x8000_0005, 0x0000_0003), // clz=0, 30 -> shift=30 -> r3=1
+    ];
+    for &(a, b) in uidiv_cases {
+        let mut start = [0u32; 16];
+        start[0] = a;
+        start[1] = b;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(uidiv_entry, FZ), "uidiv(0x{a:08X}, 0x{b:08X}): left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], a / b, "uidiv(0x{a:08X}, 0x{b:08X}) quotient mismatch");
+    }
+    // Explicitly test r3 == 0 (Z=1, addne NOT taken -> falls through nop to step 0!) on BOTH
+    // the 3-insn LSL #2 division body (`uidiv_body_entry`) and 2-insn LSL #3 modulo (`umod_entry`).
+    for &(a, b) in &[
+        (0x8000_0001u32, 1u32), // clz=0, 31 -> shift=31 -> r3=0 (Z=1 fallthrough through nop!)
+        (0x8000_0005, 3),       // r3=1
+        (0x0914_1954, 13),      // r3=7 (exact faulting step 7!)
+        (0x0003_4567, 3),       // r3=15
+        (15, 11),               // r3=31
+    ] {
+        let mut start = [0u32; 16];
+        start[0] = a;
+        start[1] = b;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(uidiv_body_entry, FZ), "uidiv_body(0x{a:08X}, 0x{b:08X}): left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], a / b, "uidiv_body(0x{a:08X}, 0x{b:08X}) quotient mismatch");
+
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(umod_entry, FZ), "umod(0x{a:08X}, 0x{b:08X}): left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], a % b, "umod(0x{a:08X}, 0x{b:08X}) remainder mismatch");
+    }
+
+    // Test signed __aeabi_idiv across signs and shift steps.
+    let idiv_cases: &[(i32, i32)] = &[
+        (0x0914_1954, 13),
+        (0x0914_1954, -13),
+        (-0x0914_1954, 13),
+        (-0x0914_1954, -13),
+        (0x7FFF_FFFF, 3),
+        (-0x7FFF_FFFF, 3),
+        (0x0003_4567, -5),
+        (-15, 11),
+        (15, -11),
+        (42, 1),
+        (42, -1),
+        (-42, -42),
+        (5, -13),
+        (-1024, 16),
+    ];
+    for &(a, b) in idiv_cases {
+        let mut start = [0u32; 16];
+        start[0] = a as u32;
+        start[1] = b as u32;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(idiv_entry, FZ), "idiv({a}, {b}): left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0] as i32, a / b, "idiv({a}, {b}) quotient mismatch");
+    }
+}
