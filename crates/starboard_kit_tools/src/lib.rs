@@ -10,6 +10,7 @@ pub mod manifest;
 pub mod ninja;
 pub mod port_tools;
 pub mod release_manifest;
+pub mod sevenz_read;
 pub mod shader_pack;
 pub mod switch_setup;
 pub mod ui;
@@ -770,6 +771,154 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("--in-place-patch"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_setup_and_fast_patch_support_7z_exheader_legacy_and_companion_romfs() {
+        let dir = tmp_dir("switch_7z_companion_e2e");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        let mut patched_code = code.clone();
+        patched_code[0..4].copy_from_slice(&0xE3A0_002Au32.to_le_bytes());
+        patched_code.resize(0x3200, 0);
+        patched_code[0x3000..0x3004].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes());
+        let bps_v110 = build_bps1_patch(&code, &patched_code);
+
+        // Wrong-revision BPS inside the same archive to verify multi-revision selection in .7z.
+        let mut alt_code = code.clone();
+        alt_code[0x10] ^= 0x5A;
+        let bps_v100 = build_bps1_patch(&alt_code, &patched_code);
+
+        // Companion `exheader_legacy.bin` expanding .data to 2 pages with a different region TID
+        // (must preserve the dump's own Title ID 0x0004000000054000!).
+        let mut legacy_exh = exheader.clone();
+        legacy_exh[0x34..0x38].copy_from_slice(&2u32.to_le_bytes());
+        legacy_exh[0x38..0x3C].copy_from_slice(&0x2000u32.to_le_bytes());
+        legacy_exh[0x3C..0x40].copy_from_slice(&0x3000u32.to_le_bytes());
+        legacy_exh[0x200..0x208].copy_from_slice(&0x0004_0000_0099_9999u64.to_le_bytes());
+
+        let tool_dir = dir.join("tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+
+        // 1. Drop an HD HUD .7z WITHOUT any companion layout archive -> full setup must
+        //    refuse to write a crashing patch slot, build vanilla, and record the skipped name.
+        let hd_7z = sevenz_read::build_store_7z(&[
+            ("v100/3ds/code.bps", &bps_v100),
+            ("v110/3ds/code.bps", &bps_v110),
+            ("v110/3ds/exheader_legacy.bin", &legacy_exh),
+        ]);
+        let hd_7z_path = tool_dir.join("example_mod_v1.5_plus_hd_hud.7z");
+        fs::write(&hd_7z_path, &hd_7z).unwrap();
+
+        let sd_root = dir.join("sd");
+        let s_vanilla = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![tool_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.4.0".to_string()),
+            shader_pack_tool: None,
+            skip_shaders: true,
+        })
+        .expect("vanilla build succeeds when hd_hud .7z lacks companion layout");
+
+        let install_dir = sd_root.join("switch/demo");
+        let game_dir = install_dir.join("game");
+        let slot_dir = game_dir.join("patches/code_patch");
+        assert_eq!(s_vanilla.ips_patch_applied, None);
+        assert_eq!(
+            s_vanilla.skipped_missing_romfs_patches,
+            vec!["example_mod_v1.5_plus_hd_hud.7z".to_string()]
+        );
+        assert!(
+            !slot_dir.exists(),
+            "incomplete hd_hud patch must NEVER be staged into game/patches/code_patch"
+        );
+
+        // 2. Patch-only fast install against existing SD tree with only that incomplete HD HUD .7z
+        //    must fail with a clear actionable error (never staging a broken slot).
+        let fast_err = match switch_setup::run_switch_patch_install(
+            &switch_setup::SwitchPatchInstallOptions {
+                install_dir: install_dir.clone(),
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![tool_dir.clone()],
+                jobs: 1,
+                sample_profile: false,
+            },
+        ) {
+            Ok(_) => panic!("incomplete hd_hud .7z must fail fast patch install"),
+            Err(e) => e,
+        };
+        assert!(fast_err.contains("HD HUD"), "{fast_err}");
+        assert!(fast_err.contains("romfs/layout"), "{fast_err}");
+        assert!(!slot_dir.exists());
+
+        // 3. Drop the companion RomFS layout .7z beside the HD HUD .7z -> fast patch install
+        //    auto-pairs it, merges romfs/layout/, applies exheader_legacy.bin, and keeps vanilla intact!
+        let layout_7z = sevenz_read::build_store_7z(&[(
+            "romfs/layout/hud_overlay.gar",
+            b"COMPANION_LAYOUT_PAYLOAD",
+        )]);
+        fs::write(tool_dir.join("example_big_screen_layout.7z"), &layout_7z).unwrap();
+
+        let s_paired = switch_setup::run_switch_patch_install(
+            &switch_setup::SwitchPatchInstallOptions {
+                install_dir: install_dir.clone(),
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![tool_dir.clone()],
+                jobs: 1,
+                sample_profile: false,
+            },
+        )
+        .expect("fast patch install with auto-paired companion layout .7z");
+
+        assert!(s_paired.patch_only_fast_path);
+        assert_eq!(s_paired.code_patch_variant.as_deref(), Some("hd_hud"));
+        assert_eq!(s_paired.code_patch_romfs_files, 1);
+        assert_eq!(
+            s_paired.code_patch_companion_romfs.as_deref(),
+            Some("example_big_screen_layout.7z")
+        );
+        assert_eq!(
+            fs::read(slot_dir.join("romfs/layout/hud_overlay.gar")).unwrap(),
+            b"COMPANION_LAYOUT_PAYLOAD"
+        );
+        let slot_exh = fs::read(slot_dir.join("exheader.bin")).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(slot_exh[0x200..0x208].try_into().unwrap()),
+            0x0004_0000_0005_4000u64,
+            "exheader_legacy.bin merge must preserve dump Title ID"
+        );
+        assert_eq!(
+            u32::from_le_bytes(slot_exh[0x34..0x38].try_into().unwrap()),
+            2,
+            "exheader_legacy.bin .data page expansion must apply"
+        );
+        assert_eq!(
+            fs::read_to_string(install_dir.join("config/code_patch_enabled")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(fs::read(game_dir.join("code.bin")).unwrap(), code);
+        let patch_json = fs::read_to_string(slot_dir.join("patch.json")).unwrap();
+        assert!(patch_json.contains("\"variant\": \"hd_hud\""), "{patch_json}");
+        assert!(patch_json.contains("\"has_romfs\": true"), "{patch_json}");
 
         let _ = fs::remove_dir_all(&dir);
     }

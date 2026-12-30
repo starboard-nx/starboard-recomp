@@ -67,7 +67,7 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20 DUMP                 Path to your decrypted .3ds, .cci, .cia, .cxi, or extracted folder\n\
          \x20                      (auto-detected if a single dump sits next to this tool; you may also\n\
          \x20                      pass or drop an existing Switch SD folder to install a code patch)\n\
-         \x20 PATCH                Optional code patch (.bps/.ips, mod folder, or .zip) alongside DUMP\n\n\
+         \x20 PATCH                Optional code patch (.bps/.ips, mod folder, or .zip/.7z) alongside DUMP\n\n\
          Options:\n\
          \x20 --nro PATH           Path to dump-free runtime NRO (default: ./{nro_name} next to tool)\n\
          \x20 --out DIR            Output SD card root directory (default: ./sd, or sd next to\n\
@@ -75,7 +75,7 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20                      was found next to this tool)\n\
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
-         \x20 --ips, --patch PATH  Apply a Luma3DS code patch (.bps/.ips file, mod folder, or .zip archive)\n\
+         \x20 --ips, --patch PATH  Apply a Luma3DS code patch (.bps/.ips file, mod folder, or .zip/.7z archive)\n\
          \x20                      (auto-discovered next to dump, next to tool, or in <sd>/{sd_dir}/;\n\
          \x20                      installed side-by-side in game/patches/code_patch/ and toggleable in Settings)\n\
          \x20 --in-place-patch     Overwrite game/code.bin & plugin directly instead of side-by-side dual payload\n\
@@ -381,10 +381,15 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             );
         }
         if summary.code_patch_romfs_files > 0 {
+            let paired = summary
+                .code_patch_companion_romfs
+                .as_deref()
+                .map(|src| format!(", paired from {src}"))
+                .unwrap_or_default();
             theme.print_kv(
                 "RomFS",
                 &format!(
-                    "{} overlay {} (loaded only when code patch is ON)",
+                    "{} overlay {} (loaded only when code patch is ON{paired})",
                     summary.code_patch_romfs_files,
                     if summary.code_patch_romfs_files == 1 {
                         "file"
@@ -459,10 +464,15 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             ),
         );
         if summary.code_patch_romfs_files > 0 {
+            let paired = summary
+                .code_patch_companion_romfs
+                .as_deref()
+                .map(|src| format!(", paired from {src}"))
+                .unwrap_or_default();
             theme.print_kv(
                 "RomFS",
                 &format!(
-                    "{} overlay {} (loaded only when code patch is ON)",
+                    "{} overlay {} (loaded only when code patch is ON{paired})",
                     summary.code_patch_romfs_files,
                     if summary.code_patch_romfs_files == 1 {
                         "file"
@@ -487,6 +497,14 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
                 summary.shader_pack_bytes as f64 / (1024.0 * 1024.0),
             ),
         );
+    }
+    if !summary.skipped_missing_romfs_patches.is_empty() {
+        theme.print_warn(&format!(
+            "HD HUD code patch skipped ({}): requires companion RomFS layout files (romfs/layout/...),\n        \
+             so vanilla was built instead to prevent crashing on load. Use the standard (non-HD-HUD)\n        \
+             code patch archive (recommended for widescreen HUD), or place the companion layout .7z/.zip beside it.",
+            summary.skipped_missing_romfs_patches.join(", "),
+        ));
     }
     if !summary.skipped_code_patches.is_empty() {
         let noun = if summary.skipped_code_patches.len() == 1 {

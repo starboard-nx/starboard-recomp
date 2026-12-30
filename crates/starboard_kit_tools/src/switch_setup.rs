@@ -38,8 +38,9 @@ use crate::ctr_extract::{
 };
 use crate::ips::{
     apply_ips_patch, discover_code_patch_detailed, find_code_patch_hint_in_dir,
-    looks_like_code_patch_zip, patch_exheader_for_code_patch, resolve_explicit_code_patch,
-    IpsPatchStats, ResolvedCodePatch,
+    looks_like_code_patch_archive, looks_like_companion_romfs_archive,
+    missing_hd_hud_overlay_error, patch_exheader_for_code_patch,
+    resolve_explicit_code_patch_in_dirs, IpsPatchStats, ResolvedCodePatch,
 };
 use crate::manifest::{build_process_manifest, build_process_manifest_with_source_paths};
 use crate::shader_pack::{
@@ -115,7 +116,9 @@ pub struct SwitchSetupSummary {
     pub code_patch_name: Option<String>,
     pub code_patch_variant: Option<String>,
     pub code_patch_romfs_files: usize,
+    pub code_patch_companion_romfs: Option<String>,
     pub skipped_code_patches: Vec<String>,
+    pub skipped_missing_romfs_patches: Vec<String>,
     pub patch_only_fast_path: bool,
     pub total_functions: usize,
     pub shaders_compiled: usize,
@@ -489,7 +492,9 @@ fn find_unextracted_archive_in_dir(dir: &Path) -> Option<String> {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if matches!(ext.as_str(), "zip" | "7z" | "rar") {
-            if ext == "zip" && looks_like_code_patch_zip(&p) {
+            if matches!(ext.as_str(), "zip" | "7z")
+                && (looks_like_code_patch_archive(&p) || looks_like_companion_romfs_archive(&p))
+            {
                 continue;
             }
             archives.push(fname_str.into_owned());
@@ -1063,9 +1068,10 @@ pub fn run_switch_patch_install(
     let mut search_dirs = opts.extra_patch_search_dirs.clone();
     search_dirs.push(opts.install_dir.clone());
     let resolved = match opts.ips_patch_path {
-        Some(ref explicit) => resolve_explicit_code_patch(
+        Some(ref explicit) => resolve_explicit_code_patch_in_dirs(
             explicit,
             None,
+            &search_dirs,
             &vanilla_code,
             program_id,
         )
@@ -1075,6 +1081,11 @@ pub fn run_switch_patch_install(
                 discover_code_patch_detailed(None, &search_dirs, &vanilla_code, program_id)?;
             match discovery.matched {
                 Some(patch) => patch,
+                None if !discovery.skipped_missing_romfs.is_empty() => {
+                    return Err(missing_hd_hud_overlay_error(
+                        &discovery.skipped_missing_romfs.join(", "),
+                    ));
+                }
                 None if !discovery.skipped_incompatible.is_empty() => {
                     let code_crc = crate::zip_store::crc32_ieee(&vanilla_code);
                     let tid_note = program_id
@@ -1096,7 +1107,7 @@ pub fn run_switch_patch_install(
                 }
                 None => {
                     return Err(format!(
-                        "existing Switch install found at {}, but no code patch (.bps, .ips, patch folder, or patch .zip) was found.\n\
+                        "existing Switch install found at {}, but no code patch (.bps, .ips, patch folder, or patch .zip/.7z) was found.\n\
                          Place a code patch next to this tool (or pass --patch <PATH>) and run it again.",
                         opts.install_dir.display()
                     ));
@@ -1190,8 +1201,13 @@ pub fn run_switch_patch_install(
         s2.elapsed().as_secs_f64(),
     );
     if romfs_files > 0 {
+        let paired_note = resolved
+            .companion_romfs_source
+            .as_deref()
+            .map(|src| format!(" (paired from {src})"))
+            .unwrap_or_default();
         theme.print_detail(&format!(
-            "Staged {romfs_files} companion RomFS overlay {} in game/{CODE_PATCH_SUBDIR}/romfs",
+            "Staged {romfs_files} companion RomFS overlay {} in game/{CODE_PATCH_SUBDIR}/romfs{paired_note}",
             if romfs_files == 1 { "file" } else { "files" },
         ));
     }
@@ -1219,7 +1235,9 @@ pub fn run_switch_patch_install(
         code_patch_name: Some(resolved.name),
         code_patch_variant: Some(resolved.variant),
         code_patch_romfs_files: romfs_files,
+        code_patch_companion_romfs: resolved.companion_romfs_source,
         skipped_code_patches: Vec::new(),
+        skipped_missing_romfs_patches: Vec::new(),
         patch_only_fast_path: true,
         total_functions: patch_plugin_out.total_functions,
         shaders_compiled: 0,
@@ -1319,33 +1337,41 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let program_id = program_id_from_exheader(&ex_bytes_buf);
 
     // Optional Luma3DS-compatible BPS1 / IPS / IPS32 code patch (explicit --ips/--patch
-    // or zero-terminal auto-discovered flat files, extracted folders, or `.zip` archives).
+    // or zero-terminal auto-discovered flat files, extracted folders, or `.zip`/`.7z` archives).
     let mut patch_search_dirs = opts.extra_patch_search_dirs.clone();
     patch_search_dirs.push(sm3dl_dir.clone());
-    let (resolved_patch, skipped_code_patches) = match opts.ips_patch_path {
-        Some(ref explicit) => (
-            Some(resolve_explicit_code_patch(
-                explicit,
-                Some(&opts.dump_path),
-                &code_bytes_buf,
-                program_id,
-            )?),
-            Vec::new(),
-        ),
-        None => {
-            let discovery = discover_code_patch_detailed(
-                Some(&opts.dump_path),
-                &patch_search_dirs,
-                &code_bytes_buf,
-                program_id,
-            )?;
-            (discovery.matched, discovery.skipped_incompatible)
-        }
-    };
+    let (resolved_patch, skipped_code_patches, skipped_missing_romfs_patches) =
+        match opts.ips_patch_path {
+            Some(ref explicit) => (
+                Some(resolve_explicit_code_patch_in_dirs(
+                    explicit,
+                    Some(&opts.dump_path),
+                    &patch_search_dirs,
+                    &code_bytes_buf,
+                    program_id,
+                )?),
+                Vec::new(),
+                Vec::new(),
+            ),
+            None => {
+                let discovery = discover_code_patch_detailed(
+                    Some(&opts.dump_path),
+                    &patch_search_dirs,
+                    &code_bytes_buf,
+                    program_id,
+                )?;
+                (
+                    discovery.matched,
+                    discovery.skipped_incompatible,
+                    discovery.skipped_missing_romfs,
+                )
+            }
+        };
 
     let mut in_place_extended_code_range: Option<(u32, u32)> = None;
     let mut dual_patch_prepared: Option<PreparedPatchBuffers> = None;
     let mut applied_ips: Option<(String, IpsPatchStats, String)> = None;
+    let mut cleared_stale_patch_slot = false;
     let slot_dir = code_patch_slot_dir(&game_dir);
     let slot_plugin_path = slot_dir.join(&game_cfg.plugin_name);
 
@@ -1380,6 +1406,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         // Removing a code patch and re-running full setup cleanly removes any stale
         // side-by-side patch slot so no mismatched AOT binary lingers.
         remove_code_patch_slot(&slot_dir);
+        cleared_stale_patch_slot = true;
     }
 
     let code_bytes: &[u8] = &code_bytes_buf;
@@ -1606,16 +1633,33 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     if ips_stats.records == 1 { "record" } else { "records" },
                     ips_stats.bytes_written,
                 ));
-            } else if !skipped_code_patches.is_empty() {
-                let noun = if skipped_code_patches.len() == 1 {
-                    "patch"
-                } else {
-                    "patches"
-                };
-                theme.print_detail(&format!(
-                    "Skipped incompatible code {noun}: {} (targets a different region/revision; built vanilla)",
-                    skipped_code_patches.join(", "),
-                ));
+                if let Some(src) = resolved_patch
+                    .as_ref()
+                    .and_then(|r| r.companion_romfs_source.as_deref())
+                {
+                    theme.print_detail(&format!("Paired companion RomFS overlay: {src}"));
+                }
+            } else {
+                if cleared_stale_patch_slot {
+                    theme.print_detail("Code patch slot cleared");
+                }
+                if !skipped_missing_romfs_patches.is_empty() {
+                    theme.print_detail(&format!(
+                        "Skipped HD HUD code patch without companion RomFS layout: {} (built vanilla)",
+                        skipped_missing_romfs_patches.join(", "),
+                    ));
+                }
+                if !skipped_code_patches.is_empty() {
+                    let noun = if skipped_code_patches.len() == 1 {
+                        "patch"
+                    } else {
+                        "patches"
+                    };
+                    theme.print_detail(&format!(
+                        "Skipped incompatible code {noun}: {} (targets a different region/revision; built vanilla)",
+                        skipped_code_patches.join(", "),
+                    ));
+                }
             }
             let step2_msg = if let Some(ref po) = patched_out {
                 format!(
@@ -1717,6 +1761,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let mut code_patch_name: Option<String> = None;
     let mut code_patch_variant: Option<String> = None;
     let mut code_patch_romfs_files = 0usize;
+    let mut code_patch_companion_romfs: Option<String> = None;
     if let (Some(ref resolved), Some(ref dp), Some(ref po)) =
         (&resolved_patch, &dual_patch_prepared, &patched_plugin_out)
     {
@@ -1734,6 +1779,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_functions = po.total_functions;
         code_patch_name = Some(resolved.name.clone());
         code_patch_variant = Some(resolved.variant.clone());
+        code_patch_companion_romfs = resolved.companion_romfs_source.clone();
     }
 
     let o2r_bytes = build_store_zip(&[
@@ -1876,7 +1922,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_name,
         code_patch_variant,
         code_patch_romfs_files,
+        code_patch_companion_romfs,
         skipped_code_patches,
+        skipped_missing_romfs_patches,
         patch_only_fast_path: false,
         total_functions: plugin_out.total_functions,
         shaders_compiled,
@@ -2247,6 +2295,18 @@ mod tests {
         assert!(!msg.contains("Found archive"), "{msg}");
         assert!(msg.contains("Found code patch 'example_patch_v1.zip'"), "{msg}");
         assert!(msg.contains("--out <path-to-your-switch-sd-card>"), "{msg}");
+        fs::remove_file(root.join("example_patch_v1.zip")).unwrap();
+
+        // A code patch .7z and companion RomFS layout .7z should likewise NOT trigger
+        // a false "extract ROM" hint, and should surface the code patch .7z cleanly.
+        let patch_7z = crate::sevenz_read::build_store_7z(&[("v110/3ds/code.bps", b"BPS1stub")]);
+        let layout_7z =
+            crate::sevenz_read::build_store_7z(&[("romfs/layout/hud.gar", b"LAYOUT_DATA")]);
+        fs::write(root.join("example_patch_v1.7z"), &patch_7z).unwrap();
+        fs::write(root.join("example_layout_v1.7z"), &layout_7z).unwrap();
+        let msg = no_dump_found_message_for_tool_in_dirs(Some(&root), Some(&root), "sm3dl-switch-setup");
+        assert!(!msg.contains("Found archive"), "{msg}");
+        assert!(msg.contains("Found code patch 'example_patch_v1.7z'"), "{msg}");
 
         // A compressed Azahar Z3DS image should produce a decompress hint.
         fs::write(root.join("MyGame.z3ds"), b"Z3DS").unwrap();

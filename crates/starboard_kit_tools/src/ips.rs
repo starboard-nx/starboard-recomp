@@ -16,15 +16,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::sevenz_read::SevenZArchive;
 use crate::zip_read::{sanitize_zip_rel_path, ZipArchive};
 use crate::zip_store::crc32_ieee;
 
 /// Upper bound on patched `code.bin` size to guard against corrupt IPS offsets.
 const MAX_PATCHED_CODE_SIZE: usize = 256 * 1024 * 1024;
-/// Upper bound on total extracted bytes for a code patch `.zip` archive.
-const MAX_PATCH_ZIP_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound on total extracted bytes for a code patch or RomFS overlay archive.
+const MAX_PATCH_ARCHIVE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Upper bound on a single `.bps`/`.ips` file read during patch probing.
 const MAX_PATCH_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Companion ExHeader filenames searched next to a code patch, preferring
+/// `exheader_legacy.bin` (standard 3DS memory layout) over `exheader.bin`
+/// when both exist in the same directory.
+const COMPANION_EXHEADER_NAMES: [&str; 2] = ["exheader_legacy.bin", "exheader.bin"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpsPatchStats {
@@ -623,8 +628,38 @@ pub fn find_code_ips_patch(dump_path: &Path, program_id: Option<u64>) -> Option<
     None
 }
 
-/// Auto-discover an optional companion `exheader.bin` next to a discovered/explicit
-/// `code.bps` or `code.ips` patch, never picking the dump folder's own vanilla `exheader.bin`.
+fn find_companion_exheader_in_dir(
+    dir: &Path,
+    is_dump_own: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    for fname in COMPANION_EXHEADER_NAMES {
+        if let Some(found) = find_case_insensitive_entry(dir, fname, false) {
+            if !is_dump_own(&found) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_luma_companion_exheader(
+    base_dir: &Path,
+    tid_lower: &str,
+    is_dump_own: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    for fname in COMPANION_EXHEADER_NAMES {
+        if let Some(found) = find_luma_title_entry(base_dir, tid_lower, fname) {
+            if !is_dump_own(&found) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-discover an optional companion `exheader_legacy.bin` or `exheader.bin`
+/// next to a discovered/explicit `code.bps` or `code.ips` patch, never picking
+/// the dump folder's own vanilla `exheader.bin`.
 pub fn find_companion_exheader(
     patch_path: &Path,
     dump_path: &Path,
@@ -648,18 +683,16 @@ pub fn find_companion_exheader(
     };
 
     if let Some(patch_dir) = parent_dir_or_dot(patch_path) {
-        if let Some(found) = find_case_insensitive_entry(patch_dir, "exheader.bin", false) {
-            if !is_dump_own_exheader(&found) {
-                return Some(found);
-            }
+        if let Some(found) = find_companion_exheader_in_dir(patch_dir, &is_dump_own_exheader) {
+            return Some(found);
         }
     }
     if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
         if let Some(dump_dir) = parent_dir_or_dot(dump_path) {
-            if let Some(found) = find_luma_title_entry(dump_dir, &tid, "exheader.bin") {
-                if !is_dump_own_exheader(&found) {
-                    return Some(found);
-                }
+            if let Some(found) =
+                find_luma_companion_exheader(dump_dir, &tid, &is_dump_own_exheader)
+            {
+                return Some(found);
             }
         }
     }
@@ -976,9 +1009,9 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Fully resolved code patch (from a flat file, extracted mod folder, or `.zip`
-/// archive), together with any optional companion `exheader.bin` and companion
-/// RomFS overlay files.
+/// Fully resolved code patch (from a flat file, extracted mod folder, or `.zip`/`.7z`
+/// archive), together with any optional companion `exheader_legacy.bin`/`exheader.bin`
+/// and companion RomFS overlay files.
 #[derive(Debug)]
 pub struct ResolvedCodePatch {
     /// Clean human-readable patch/mod name (archive stem, folder name, or patch filename).
@@ -991,12 +1024,14 @@ pub struct ResolvedCodePatch {
     pub variant: String,
     /// Raw `.bps` / `.ips` / `IPS32` bytes.
     pub patch_bytes: Vec<u8>,
-    /// Optional companion `exheader.bin` bytes for safe segment-table merging.
+    /// Optional companion `exheader_legacy.bin` / `exheader.bin` bytes for safe segment-table merging.
     pub companion_exheader: Option<Vec<u8>>,
     /// Companion RomFS overlay files as `(relative_unix_path, host_source_path)`.
     pub romfs_overlays: Vec<(String, PathBuf)>,
-    /// Keeps any temporary `.zip` extraction directory alive until dropped.
-    _temp_dir: Option<TempDirGuard>,
+    /// Display name of any sibling companion RomFS overlay archive/folder auto-paired with this patch.
+    pub companion_romfs_source: Option<String>,
+    /// Keeps any temporary archive extraction directories alive until dropped.
+    _temp_dirs: Vec<TempDirGuard>,
 }
 
 fn json_escape(s: &str) -> String {
@@ -1055,8 +1090,8 @@ pub fn is_hd_hud_label(label: &str) -> bool {
     norm.contains("hd_hud") || norm.contains("hdhud")
 }
 
-fn looks_like_release_bundle_zip_name(fname_lower: &str) -> bool {
-    fname_lower.ends_with(".zip")
+fn looks_like_release_bundle_archive_name(fname_lower: &str) -> bool {
+    (fname_lower.ends_with(".zip") || fname_lower.ends_with(".7z"))
         && fname_lower.contains("-switch-")
         && (fname_lower.contains("-windows-")
             || fname_lower.contains("-macos-")
@@ -1079,6 +1114,40 @@ fn has_rom_or_bundle_extension(lower_rel: &str) -> bool {
     lower_rel.split('/').any(|seg| seg.ends_with(".app"))
 }
 
+fn rel_path_is_layout_file(lower_rel: &str) -> bool {
+    let mut parts = lower_rel.rsplit('/');
+    let Some(file_name) = parts.next() else {
+        return false;
+    };
+    if file_name.is_empty() {
+        return false;
+    }
+    parts.any(|seg| seg == "layout")
+}
+
+/// Whether `overlays` contains at least one RomFS `layout/` overlay file
+/// (required by `hd_hud` code-patch variants to avoid crashing on load).
+pub fn has_layout_overlay(overlays: &[(String, PathBuf)]) -> bool {
+    overlays.iter().any(|(rel, _)| {
+        let lower = rel.to_ascii_lowercase();
+        lower.starts_with("layout/") || lower.contains("/layout/")
+    })
+}
+
+/// Actionable error message when an `hd_hud` code patch has no matching
+/// companion RomFS `layout/` assets inside or alongside it.
+pub fn missing_hd_hud_overlay_error(patch_name: &str) -> String {
+    format!(
+        "code patch '{patch_name}' is an HD HUD variant, which requires companion RomFS layout \
+         assets (romfs/layout/...), but none were found inside the patch or alongside it.\n\
+         Installing an HD HUD code patch without its matching layout files causes the game to \
+         crash on load.\n\
+         Use the standard (non-HD-HUD) code patch archive instead (recommended for Starboard's \
+         native widescreen HUD), or place the companion RomFS layout archive (.7z/.zip) or \
+         romfs/ folder next to this patch and run setup again."
+    )
+}
+
 /// Fast Central-Directory-only check whether `zip_path` is a code patch `.zip`
 /// archive (contains `.bps`/`.ips` entries and NEVER contains `.3ds`/`.cci`/`.cia`/`.cxi`
 /// ROM images or Switch release executables).
@@ -1092,7 +1161,7 @@ pub fn looks_like_code_patch_zip(zip_path: &Path) -> bool {
     if fname.starts_with("._")
         || fname.starts_with('.')
         || !fname.ends_with(".zip")
-        || looks_like_release_bundle_zip_name(&fname)
+        || looks_like_release_bundle_archive_name(&fname)
     {
         return false;
     }
@@ -1118,6 +1187,134 @@ pub fn looks_like_code_patch_zip(zip_path: &Path) -> bool {
     has_patch
 }
 
+/// Fast header-only check whether `archive_path` is a code patch `.7z` archive
+/// (contains `.bps`/`.ips` entries and NEVER contains `.3ds`/`.cci`/`.cia`/`.cxi`
+/// ROM images or Switch release executables).
+pub fn looks_like_code_patch_7z(archive_path: &Path) -> bool {
+    if !archive_path.is_file() {
+        return false;
+    }
+    let Some(fname) = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if fname.starts_with("._")
+        || fname.starts_with('.')
+        || !fname.ends_with(".7z")
+        || looks_like_release_bundle_archive_name(&fname)
+    {
+        return false;
+    }
+    let Ok(archive) = SevenZArchive::open(archive_path) else {
+        return false;
+    };
+    let mut has_patch = false;
+    for ent in archive.entries() {
+        let Ok(Some(rel)) = sanitize_zip_rel_path(&ent.name) else {
+            continue;
+        };
+        if is_ignored_zip_path(&rel) {
+            continue;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if has_rom_or_bundle_extension(&lower) {
+            return false;
+        }
+        if !ent.is_dir && !ent.encrypted && (lower.ends_with(".bps") || lower.ends_with(".ips")) {
+            has_patch = true;
+        }
+    }
+    has_patch
+}
+
+/// Fast header-only check whether `archive_path` is a code patch `.zip` or `.7z` archive.
+pub fn looks_like_code_patch_archive(archive_path: &Path) -> bool {
+    let ext = archive_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" => looks_like_code_patch_zip(archive_path),
+        "7z" => looks_like_code_patch_7z(archive_path),
+        _ => false,
+    }
+}
+
+/// Fast header-only check whether `archive_path` is a standalone companion RomFS
+/// layout archive (`.zip` or `.7z` containing `romfs/layout/...` or `layout/...`
+/// files, and NO `.bps`/`.ips` code patches or ROM/release files).
+pub fn looks_like_companion_romfs_archive(archive_path: &Path) -> bool {
+    if !archive_path.is_file() {
+        return false;
+    }
+    let Some(fname) = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if fname.starts_with("._")
+        || fname.starts_with('.')
+        || looks_like_release_bundle_archive_name(&fname)
+    {
+        return false;
+    }
+    if fname.ends_with(".zip") {
+        let Ok(archive) = ZipArchive::open(archive_path) else {
+            return false;
+        };
+        let mut has_layout = false;
+        for ent in archive.entries() {
+            let Ok(Some(rel)) = sanitize_zip_rel_path(&ent.name) else {
+                continue;
+            };
+            if is_ignored_zip_path(&rel) {
+                continue;
+            }
+            let lower = rel.to_ascii_lowercase();
+            if has_rom_or_bundle_extension(&lower)
+                || lower.ends_with(".bps")
+                || lower.ends_with(".ips")
+            {
+                return false;
+            }
+            if !ent.is_dir && !ent.encrypted && rel_path_is_layout_file(&lower) {
+                has_layout = true;
+            }
+        }
+        return has_layout;
+    }
+    if fname.ends_with(".7z") {
+        let Ok(archive) = SevenZArchive::open(archive_path) else {
+            return false;
+        };
+        let mut has_layout = false;
+        for ent in archive.entries() {
+            let Ok(Some(rel)) = sanitize_zip_rel_path(&ent.name) else {
+                continue;
+            };
+            if is_ignored_zip_path(&rel) {
+                continue;
+            }
+            let lower = rel.to_ascii_lowercase();
+            if has_rom_or_bundle_extension(&lower)
+                || lower.ends_with(".bps")
+                || lower.ends_with(".ips")
+            {
+                return false;
+            }
+            if !ent.is_dir && !ent.encrypted && rel_path_is_layout_file(&lower) {
+                has_layout = true;
+            }
+        }
+        return has_layout;
+    }
+    false
+}
+
 fn is_extracted_3ds_dump(dir: &Path) -> bool {
     dir.is_dir()
         && dir.join("code.bin").is_file()
@@ -1127,7 +1324,7 @@ fn is_extracted_3ds_dump(dir: &Path) -> bool {
 }
 
 /// Whether `path` appears to be a code patch file (`.bps`/`.ips`), a code patch
-/// `.zip` archive, or an extracted code patch folder (not a 3DS game dump).
+/// `.zip`/`.7z` archive, or an extracted code patch folder (not a 3DS game dump).
 pub fn looks_like_code_patch_path(path: &Path) -> bool {
     if path.is_file() {
         let ext = path
@@ -1139,6 +1336,7 @@ pub fn looks_like_code_patch_path(path: &Path) -> bool {
             "bps" => true,
             "ips" => file_has_valid_patch_magic(path),
             "zip" => looks_like_code_patch_zip(path),
+            "7z" => looks_like_code_patch_7z(path),
             _ => false,
         };
     }
@@ -1280,18 +1478,14 @@ fn find_companion_exheader_in_mod_root(
         let mut chain = ancestor_chain(effective_root, patch_dir);
         chain.reverse();
         for dir in chain {
-            if let Some(found) = find_case_insensitive_entry(&dir, "exheader.bin", false) {
-                if !is_dump_own(&found) {
-                    return Some(found);
-                }
+            if let Some(found) = find_companion_exheader_in_dir(&dir, &is_dump_own) {
+                return Some(found);
             }
         }
     }
     if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
-        if let Some(found) = find_luma_title_entry(effective_root, &tid, "exheader.bin") {
-            if !is_dump_own(&found) {
-                return Some(found);
-            }
+        if let Some(found) = find_luma_companion_exheader(effective_root, &tid, &is_dump_own) {
+            return Some(found);
         }
     }
     None
@@ -1423,7 +1617,8 @@ fn build_resolved_patch_from_dir(
         patch_bytes,
         companion_exheader,
         romfs_overlays,
-        _temp_dir: temp_guard,
+        companion_romfs_source: None,
+        _temp_dirs: temp_guard.into_iter().collect(),
     })
 }
 
@@ -1441,8 +1636,13 @@ fn build_resolved_patch_from_flat_file(
 
     let companion_exheader = match dump_path {
         Some(dp) => find_companion_exheader(patch_path, dp, program_id),
-        None => parent_dir_or_dot(patch_path)
-            .and_then(|dir| find_case_insensitive_entry(dir, "exheader.bin", false)),
+        None => parent_dir_or_dot(patch_path).and_then(|dir| {
+            find_companion_exheader_in_dir(dir, &|_| false).or_else(|| {
+                program_id
+                    .map(|id| format!("{id:016x}"))
+                    .and_then(|tid| find_luma_companion_exheader(dir, &tid, &|_| false))
+            })
+        }),
     }
     .map(|p| fs::read(&p).map_err(|e| format!("read companion exheader {}: {e}", p.display())))
     .transpose()?;
@@ -1476,7 +1676,8 @@ fn build_resolved_patch_from_flat_file(
         patch_bytes,
         companion_exheader,
         romfs_overlays: overlays.into_iter().collect(),
-        _temp_dir: None,
+        companion_romfs_source: None,
+        _temp_dirs: Vec::new(),
     })
 }
 
@@ -1587,7 +1788,7 @@ fn resolve_code_patch_zip(
     }
 
     let guard = TempDirGuard::create("zip")?;
-    archive.extract_to_dir(guard.path(), MAX_PATCH_ZIP_TOTAL_BYTES)?;
+    archive.extract_to_dir(guard.path(), MAX_PATCH_ARCHIVE_TOTAL_BYTES)?;
     let stem = zip_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
@@ -1604,20 +1805,326 @@ fn resolve_code_patch_zip(
     )
 }
 
-/// Resolve an explicitly specified code patch path: a `.bps`/`.ips` file,
-/// an extracted patch folder, or a `.zip` code patch archive.
-pub fn resolve_explicit_code_patch(
+/// Fast pre-check for auto-discovered `.7z` archives: tests `.bps` entries in
+/// memory against `code.len()` + IEEE CRC-32 before extracting anything to disk.
+fn sevenz_patch_matches_code(archive_path: &Path, code: &[u8], program_id: Option<u64>) -> bool {
+    if !looks_like_code_patch_7z(archive_path) {
+        return false;
+    }
+    let Ok(mut archive) = SevenZArchive::open(archive_path) else {
+        return false;
+    };
+    let code_crc = crc32_ieee(code);
+    let tid_lower = program_id.map(|id| format!("{id:016x}"));
+
+    let mut bps_indices: Vec<usize> = Vec::new();
+    let mut ips_entries: Vec<(usize, String)> = Vec::new();
+    for (idx, ent) in archive.entries().iter().enumerate() {
+        if ent.is_dir || ent.encrypted {
+            continue;
+        }
+        let Ok(Some(rel)) = sanitize_zip_rel_path(&ent.name) else {
+            continue;
+        };
+        if is_ignored_zip_path(&rel) {
+            continue;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".bps") {
+            bps_indices.push(idx);
+        } else if lower.ends_with(".ips") {
+            ips_entries.push((idx, lower));
+        }
+    }
+
+    if !bps_indices.is_empty() {
+        for idx in bps_indices {
+            if let Ok(bytes) = archive.read_entry(idx, MAX_PATCH_FILE_BYTES) {
+                if bps_matches_source(&bytes, code.len(), code_crc) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let mut valid_ips: Vec<String> = Vec::new();
+    for (idx, lower) in ips_entries {
+        if let Some(ref tid) = tid_lower {
+            if rel_path_targets_other_title_id(&lower, tid) {
+                continue;
+            }
+        }
+        if let Ok(bytes) = archive.read_entry(idx, MAX_PATCH_FILE_BYTES) {
+            if is_valid_patch_magic(&bytes) {
+                valid_ips.push(lower);
+            }
+        }
+    }
+    if valid_ips.is_empty() {
+        return false;
+    }
+    if valid_ips.len() == 1 {
+        return true;
+    }
+    if let Some(ref tid) = tid_lower {
+        if valid_ips.iter().any(|p| p.contains(tid)) {
+            return true;
+        }
+    }
+    valid_ips.iter().all(|p| !p.contains('/'))
+}
+
+fn resolve_code_patch_7z(
+    archive_path: &Path,
+    dump_path: Option<&Path>,
+    code: &[u8],
+    program_id: Option<u64>,
+) -> Result<ResolvedCodePatch, String> {
+    let mut archive = SevenZArchive::open(archive_path)?;
+    let mut has_patch = false;
+    for ent in archive.entries() {
+        let Ok(Some(rel)) = sanitize_zip_rel_path(&ent.name) else {
+            continue;
+        };
+        if is_ignored_zip_path(&rel) {
+            continue;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if has_rom_or_bundle_extension(&lower) {
+            return Err(format!(
+                "{} looks like a game ROM or release archive rather than a code patch 7z",
+                archive_path.display()
+            ));
+        }
+        if !ent.is_dir && !ent.encrypted && (lower.ends_with(".bps") || lower.ends_with(".ips")) {
+            has_patch = true;
+        }
+    }
+    if !has_patch {
+        return Err(format!(
+            "no .bps or .ips code patch found inside {}",
+            archive_path.display()
+        ));
+    }
+
+    let guard = TempDirGuard::create("7z")?;
+    archive.extract_to_dir(guard.path(), MAX_PATCH_ARCHIVE_TOTAL_BYTES)?;
+    let stem = archive_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned());
+    let archive_label = archive_path.display().to_string();
+    let root = guard.path().to_path_buf();
+    build_resolved_patch_from_dir(
+        &root,
+        stem.as_deref(),
+        Some(&archive_label),
+        dump_path,
+        code,
+        program_id,
+        Some(guard),
+    )
+}
+
+fn collect_romfs_overlays_from_companion_dir(
+    root: &Path,
+    program_id: Option<u64>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let effective = unwrap_single_wrapper_dir(root);
+    let mut overlays: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Some(romfs_dir) = find_case_insensitive_entry(&effective, "romfs", true) {
+        collect_overlay_tree(&romfs_dir, "", &mut overlays)?;
+    }
+    if let Some(layout_dir) = find_case_insensitive_entry(&effective, "layout", true) {
+        collect_overlay_tree(&layout_dir, "layout", &mut overlays)?;
+    }
+    if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
+        if let Some(luma_romfs) = find_luma_title_subdir(&effective, &tid, "romfs") {
+            collect_overlay_tree(&luma_romfs, "", &mut overlays)?;
+        }
+    }
+    Ok(overlays)
+}
+
+fn map_has_layout_overlay(map: &BTreeMap<String, PathBuf>) -> bool {
+    map.keys().any(|rel| {
+        let lower = rel.to_ascii_lowercase();
+        lower.starts_with("layout/") || lower.contains("/layout/")
+    })
+}
+
+fn companion_name_rank(name_lower: &str) -> u8 {
+    if name_lower.contains("switch") || name_lower.contains("nintendo") {
+        0
+    } else if name_lower.contains("xbox") || name_lower.contains("playstation") {
+        2
+    } else {
+        1
+    }
+}
+
+fn merge_companion_overlays(
+    resolved: &mut ResolvedCodePatch,
+    companion: BTreeMap<String, PathBuf>,
+    source_name: String,
+    temp_guard: Option<TempDirGuard>,
+) {
+    let mut merged: BTreeMap<String, PathBuf> = companion;
+    for (k, v) in std::mem::take(&mut resolved.romfs_overlays) {
+        merged.insert(k, v);
+    }
+    resolved.romfs_overlays = merged.into_iter().collect();
+    resolved.companion_romfs_source = Some(source_name);
+    if let Some(guard) = temp_guard {
+        resolved._temp_dirs.push(guard);
+    }
+}
+
+fn deduplicate_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for cand in dirs {
+        if !cand.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(cand).ok();
+        let already = unique.iter().any(|existing| {
+            if existing == cand {
+                return true;
+            }
+            match (&canon, fs::canonicalize(existing).ok()) {
+                (Some(a), Some(b)) => *a == b,
+                _ => false,
+            }
+        });
+        if !already {
+            unique.push(cand.clone());
+        }
+    }
+    unique
+}
+
+/// When `resolved` is an `hd_hud` code patch missing companion `romfs/layout/`
+/// assets, search `search_dirs` for a sibling `romfs/`/`layout/` folder,
+/// extracted layout pack folder, or companion `.7z`/`.zip` layout archive and
+/// pair its RomFS overlays automatically.
+fn try_pair_companion_romfs_overlays(
+    resolved: &mut ResolvedCodePatch,
+    search_dirs: &[PathBuf],
+    program_id: Option<u64>,
+) -> Result<(), String> {
+    if resolved.variant != "hd_hud" || has_layout_overlay(&resolved.romfs_overlays) {
+        return Ok(());
+    }
+
+    let dirs = deduplicate_dirs(search_dirs);
+    for dir in dirs {
+        // 1. Direct `romfs/layout/`, `layout/`, or `luma/titles/<tid>/romfs/layout/` in `dir`.
+        let mut direct: BTreeMap<String, PathBuf> = BTreeMap::new();
+        if let Some(romfs_dir) = find_case_insensitive_entry(&dir, "romfs", true) {
+            let _ = collect_overlay_tree(&romfs_dir, "", &mut direct);
+        }
+        if let Some(layout_dir) = find_case_insensitive_entry(&dir, "layout", true) {
+            let _ = collect_overlay_tree(&layout_dir, "layout", &mut direct);
+        }
+        if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
+            if let Some(luma_romfs) = find_luma_title_subdir(&dir, &tid, "romfs") {
+                let _ = collect_overlay_tree(&luma_romfs, "", &mut direct);
+            }
+        }
+        if map_has_layout_overlay(&direct) {
+            merge_companion_overlays(resolved, direct, "romfs/".to_string(), None);
+            return Ok(());
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<(u8, String, PathBuf)> = Vec::new();
+        let mut archives: Vec<(u8, String, PathBuf)> = Vec::new();
+        for ent in entries.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') {
+                continue;
+            }
+            let lower = fname.to_ascii_lowercase();
+            let path = ent.path();
+            if path.is_dir() {
+                if !is_reserved_non_patch_subdir(&lower)
+                    && !is_extracted_3ds_dump(&path)
+                    && !looks_like_code_patch_path(&path)
+                {
+                    subdirs.push((companion_name_rank(&lower), fname, path));
+                }
+            } else if path.is_file()
+                && (lower.ends_with(".7z") || lower.ends_with(".zip"))
+                && looks_like_companion_romfs_archive(&path)
+            {
+                archives.push((companion_name_rank(&lower), fname, path));
+            }
+        }
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        archives.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // 2. Extracted sibling layout pack directory.
+        for (_, fname, subdir) in subdirs {
+            if let Ok(overlays) = collect_romfs_overlays_from_companion_dir(&subdir, program_id) {
+                if map_has_layout_overlay(&overlays) {
+                    merge_companion_overlays(resolved, overlays, fname, None);
+                    return Ok(());
+                }
+            }
+        }
+
+        // 3. Sibling `.7z` / `.zip` companion layout archive.
+        for (_, fname, arc_path) in archives {
+            let lower = fname.to_ascii_lowercase();
+            let guard = TempDirGuard::create("romfs")?;
+            let extracted_ok = if lower.ends_with(".7z") {
+                SevenZArchive::open(&arc_path)
+                    .and_then(|mut a| a.extract_to_dir(guard.path(), MAX_PATCH_ARCHIVE_TOTAL_BYTES))
+                    .is_ok()
+            } else {
+                ZipArchive::open(&arc_path)
+                    .and_then(|mut a| a.extract_to_dir(guard.path(), MAX_PATCH_ARCHIVE_TOTAL_BYTES))
+                    .is_ok()
+            };
+            if !extracted_ok {
+                continue;
+            }
+            let overlays = collect_romfs_overlays_from_companion_dir(guard.path(), program_id)?;
+            if map_has_layout_overlay(&overlays) {
+                merge_companion_overlays(resolved, overlays, fname, Some(guard));
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_hd_hud_overlays(resolved: &ResolvedCodePatch) -> Result<(), String> {
+    if resolved.variant == "hd_hud" && !has_layout_overlay(&resolved.romfs_overlays) {
+        return Err(missing_hd_hud_overlay_error(&resolved.name));
+    }
+    Ok(())
+}
+
+/// Resolve an explicitly specified code patch path (`.bps`/`.ips` file,
+/// extracted patch folder, or `.zip`/`.7z` code patch archive), pairing
+/// companion RomFS layout archives from `extra_search_dirs` when needed and
+/// refusing incomplete `hd_hud` variants that would crash on load.
+pub fn resolve_explicit_code_patch_in_dirs(
     patch_path: &Path,
     dump_path: Option<&Path>,
+    extra_search_dirs: &[PathBuf],
     code: &[u8],
     program_id: Option<u64>,
 ) -> Result<ResolvedCodePatch, String> {
     if !patch_path.exists() {
         return Err(format!("code patch not found: {}", patch_path.display()));
     }
-    if patch_path.is_dir() {
+    let mut resolved = if patch_path.is_dir() {
         let dir_label = patch_path.display().to_string();
-        return build_resolved_patch_from_dir(
+        build_resolved_patch_from_dir(
             patch_path,
             None,
             Some(&dir_label),
@@ -1625,35 +2132,61 @@ pub fn resolve_explicit_code_patch(
             code,
             program_id,
             None,
-        );
-    }
-    let is_zip = patch_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    if is_zip {
-        return resolve_code_patch_zip(patch_path, dump_path, code, program_id);
-    }
-    // IPS/IPS32 patches carry no source checksum: refuse an explicit flat .ips
-    // whose path explicitly scopes it to a different 3DS Title ID (region/title).
-    // BPS1 files verify exact source size + CRC-32 so shared-code regions work.
-    let is_ips = patch_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ips"));
-    if is_ips {
-        if let Some(id) = program_id {
-            let tid_lower = format!("{id:016x}");
-            if path_targets_other_title_id(patch_path, &tid_lower) {
-                return Err(format!(
-                    "code patch '{}' targets a different 3DS title ID than this dump ({id:016X}); \
-                     use a patch built for this game region or title",
-                    patch_path.display()
-                ));
+        )?
+    } else {
+        let ext = patch_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "zip" => resolve_code_patch_zip(patch_path, dump_path, code, program_id)?,
+            "7z" => resolve_code_patch_7z(patch_path, dump_path, code, program_id)?,
+            _ => {
+                // IPS/IPS32 patches carry no source checksum: refuse an explicit flat .ips
+                // whose path explicitly scopes it to a different 3DS Title ID (region/title).
+                // BPS1 files verify exact source size + CRC-32 so shared-code regions work.
+                if ext == "ips" {
+                    if let Some(id) = program_id {
+                        let tid_lower = format!("{id:016x}");
+                        if path_targets_other_title_id(patch_path, &tid_lower) {
+                            return Err(format!(
+                                "code patch '{}' targets a different 3DS title ID than this dump ({id:016X}); \
+                                 use a patch built for this game region or title",
+                                patch_path.display()
+                            ));
+                        }
+                    }
+                }
+                build_resolved_patch_from_flat_file(patch_path, dump_path, program_id)?
             }
         }
+    };
+
+    let mut companion_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(p) = parent_dir_or_dot(patch_path) {
+        companion_dirs.push(p.to_path_buf());
     }
-    build_resolved_patch_from_flat_file(patch_path, dump_path, program_id)
+    if let Some(dp) = dump_path {
+        if let Some(p) = parent_dir_or_dot(dp) {
+            companion_dirs.push(p.to_path_buf());
+        }
+    }
+    companion_dirs.extend_from_slice(extra_search_dirs);
+    try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
+    validate_hd_hud_overlays(&resolved)?;
+    Ok(resolved)
+}
+
+/// Resolve an explicitly specified code patch path: a `.bps`/`.ips` file,
+/// an extracted patch folder, or a `.zip`/`.7z` code patch archive.
+pub fn resolve_explicit_code_patch(
+    patch_path: &Path,
+    dump_path: Option<&Path>,
+    code: &[u8],
+    program_id: Option<u64>,
+) -> Result<ResolvedCodePatch, String> {
+    resolve_explicit_code_patch_in_dirs(patch_path, dump_path, &[], code, program_id)
 }
 
 fn is_reserved_non_patch_subdir(name_lower: &str) -> bool {
@@ -1676,7 +2209,7 @@ fn is_reserved_non_patch_subdir(name_lower: &str) -> bool {
     )
 }
 
-/// Fast non-fatal check for a code patch (`.bps`, valid `.ips`, code patch `.zip`,
+/// Fast non-fatal check for a code patch (`.bps`, valid `.ips`, code patch `.zip`/`.7z`,
 /// or extracted code patch folder) sitting in `dir`, returning its filename for
 /// helpful user guidance when no game dump or existing Switch install is found.
 pub fn find_code_patch_hint_in_dir(dir: &Path) -> Option<String> {
@@ -1700,7 +2233,9 @@ pub fn find_code_patch_hint_in_dir(dir: &Path) -> Option<String> {
             {
                 return Some(name);
             }
-            if lower.ends_with(".zip") && looks_like_code_patch_zip(&path) {
+            if (lower.ends_with(".zip") || lower.ends_with(".7z"))
+                && looks_like_code_patch_archive(&path)
+            {
                 return Some(name);
             }
         } else if path.is_dir()
@@ -1848,12 +2383,14 @@ fn find_flat_patch_in_dir(
 }
 
 /// Outcome of zero-terminal code patch auto-discovery, including any candidate
-/// patch files, folders, or `.zip` archives found in the search directories that
-/// were skipped because they target a different game region, revision, or title ID.
+/// patch files, folders, or `.zip`/`.7z` archives found in the search directories
+/// that were skipped because they target a different game region/revision/title ID
+/// or because an `hd_hud` variant lacked required companion RomFS layout files.
 #[derive(Debug)]
 pub struct CodePatchDiscovery {
     pub matched: Option<ResolvedCodePatch>,
     pub skipped_incompatible: Vec<String>,
+    pub skipped_missing_romfs: Vec<String>,
 }
 
 fn push_unique_label(out: &mut Vec<String>, label: String) {
@@ -1934,29 +2471,43 @@ fn collect_skipped_tid_scoped_patches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_patch_in_single_dir(
     dir: &Path,
+    all_search_dirs: &[PathBuf],
     dump_path: Option<&Path>,
     code: &[u8],
     program_id: Option<u64>,
     skipped: &mut Vec<String>,
+    skipped_missing_romfs: &mut Vec<String>,
 ) -> Result<Option<ResolvedCodePatch>, String> {
     if !dir.is_dir() {
         return Ok(None);
     }
 
+    let mut companion_dirs = Vec::with_capacity(all_search_dirs.len() + 1);
+    companion_dirs.push(dir.to_path_buf());
+    companion_dirs.extend_from_slice(all_search_dirs);
+
     // 1. Flat files and Luma3DS `luma/titles/<TITLE_ID>/code.{bps,ips}`.
     if let Some(flat) = find_flat_patch_in_dir(dir, code, program_id, skipped) {
-        return Ok(Some(build_resolved_patch_from_flat_file(
-            &flat, dump_path, program_id,
-        )?));
+        let mut resolved = build_resolved_patch_from_flat_file(&flat, dump_path, program_id)?;
+        try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
+        if validate_hd_hud_overlays(&resolved).is_ok() {
+            return Ok(Some(resolved));
+        }
+        let label = flat
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resolved.name.clone());
+        push_unique_label(skipped_missing_romfs, label);
     }
 
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(None);
     };
     let mut subdirs: Vec<PathBuf> = Vec::new();
-    let mut zips: Vec<PathBuf> = Vec::new();
+    let mut archives: Vec<PathBuf> = Vec::new();
     for ent in entries.flatten() {
         let fname = ent.file_name().to_string_lossy().into_owned();
         if fname.starts_with('.') {
@@ -1968,12 +2519,12 @@ fn discover_patch_in_single_dir(
             if !is_reserved_non_patch_subdir(&lower) && !is_extracted_3ds_dump(&path) {
                 subdirs.push(path);
             }
-        } else if path.is_file() && lower.ends_with(".zip") {
-            zips.push(path);
+        } else if path.is_file() && (lower.ends_with(".zip") || lower.ends_with(".7z")) {
+            archives.push(path);
         }
     }
     subdirs.sort();
-    zips.sort();
+    archives.sort();
 
     // 2. Extracted patch subfolders (e.g. `mod_v1.5/`, `patch/`, multi-revision `v100/`/`v110/`).
     for subdir in subdirs {
@@ -2004,7 +2555,15 @@ fn discover_patch_in_single_dir(
                         resolved.romfs_overlays = merged.into_iter().collect();
                     }
                 }
-                return Ok(Some(resolved));
+                try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
+                if validate_hd_hud_overlays(&resolved).is_ok() {
+                    return Ok(Some(resolved));
+                }
+                let label = subdir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| resolved.name.clone());
+                push_unique_label(skipped_missing_romfs, label);
             }
             Err(_) => {
                 if looks_like_code_patch_path(&subdir) {
@@ -2017,14 +2576,36 @@ fn discover_patch_in_single_dir(
         }
     }
 
-    // 3. Unextracted `.zip` code patch archives (ignoring ROM/release ZIPs via Central Directory).
-    for zip_path in zips {
-        if zip_patch_matches_code(&zip_path, code, program_id) {
-            if let Ok(resolved) = resolve_code_patch_zip(&zip_path, dump_path, code, program_id) {
-                return Ok(Some(resolved));
+    // 3. Unextracted `.zip` and `.7z` code patch archives (ignoring ROM/release archives via header).
+    for arc_path in archives {
+        let is_7z = arc_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("7z"));
+        let matches = if is_7z {
+            sevenz_patch_matches_code(&arc_path, code, program_id)
+        } else {
+            zip_patch_matches_code(&arc_path, code, program_id)
+        };
+        if matches {
+            let resolved_res = if is_7z {
+                resolve_code_patch_7z(&arc_path, dump_path, code, program_id)
+            } else {
+                resolve_code_patch_zip(&arc_path, dump_path, code, program_id)
+            };
+            if let Ok(mut resolved) = resolved_res {
+                try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
+                if validate_hd_hud_overlays(&resolved).is_ok() {
+                    return Ok(Some(resolved));
+                }
+                let label = arc_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| resolved.name.clone());
+                push_unique_label(skipped_missing_romfs, label);
             }
-        } else if looks_like_code_patch_zip(&zip_path) {
-            if let Some(name) = zip_path
+        } else if looks_like_code_patch_archive(&arc_path) {
+            if let Some(name) = arc_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
             {
@@ -2039,7 +2620,8 @@ fn discover_patch_in_single_dir(
 }
 
 /// Zero-terminal auto-discovery for optional Luma3DS `.bps` / `.ips` code patches,
-/// also returning the names of any incompatible patch files/folders/`.zip`s skipped.
+/// also returning the names of any incompatible patch files/folders/`.zip`/`.7z` skipped
+/// and any `hd_hud` patches skipped because companion RomFS layouts were missing.
 pub fn discover_code_patch_detailed(
     dump_path: Option<&Path>,
     extra_search_dirs: &[PathBuf],
@@ -2047,11 +2629,24 @@ pub fn discover_code_patch_detailed(
     program_id: Option<u64>,
 ) -> Result<CodePatchDiscovery, String> {
     let mut skipped_incompatible = Vec::new();
+    let mut skipped_missing_romfs = Vec::new();
+
+    let mut raw_search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dp) = dump_path {
+        if let Some(parent_dir) = parent_dir_or_dot(dp) {
+            raw_search_dirs.push(parent_dir.to_path_buf());
+        }
+    }
+    raw_search_dirs.extend_from_slice(extra_search_dirs);
+    let search_dirs = deduplicate_dirs(&raw_search_dirs);
+
     if let Some(dp) = dump_path.filter(|p| p.is_dir()) {
         let code_crc = crc32_ieee(code);
         let tid_lower = program_id.map(|id| format!("{id:016x}"));
         let tid_bps = tid_lower.as_deref().map(|t| format!("{t}.bps"));
         let tid_ips = tid_lower.as_deref().map(|t| format!("{t}.ips"));
+        let mut dump_companion_dirs = vec![dp.to_path_buf()];
+        dump_companion_dirs.extend_from_slice(&search_dirs);
         for name in [tid_bps.as_deref(), Some("code.bps")].into_iter().flatten() {
             if let Some(found) = find_case_insensitive_entry(dp, name, false) {
                 let label = found
@@ -2060,78 +2655,70 @@ pub fn discover_code_patch_detailed(
                     .unwrap_or_else(|| name.to_string());
                 if let Some(ok) = check_flat_bps_candidate(
                     found,
-                    label,
+                    label.clone(),
                     code.len(),
                     code_crc,
                     &mut skipped_incompatible,
                 ) {
-                    return Ok(CodePatchDiscovery {
-                        matched: Some(build_resolved_patch_from_flat_file(
-                            &ok,
-                            Some(dp),
-                            program_id,
-                        )?),
-                        skipped_incompatible: Vec::new(),
-                    });
+                    let mut resolved =
+                        build_resolved_patch_from_flat_file(&ok, Some(dp), program_id)?;
+                    try_pair_companion_romfs_overlays(
+                        &mut resolved,
+                        &dump_companion_dirs,
+                        program_id,
+                    )?;
+                    if validate_hd_hud_overlays(&resolved).is_ok() {
+                        return Ok(CodePatchDiscovery {
+                            matched: Some(resolved),
+                            skipped_incompatible: Vec::new(),
+                            skipped_missing_romfs: Vec::new(),
+                        });
+                    }
+                    push_unique_label(&mut skipped_missing_romfs, label);
                 }
             }
         }
         for name in [tid_ips.as_deref(), Some("code.ips")].into_iter().flatten() {
             if let Some(found) = find_case_insensitive_entry(dp, name, false) {
                 if file_has_ips_magic(&found) {
-                    return Ok(CodePatchDiscovery {
-                        matched: Some(build_resolved_patch_from_flat_file(
-                            &found,
-                            Some(dp),
-                            program_id,
-                        )?),
-                        skipped_incompatible: Vec::new(),
-                    });
+                    let label = found
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| name.to_string());
+                    let mut resolved =
+                        build_resolved_patch_from_flat_file(&found, Some(dp), program_id)?;
+                    try_pair_companion_romfs_overlays(
+                        &mut resolved,
+                        &dump_companion_dirs,
+                        program_id,
+                    )?;
+                    if validate_hd_hud_overlays(&resolved).is_ok() {
+                        return Ok(CodePatchDiscovery {
+                            matched: Some(resolved),
+                            skipped_incompatible: Vec::new(),
+                            skipped_missing_romfs: Vec::new(),
+                        });
+                    }
+                    push_unique_label(&mut skipped_missing_romfs, label);
                 }
             }
         }
     }
 
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |cand: &Path| {
-        if !cand.is_dir() {
-            return;
-        }
-        let canon = fs::canonicalize(cand).ok();
-        let already = search_dirs.iter().any(|existing| {
-            if existing == cand {
-                return true;
-            }
-            match (&canon, fs::canonicalize(existing).ok()) {
-                (Some(a), Some(b)) => a == &b,
-                _ => false,
-            }
-        });
-        if !already {
-            search_dirs.push(cand.to_path_buf());
-        }
-    };
-
-    if let Some(dp) = dump_path {
-        if let Some(parent_dir) = parent_dir_or_dot(dp) {
-            push_unique(parent_dir);
-        }
-    }
-    for dir in extra_search_dirs {
-        push_unique(dir);
-    }
-
     for dir in &search_dirs {
         if let Some(found) = discover_patch_in_single_dir(
             dir,
+            &search_dirs,
             dump_path,
             code,
             program_id,
             &mut skipped_incompatible,
+            &mut skipped_missing_romfs,
         )? {
             return Ok(CodePatchDiscovery {
                 matched: Some(found),
                 skipped_incompatible: Vec::new(),
+                skipped_missing_romfs: Vec::new(),
             });
         }
     }
@@ -2139,6 +2726,7 @@ pub fn discover_code_patch_detailed(
     Ok(CodePatchDiscovery {
         matched: None,
         skipped_incompatible,
+        skipped_missing_romfs,
     })
 }
 
@@ -2153,7 +2741,7 @@ pub fn discover_code_patch_detailed(
 /// In each directory, searches:
 ///   - Flat `<TITLE_ID>.bps`/`.ips`, `luma/titles/<TITLE_ID>/code.bps`/`.ips`, `code.bps`/`.ips`.
 ///   - Direct child extracted patch folders (matching exact revision via BPS1 size + CRC-32).
-///   - Direct child `.zip` code patch archives (safely skipping ROM and release ZIPs).
+///   - Direct child `.zip` and `.7z` code patch archives (safely skipping ROM and release archives).
 pub fn discover_code_patch(
     dump_path: Option<&Path>,
     extra_search_dirs: &[PathBuf],
@@ -2779,6 +3367,226 @@ mod tests {
         assert_eq!(parent_dir_or_dot(Path::new("code.bps")), Some(Path::new(".")));
         assert_eq!(parent_dir_or_dot(Path::new("sub/code.bps")), Some(Path::new("sub")));
         assert_eq!(parent_dir_or_dot(Path::new("/")), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_discovers_7z_patches_prefers_exheader_legacy_and_ignores_rom_7z() {
+        use crate::sevenz_read::build_store_7z;
+
+        let root = tmp_dir("discover_7z_and_legacy_exh");
+        let dump_dir = root.join("dump_area");
+        let tool_dir = root.join("tool_area");
+        fs::create_dir_all(&dump_dir).unwrap();
+        fs::create_dir_all(&tool_dir).unwrap();
+        let dump_file = dump_dir.join("game.3ds");
+        fs::write(&dump_file, b"stub").unwrap();
+
+        let code_v100 = b"ORIGINAL_V100_CODE_BYTES_7Z".to_vec();
+        let code_v110 = b"ORIGINAL_V110_CODE_BYTES_7Z".to_vec();
+        let target = b"PATCHED__V110_CODE_BYTES_7Z".to_vec();
+        let p100 = build_test_bps(&code_v100, &target);
+        let p110 = build_test_bps(&code_v110, &target);
+        let tid = Some(0x0004_0000_00F0_0055u64);
+
+        // Decoy ROM .7z must never be treated as a code patch archive.
+        let rom_7z = build_store_7z(&[("game.3ds", b"ROMBYTES"), ("readme.txt", b"info")]);
+        let rom_7z_path = tool_dir.join("SampleGame.7z");
+        fs::write(&rom_7z_path, &rom_7z).unwrap();
+        assert!(!looks_like_code_patch_7z(&rom_7z_path));
+        assert!(!looks_like_code_patch_archive(&rom_7z_path));
+        assert!(!looks_like_code_patch_path(&rom_7z_path));
+
+        // Multi-revision .7z with both `exheader_legacy.bin` and `exheader.bin` in v110/3ds/.
+        let mut legacy_exh = vec![0x11u8; 0x400];
+        legacy_exh[0x00..0x06].copy_from_slice(b"LEGACY");
+        let mut modern_exh = vec![0x22u8; 0x400];
+        modern_exh[0x00..0x06].copy_from_slice(b"MODERN");
+        let patch_7z = build_store_7z(&[
+            ("v100/3ds/code.bps", &p100),
+            ("v110/citra/code.bps", &p110),
+            ("v110/3ds/code_faster_aim.bps", &p110),
+            ("v110/3ds/code.bps", &p110),
+            ("v110/3ds/exheader.bin", &modern_exh),
+            ("v110/3ds/exheader_legacy.bin", &legacy_exh),
+        ]);
+        let patch_7z_path = tool_dir.join("sample_mod_v1.5.7z");
+        fs::write(&patch_7z_path, &patch_7z).unwrap();
+        assert!(looks_like_code_patch_7z(&patch_7z_path));
+        assert!(looks_like_code_patch_archive(&patch_7z_path));
+        assert!(looks_like_code_patch_path(&patch_7z_path));
+        assert_eq!(
+            find_code_patch_hint_in_dir(&tool_dir).as_deref(),
+            Some("sample_mod_v1.5.7z")
+        );
+
+        let found = discover_code_patch(
+            Some(&dump_file),
+            std::slice::from_ref(&tool_dir),
+            &code_v110,
+            tid,
+        )
+        .expect("discover 7z")
+        .expect("must match v110 in 7z");
+        assert_eq!(found.name, "sample_mod_v1.5");
+        assert_eq!(found.patch_file, "v110/3ds/code.bps");
+        assert_eq!(found.variant, "base");
+        assert_eq!(found.patch_bytes, p110);
+        assert_eq!(
+            found.companion_exheader.as_deref(),
+            Some(legacy_exh.as_slice()),
+            "must prefer exheader_legacy.bin over exheader.bin"
+        );
+        drop(found);
+
+        // Explicit .7z mismatch names original .7z file and never leaks temp dir.
+        let err = resolve_explicit_code_patch(&patch_7z_path, None, b"WRONG_REGION_CODE", tid)
+            .unwrap_err();
+        assert!(err.contains("sample_mod_v1.5.7z"), "{err}");
+        assert!(
+            !err.contains("starboard_patch_7z_"),
+            "must not leak temp dir: {err}"
+        );
+
+        // Flat code.bps + exheader_legacy.bin directly inside an extracted dump folder
+        // (alongside the dump's own vanilla exheader.bin) must pick exheader_legacy.bin!
+        let ext_dump = root.join("extracted_dump");
+        fs::create_dir_all(ext_dump.join("exefs")).unwrap();
+        fs::write(ext_dump.join("code.bin"), &code_v110).unwrap();
+        fs::write(ext_dump.join("exheader.bin"), &modern_exh).unwrap();
+        fs::write(ext_dump.join("romfs.bin"), b"romfs").unwrap();
+        fs::write(ext_dump.join("exefs/icon"), b"icon").unwrap();
+        fs::write(ext_dump.join("code.bps"), &p110).unwrap();
+        fs::write(ext_dump.join("exheader_legacy.bin"), &legacy_exh).unwrap();
+
+        let flat_found = discover_code_patch(Some(&ext_dump), &[], &code_v110, tid)
+            .expect("discover flat in extracted dump")
+            .expect("must match flat code.bps");
+        assert_eq!(
+            flat_found.companion_exheader.as_deref(),
+            Some(legacy_exh.as_slice())
+        );
+
+        // Luma3DS Title-ID-scoped .ips + exheader_legacy.bin inside .7z matches right TID only.
+        let luma_7z_dir = root.join("luma_7z");
+        fs::create_dir_all(&luma_7z_dir).unwrap();
+        let ips_bytes = b"PATCH\x00\x00\x00\x00\x04\x11\x22\x33\x44EOF";
+        let luma_7z = build_store_7z(&[
+            ("luma/titles/0004000000f00055/code.ips", ips_bytes),
+            ("luma/titles/0004000000f00055/exheader_legacy.bin", &legacy_exh),
+        ]);
+        let luma_7z_path = luma_7z_dir.join("tid_scoped.7z");
+        fs::write(&luma_7z_path, &luma_7z).unwrap();
+
+        let other_tid = Some(0x0004_0000_00F0_0099u64);
+        assert!(!sevenz_patch_matches_code(&luma_7z_path, &code_v110, other_tid));
+        assert!(sevenz_patch_matches_code(&luma_7z_path, &code_v110, tid));
+        let luma_res = resolve_explicit_code_patch(&luma_7z_path, None, &code_v110, tid)
+            .expect("resolve tid-matched luma 7z");
+        assert_eq!(
+            luma_res.companion_exheader.as_deref(),
+            Some(legacy_exh.as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hd_hud_auto_pairs_companion_romfs_archive_and_guards_missing_layout() {
+        use crate::sevenz_read::build_store_7z;
+
+        let root = tmp_dir("hd_hud_companion_guard");
+        let code = b"ORIGINAL_GAME_CODE_FOR_HD_HUD".to_vec();
+        let target = b"PATCHED__GAME_CODE_FOR_HD_HUD".to_vec();
+        let bps = build_test_bps(&code, &target);
+        let tid = Some(0x0004_0000_00F0_0077u64);
+
+        // 1. Standalone HD HUD .7z WITHOUT any romfs/layout/ entries inside.
+        let hd_7z = build_store_7z(&[("v100/3ds/code.bps", &bps)]);
+        let hd_7z_path = root.join("sample_mod_v1.5_plus_hd_hud.7z");
+        fs::write(&hd_7z_path, &hd_7z).unwrap();
+
+        // Explicit resolve MUST refuse to proceed without companion layout files.
+        let err = resolve_explicit_code_patch(&hd_7z_path, None, &code, tid).unwrap_err();
+        assert!(err.contains("HD HUD"), "{err}");
+        assert!(err.contains("romfs/layout"), "{err}");
+        assert!(err.contains("crash"), "{err}");
+
+        // Auto-discovery MUST skip it and report it in `skipped_missing_romfs`.
+        let disc_missing =
+            discover_code_patch_detailed(None, std::slice::from_ref(&root), &code, tid)
+                .expect("discover missing romfs");
+        assert!(disc_missing.matched.is_none());
+        assert_eq!(
+            disc_missing.skipped_missing_romfs,
+            vec!["sample_mod_v1.5_plus_hd_hud.7z".to_string()]
+        );
+
+        // 2. If a standard (non-HD-HUD) patch sits next to the incomplete HD HUD archive,
+        //    auto-discovery skips the incomplete HD HUD archive and picks the working standard one!
+        let std_7z = build_store_7z(&[("v100/3ds/code.bps", &bps)]);
+        let std_7z_path = root.join("z_sample_mod_v1.5.7z");
+        fs::write(&std_7z_path, &std_7z).unwrap();
+        let disc_fallback =
+            discover_code_patch_detailed(None, std::slice::from_ref(&root), &code, tid)
+                .expect("discover fallback standard");
+        let matched_std = disc_fallback
+            .matched
+            .expect("must fall through to standard patch");
+        assert_eq!(matched_std.name, "z_sample_mod_v1.5");
+        assert_eq!(matched_std.variant, "base");
+        assert!(matched_std.romfs_overlays.is_empty());
+
+        // 3. Place a sibling companion layout .7z (`romfs/layout/hud_main.gar` + `readme.txt`).
+        let layout_7z = build_store_7z(&[
+            ("romfs/layout/hud_main.gar", b"BIG_SCREEN_LAYOUT_BYTES"),
+            ("readme.txt", b"ignored non-romfs doc"),
+        ]);
+        let layout_7z_path = root.join("sample_big_screen_layout_nintendo.7z");
+        fs::write(&layout_7z_path, &layout_7z).unwrap();
+        assert!(looks_like_companion_romfs_archive(&layout_7z_path));
+        assert!(!looks_like_code_patch_7z(&layout_7z_path));
+
+        // Base patch MUST NOT erroneously pair the HD HUD layout archive!
+        let explicit_std = resolve_explicit_code_patch(&std_7z_path, None, &code, tid)
+            .expect("resolve explicit base with sibling layout");
+        assert_eq!(explicit_std.variant, "base");
+        assert!(explicit_std.romfs_overlays.is_empty());
+        assert_eq!(explicit_std.companion_romfs_source, None);
+
+        // Remove standard patch -> HD HUD patch auto-pairs the sibling layout .7z!
+        fs::remove_file(&std_7z_path).unwrap();
+        let paired_auto = discover_code_patch_detailed(
+            None,
+            std::slice::from_ref(&root),
+            &code,
+            tid,
+        )
+        .expect("discover auto-paired hd_hud")
+        .matched
+        .expect("must pair sibling layout archive");
+        assert_eq!(paired_auto.variant, "hd_hud");
+        assert_eq!(
+            paired_auto.companion_romfs_source.as_deref(),
+            Some("sample_big_screen_layout_nintendo.7z")
+        );
+        assert_eq!(paired_auto.romfs_overlays.len(), 1);
+        assert_eq!(paired_auto.romfs_overlays[0].0, "layout/hud_main.gar");
+        assert_eq!(
+            fs::read(&paired_auto.romfs_overlays[0].1).unwrap(),
+            b"BIG_SCREEN_LAYOUT_BYTES"
+        );
+        drop(paired_auto);
+
+        // Explicit resolve on the HD HUD .7z ALSO auto-pairs from its parent dir.
+        let paired_explicit = resolve_explicit_code_patch(&hd_7z_path, None, &code, tid)
+            .expect("explicit hd_hud pairs sibling layout");
+        assert_eq!(
+            paired_explicit.companion_romfs_source.as_deref(),
+            Some("sample_big_screen_layout_nintendo.7z")
+        );
+        assert_eq!(paired_explicit.romfs_overlays.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }
