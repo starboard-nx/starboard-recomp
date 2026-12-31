@@ -1028,6 +1028,8 @@ pub struct ResolvedCodePatch {
     pub companion_exheader: Option<Vec<u8>>,
     /// Companion RomFS overlay files as `(relative_unix_path, host_source_path)`.
     pub romfs_overlays: Vec<(String, PathBuf)>,
+    /// Companion code-patch-scoped texture pack files as `(relative_unix_path, host_source_path)`.
+    pub texture_overlays: Vec<(String, PathBuf)>,
     /// Display name of any sibling companion RomFS overlay archive/folder auto-paired with this patch.
     pub companion_romfs_source: Option<String>,
     /// Keeps any temporary archive extraction directories alive until dropped.
@@ -1542,6 +1544,28 @@ fn collect_romfs_overlays_in_mod_root(
     Ok(overlays.into_iter().collect())
 }
 
+fn collect_texture_overlays_in_mod_root(
+    effective_root: &Path,
+    patch_path: &Path,
+    program_id: Option<u64>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut textures: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let patch_dir = patch_path.parent().unwrap_or(effective_root);
+    let chain = ancestor_chain(effective_root, patch_dir);
+
+    for dir in &chain {
+        if let Some(tex_dir) = find_case_insensitive_entry(dir, "textures", true) {
+            collect_overlay_tree(&tex_dir, "", &mut textures)?;
+        }
+    }
+    if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
+        if let Some(luma_tex) = find_luma_title_subdir(effective_root, &tid, "textures") {
+            collect_overlay_tree(&luma_tex, "", &mut textures)?;
+        }
+    }
+    Ok(textures.into_iter().collect())
+}
+
 fn build_resolved_patch_from_dir(
     root: &Path,
     outer_name: Option<&str>,
@@ -1606,6 +1630,8 @@ fn build_resolved_patch_from_dir(
         program_id,
         hd_hud_hint,
     )?;
+    let texture_overlays =
+        collect_texture_overlays_in_mod_root(&effective_root, &patch_path, program_id)?;
 
     let variant = if hd_hud_hint { "hd_hud" } else { "base" }.to_string();
 
@@ -1617,6 +1643,7 @@ fn build_resolved_patch_from_dir(
         patch_bytes,
         companion_exheader,
         romfs_overlays,
+        texture_overlays,
         companion_romfs_source: None,
         _temp_dirs: temp_guard.into_iter().collect(),
     })
@@ -1668,6 +1695,15 @@ fn build_resolved_patch_from_flat_file(
     }
     .to_string();
 
+    let mut texture_overlays: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Some(patch_dir) = parent_dir_or_dot(patch_path) {
+        if let Some(tid) = program_id.map(|id| format!("{id:016x}")) {
+            if let Some(luma_tex) = find_luma_title_subdir(patch_dir, &tid, "textures") {
+                collect_overlay_tree(&luma_tex, "", &mut texture_overlays)?;
+            }
+        }
+    }
+
     Ok(ResolvedCodePatch {
         name: patch_filename.clone(),
         patch_file: patch_filename.clone(),
@@ -1676,6 +1712,7 @@ fn build_resolved_patch_from_flat_file(
         patch_bytes,
         companion_exheader,
         romfs_overlays: overlays.into_iter().collect(),
+        texture_overlays: texture_overlays.into_iter().collect(),
         companion_romfs_source: None,
         _temp_dirs: Vec::new(),
     })
@@ -2389,6 +2426,10 @@ fn find_flat_patch_in_dir(
 #[derive(Debug)]
 pub struct CodePatchDiscovery {
     pub matched: Option<ResolvedCodePatch>,
+    /// Optional companion `hd_hud` variant discovered alongside a `base` code patch
+    /// so setup can stage `game/patches/code_patch/` (base) and
+    /// `game/patches/code_patch_hdhud/` (HD HUD) side-by-side.
+    pub matched_hd_hud: Option<ResolvedCodePatch>,
     pub skipped_incompatible: Vec<String>,
     pub skipped_missing_romfs: Vec<String>,
 }
@@ -2471,18 +2512,34 @@ fn collect_skipped_tid_scoped_patches(
     }
 }
 
+fn record_discovered_patch(
+    resolved: ResolvedCodePatch,
+    base_match: &mut Option<ResolvedCodePatch>,
+    hd_hud_match: &mut Option<ResolvedCodePatch>,
+) {
+    if resolved.variant == "hd_hud" {
+        if hd_hud_match.is_none() {
+            *hd_hud_match = Some(resolved);
+        }
+    } else if base_match.is_none() {
+        *base_match = Some(resolved);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn discover_patch_in_single_dir(
+fn discover_patches_in_single_dir(
     dir: &Path,
     all_search_dirs: &[PathBuf],
     dump_path: Option<&Path>,
     code: &[u8],
     program_id: Option<u64>,
+    base_match: &mut Option<ResolvedCodePatch>,
+    hd_hud_match: &mut Option<ResolvedCodePatch>,
     skipped: &mut Vec<String>,
     skipped_missing_romfs: &mut Vec<String>,
-) -> Result<Option<ResolvedCodePatch>, String> {
-    if !dir.is_dir() {
-        return Ok(None);
+) -> Result<(), String> {
+    if !dir.is_dir() || (base_match.is_some() && hd_hud_match.is_some()) {
+        return Ok(());
     }
 
     let mut companion_dirs = Vec::with_capacity(all_search_dirs.len() + 1);
@@ -2494,17 +2551,21 @@ fn discover_patch_in_single_dir(
         let mut resolved = build_resolved_patch_from_flat_file(&flat, dump_path, program_id)?;
         try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
         if validate_hd_hud_overlays(&resolved).is_ok() {
-            return Ok(Some(resolved));
+            record_discovered_patch(resolved, base_match, hd_hud_match);
+            if base_match.is_some() && hd_hud_match.is_some() {
+                return Ok(());
+            }
+        } else {
+            let label = flat
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| resolved.name.clone());
+            push_unique_label(skipped_missing_romfs, label);
         }
-        let label = flat
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| resolved.name.clone());
-        push_unique_label(skipped_missing_romfs, label);
     }
 
     let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(None);
+        return Ok(());
     };
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut archives: Vec<PathBuf> = Vec::new();
@@ -2528,6 +2589,9 @@ fn discover_patch_in_single_dir(
 
     // 2. Extracted patch subfolders (e.g. `mod_v1.5/`, `patch/`, multi-revision `v100/`/`v110/`).
     for subdir in subdirs {
+        if base_match.is_some() && hd_hud_match.is_some() {
+            return Ok(());
+        }
         match build_resolved_patch_from_dir(&subdir, None, None, dump_path, code, program_id, None)
         {
             Ok(mut resolved) => {
@@ -2557,13 +2621,14 @@ fn discover_patch_in_single_dir(
                 }
                 try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
                 if validate_hd_hud_overlays(&resolved).is_ok() {
-                    return Ok(Some(resolved));
+                    record_discovered_patch(resolved, base_match, hd_hud_match);
+                } else {
+                    let label = subdir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| resolved.name.clone());
+                    push_unique_label(skipped_missing_romfs, label);
                 }
-                let label = subdir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| resolved.name.clone());
-                push_unique_label(skipped_missing_romfs, label);
             }
             Err(_) => {
                 if looks_like_code_patch_path(&subdir) {
@@ -2578,6 +2643,9 @@ fn discover_patch_in_single_dir(
 
     // 3. Unextracted `.zip` and `.7z` code patch archives (ignoring ROM/release archives via header).
     for arc_path in archives {
+        if base_match.is_some() && hd_hud_match.is_some() {
+            return Ok(());
+        }
         let is_7z = arc_path
             .extension()
             .and_then(|s| s.to_str())
@@ -2596,13 +2664,14 @@ fn discover_patch_in_single_dir(
             if let Ok(mut resolved) = resolved_res {
                 try_pair_companion_romfs_overlays(&mut resolved, &companion_dirs, program_id)?;
                 if validate_hd_hud_overlays(&resolved).is_ok() {
-                    return Ok(Some(resolved));
+                    record_discovered_patch(resolved, base_match, hd_hud_match);
+                } else {
+                    let label = arc_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| resolved.name.clone());
+                    push_unique_label(skipped_missing_romfs, label);
                 }
-                let label = arc_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| resolved.name.clone());
-                push_unique_label(skipped_missing_romfs, label);
             }
         } else if looks_like_code_patch_archive(&arc_path) {
             if let Some(name) = arc_path
@@ -2616,7 +2685,7 @@ fn discover_patch_in_single_dir(
 
     collect_skipped_tid_scoped_patches(dir, program_id, skipped);
 
-    Ok(None)
+    Ok(())
 }
 
 /// Zero-terminal auto-discovery for optional Luma3DS `.bps` / `.ips` code patches,
@@ -2630,6 +2699,8 @@ pub fn discover_code_patch_detailed(
 ) -> Result<CodePatchDiscovery, String> {
     let mut skipped_incompatible = Vec::new();
     let mut skipped_missing_romfs = Vec::new();
+    let mut base_match: Option<ResolvedCodePatch> = None;
+    let mut hd_hud_match: Option<ResolvedCodePatch> = None;
 
     let mut raw_search_dirs: Vec<PathBuf> = Vec::new();
     if let Some(dp) = dump_path {
@@ -2668,63 +2739,74 @@ pub fn discover_code_patch_detailed(
                         program_id,
                     )?;
                     if validate_hd_hud_overlays(&resolved).is_ok() {
-                        return Ok(CodePatchDiscovery {
-                            matched: Some(resolved),
-                            skipped_incompatible: Vec::new(),
-                            skipped_missing_romfs: Vec::new(),
-                        });
+                        record_discovered_patch(resolved, &mut base_match, &mut hd_hud_match);
+                        break;
                     }
                     push_unique_label(&mut skipped_missing_romfs, label);
                 }
             }
         }
-        for name in [tid_ips.as_deref(), Some("code.ips")].into_iter().flatten() {
-            if let Some(found) = find_case_insensitive_entry(dp, name, false) {
-                if file_has_ips_magic(&found) {
-                    let label = found
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| name.to_string());
-                    let mut resolved =
-                        build_resolved_patch_from_flat_file(&found, Some(dp), program_id)?;
-                    try_pair_companion_romfs_overlays(
-                        &mut resolved,
-                        &dump_companion_dirs,
-                        program_id,
-                    )?;
-                    if validate_hd_hud_overlays(&resolved).is_ok() {
-                        return Ok(CodePatchDiscovery {
-                            matched: Some(resolved),
-                            skipped_incompatible: Vec::new(),
-                            skipped_missing_romfs: Vec::new(),
-                        });
+        if base_match.is_none() && hd_hud_match.is_none() {
+            for name in [tid_ips.as_deref(), Some("code.ips")].into_iter().flatten() {
+                if let Some(found) = find_case_insensitive_entry(dp, name, false) {
+                    if file_has_ips_magic(&found) {
+                        let label = found
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.to_string());
+                        let mut resolved =
+                            build_resolved_patch_from_flat_file(&found, Some(dp), program_id)?;
+                        try_pair_companion_romfs_overlays(
+                            &mut resolved,
+                            &dump_companion_dirs,
+                            program_id,
+                        )?;
+                        if validate_hd_hud_overlays(&resolved).is_ok() {
+                            record_discovered_patch(resolved, &mut base_match, &mut hd_hud_match);
+                            break;
+                        }
+                        push_unique_label(&mut skipped_missing_romfs, label);
                     }
-                    push_unique_label(&mut skipped_missing_romfs, label);
                 }
             }
         }
     }
 
     for dir in &search_dirs {
-        if let Some(found) = discover_patch_in_single_dir(
+        discover_patches_in_single_dir(
             dir,
             &search_dirs,
             dump_path,
             code,
             program_id,
+            &mut base_match,
+            &mut hd_hud_match,
             &mut skipped_incompatible,
             &mut skipped_missing_romfs,
-        )? {
-            return Ok(CodePatchDiscovery {
-                matched: Some(found),
-                skipped_incompatible: Vec::new(),
-                skipped_missing_romfs: Vec::new(),
-            });
+        )?;
+        if base_match.is_some() && hd_hud_match.is_some() {
+            break;
         }
+    }
+
+    let (matched, matched_hd_hud) = match (base_match, hd_hud_match) {
+        (Some(base), Some(hd)) => (Some(base), Some(hd)),
+        (Some(base), None) => (Some(base), None),
+        (None, Some(hd)) => (Some(hd), None),
+        (None, None) => (None, None),
+    };
+    if matched.is_some() {
+        return Ok(CodePatchDiscovery {
+            matched,
+            matched_hd_hud,
+            skipped_incompatible: Vec::new(),
+            skipped_missing_romfs: Vec::new(),
+        });
     }
 
     Ok(CodePatchDiscovery {
         matched: None,
+        matched_hd_hud: None,
         skipped_incompatible,
         skipped_missing_romfs,
     })

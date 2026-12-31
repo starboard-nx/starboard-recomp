@@ -930,6 +930,148 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn switch_setup_and_fast_patch_stage_base_hdhud_slots_and_companion_textures() {
+        let dir = tmp_dir("switch_dual_variant_hdhud_e2e");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        let mut base_code = code.clone();
+        base_code[0..4].copy_from_slice(&0xE3A0_0011u32.to_le_bytes());
+        let bps_base = build_bps1_patch(&code, &base_code);
+
+        let mut hd_code = code.clone();
+        hd_code[0..4].copy_from_slice(&0xE3A0_0022u32.to_le_bytes());
+        let bps_hd = build_bps1_patch(&code, &hd_code);
+
+        let tool_dir = dir.join("tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+
+        // Base patch archive includes a code-patch-scoped companion texture pack under textures/.
+        let base_7z = sevenz_read::build_store_7z(&[
+            ("v110/3ds/code.bps", &bps_base),
+            (
+                "textures/HD HUD/pack.json",
+                b"{\"name\":\"HD HUD\",\"author\":\"Test\"}",
+            ),
+            ("textures/HD HUD/tex1_16x16_test.png", b"FAKE_PNG_DATA"),
+        ]);
+        fs::write(tool_dir.join("example_mod_v1.5.7z"), &base_7z).unwrap();
+
+        // Companion HD HUD patch archive + paired layout RomFS archive.
+        let hd_7z = sevenz_read::build_store_7z(&[("v110/3ds/code.bps", &bps_hd)]);
+        let hd_7z_path = tool_dir.join("example_mod_v1.5_plus_hd_hud.7z");
+        fs::write(&hd_7z_path, &hd_7z).unwrap();
+        let layout_7z = sevenz_read::build_store_7z(&[(
+            "romfs/layout/hud_overlay.gar",
+            b"HD_HUD_LAYOUT_DATA",
+        )]);
+        fs::write(tool_dir.join("example_big_screen_layout.7z"), &layout_7z).unwrap();
+
+        // 1. Full dual-payload setup stages BOTH code_patch/ (base + textures/) and
+        //    code_patch_hdhud/ (hd_hud + romfs/layout/), leaving config/code_patch_hd_hud unset.
+        let sd_root = dir.join("sd");
+        let summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_root.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![tool_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.5.0".to_string()),
+            shader_pack_tool: None,
+            extra_fragment_states_path: None,
+            skip_shaders: true,
+        })
+        .expect("dual-variant setup");
+
+        let install_dir = sd_root.join("switch/demo");
+        let game_dir = install_dir.join("game");
+        let base_slot = game_dir.join("patches/code_patch");
+        let hdhud_slot = game_dir.join("patches/code_patch_hdhud");
+
+        assert_eq!(summary.code_patch_variant.as_deref(), Some("base"));
+        assert_eq!(summary.code_patch_texture_files, 2);
+        assert_eq!(summary.code_patch_hdhud_slot_dir.as_deref(), Some(hdhud_slot.as_path()));
+        assert_eq!(summary.code_patch_hdhud_romfs_files, 1);
+        assert!(summary.code_patch_hdhud_functions > 0);
+        assert_eq!(fs::read(game_dir.join("code.bin")).unwrap(), code);
+        assert_eq!(fs::read(base_slot.join("code.bin")).unwrap(), base_code);
+        assert_eq!(fs::read(hdhud_slot.join("code.bin")).unwrap(), hd_code);
+        assert_eq!(
+            fs::read(base_slot.join("textures/HD HUD/tex1_16x16_test.png")).unwrap(),
+            b"FAKE_PNG_DATA"
+        );
+        assert_eq!(
+            fs::read(hdhud_slot.join("romfs/layout/hud_overlay.gar")).unwrap(),
+            b"HD_HUD_LAYOUT_DATA"
+        );
+        assert!(fs::read_to_string(base_slot.join("patch.json"))
+            .unwrap()
+            .contains("\"variant\": \"base\""));
+        assert!(fs::read_to_string(hdhud_slot.join("patch.json"))
+            .unwrap()
+            .contains("\"variant\": \"hd_hud\""));
+        assert_eq!(
+            fs::read_to_string(install_dir.join("config/code_patch_enabled")).unwrap(),
+            "1\n"
+        );
+        assert!(
+            !install_dir.join("config/code_patch_hd_hud").exists(),
+            "dual-variant setup must leave config/code_patch_hd_hud unset so Base is default"
+        );
+
+        // 2. Fast patch-only install with both archives refreshes both slots cleanly.
+        let fast_both = switch_setup::run_switch_patch_install(
+            &switch_setup::SwitchPatchInstallOptions {
+                install_dir: install_dir.clone(),
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![tool_dir.clone()],
+                jobs: 1,
+                sample_profile: false,
+            },
+        )
+        .expect("fast dual-variant patch install");
+        assert!(fast_both.patch_only_fast_path);
+        assert_eq!(fast_both.code_patch_variant.as_deref(), Some("base"));
+        assert_eq!(fast_both.code_patch_texture_files, 2);
+        assert_eq!(fast_both.code_patch_hdhud_romfs_files, 1);
+        assert!(hdhud_slot.join("demo_title_aot.so").is_file());
+
+        // 3. Removing the HD HUD archive and re-running fast patch install clears stale code_patch_hdhud/.
+        fs::remove_file(&hd_7z_path).unwrap();
+        let fast_base_only = switch_setup::run_switch_patch_install(
+            &switch_setup::SwitchPatchInstallOptions {
+                install_dir: install_dir.clone(),
+                out_sd_root: sd_root.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![tool_dir.clone()],
+                jobs: 1,
+                sample_profile: false,
+            },
+        )
+        .expect("fast base-only patch install");
+        assert!(fast_base_only.code_patch_hdhud_slot_dir.is_none());
+        assert!(base_slot.is_dir());
+        assert!(
+            !hdhud_slot.exists(),
+            "stale code_patch_hdhud slot must be cleared when HD HUD archive is removed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn switch_setup_stages_extra_fragment_states_and_stamps_shader_pack() {

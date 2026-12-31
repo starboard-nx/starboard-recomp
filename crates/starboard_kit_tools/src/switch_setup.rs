@@ -80,6 +80,8 @@ fn embedded_extra_fragment_states() -> Option<&'static [u8]> {
 
 /// Subdirectory inside `game/` where side-by-side patched payloads are staged.
 pub const CODE_PATCH_SUBDIR: &str = "patches/code_patch";
+/// Optional companion subdirectory inside `game/` for dual-variant HD HUD code patches.
+pub const CODE_PATCH_HDHUD_SUBDIR: &str = "patches/code_patch_hdhud";
 /// Config toggle file inside `config/` controlling whether the code patch slot is active.
 pub const CODE_PATCH_ENABLED_CONFIG: &str = "code_patch_enabled";
 
@@ -135,7 +137,14 @@ pub struct SwitchSetupSummary {
     pub code_patch_name: Option<String>,
     pub code_patch_variant: Option<String>,
     pub code_patch_romfs_files: usize,
+    pub code_patch_texture_files: usize,
     pub code_patch_companion_romfs: Option<String>,
+    pub code_patch_hdhud_slot_dir: Option<PathBuf>,
+    pub code_patch_hdhud_plugin_path: Option<PathBuf>,
+    pub code_patch_hdhud_plugin_bytes: usize,
+    pub code_patch_hdhud_functions: usize,
+    pub code_patch_hdhud_romfs_files: usize,
+    pub code_patch_hdhud_texture_files: usize,
     pub skipped_code_patches: Vec<String>,
     pub skipped_missing_romfs_patches: Vec<String>,
     pub patch_only_fast_path: bool,
@@ -998,6 +1007,14 @@ fn code_patch_slot_dir(game_dir: &Path) -> PathBuf {
     p
 }
 
+fn code_patch_hdhud_slot_dir(game_dir: &Path) -> PathBuf {
+    let mut p = game_dir.to_path_buf();
+    for seg in CODE_PATCH_HDHUD_SUBDIR.split('/') {
+        p.push(seg);
+    }
+    p
+}
+
 fn remove_code_patch_slot(slot_dir: &Path) {
     if slot_dir.exists() {
         let _ = fs::remove_dir_all(slot_dir);
@@ -1092,7 +1109,8 @@ fn finalize_code_patch_slot(
     game_cfg: &StarboardGameConfig,
     resolved: &ResolvedCodePatch,
     prepared: &PreparedPatchBuffers,
-) -> Result<usize, String> {
+    write_default_enabled_cfg: bool,
+) -> Result<(usize, usize), String> {
     let romfs_path = game_dir.join("romfs.bin");
     let exefs_dir = game_dir.join("exefs");
     let exefs_opt = if exefs_dir.is_dir() {
@@ -1119,20 +1137,23 @@ fn finalize_code_patch_slot(
     .map_err(|e| format!("write patched {}: {e}", game_cfg.process_manifest_name))?;
 
     let romfs_count = copy_romfs_overlays(&resolved.romfs_overlays, &slot_dir.join("romfs"))?;
+    let tex_count = copy_romfs_overlays(&resolved.texture_overlays, &slot_dir.join("textures"))?;
     let patch_json = resolved.format_patch_json(&prepared.ips_sha);
     fs::write(slot_dir.join("patch.json"), patch_json.as_bytes())
         .map_err(|e| format!("write patch.json: {e}"))?;
 
-    // Enable the newly installed code patch by default ONLY when the user has
-    // not already written `config/code_patch_enabled`.
-    fs::create_dir_all(config_dir)
-        .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
-    let toggle_path = config_dir.join(CODE_PATCH_ENABLED_CONFIG);
-    if !toggle_path.exists() {
-        fs::write(&toggle_path, b"1\n")
-            .map_err(|e| format!("write config/{CODE_PATCH_ENABLED_CONFIG}: {e}"))?;
+    if write_default_enabled_cfg {
+        // Enable the newly installed code patch by default ONLY when the user has
+        // not already written `config/code_patch_enabled`.
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
+        let toggle_path = config_dir.join(CODE_PATCH_ENABLED_CONFIG);
+        if !toggle_path.exists() {
+            fs::write(&toggle_path, b"1\n")
+                .map_err(|e| format!("write config/{CODE_PATCH_ENABLED_CONFIG}: {e}"))?;
+        }
     }
-    Ok(romfs_count)
+    Ok((romfs_count, tex_count))
 }
 
 /// Fast `< 1 s` patch-only install against an existing Switch SD card installation
@@ -1180,20 +1201,23 @@ pub fn run_switch_patch_install(
 
     let mut search_dirs = opts.extra_patch_search_dirs.clone();
     search_dirs.push(opts.install_dir.clone());
-    let resolved = match opts.ips_patch_path {
-        Some(ref explicit) => resolve_explicit_code_patch_in_dirs(
-            explicit,
+    let (resolved, resolved_hd_hud) = match opts.ips_patch_path {
+        Some(ref explicit) => (
+            resolve_explicit_code_patch_in_dirs(
+                explicit,
+                None,
+                &search_dirs,
+                &vanilla_code,
+                program_id,
+            )
+            .map_err(|e| format!("{e}{in_place_hint}"))?,
             None,
-            &search_dirs,
-            &vanilla_code,
-            program_id,
-        )
-        .map_err(|e| format!("{e}{in_place_hint}"))?,
+        ),
         None => {
             let discovery =
                 discover_code_patch_detailed(None, &search_dirs, &vanilla_code, program_id)?;
             match discovery.matched {
-                Some(patch) => patch,
+                Some(patch) => (patch, discovery.matched_hd_hud),
                 None if !discovery.skipped_missing_romfs.is_empty() => {
                     return Err(missing_hd_hud_overlay_error(
                         &discovery.skipped_missing_romfs.join(", "),
@@ -1238,14 +1262,31 @@ pub fn run_switch_patch_install(
     theme.print_step_progress(1, 2, "Reading existing install and applying code patch...", 20);
     let prepared_patch = prepare_patched_buffers(&vanilla_code, &vanilla_exheader, &resolved)
         .map_err(|e| format!("{e}{in_place_hint}"))?;
+    let prepared_hd_hud = match resolved_hd_hud {
+        Some(ref hd) => Some(
+            prepare_patched_buffers(&vanilla_code, &vanilla_exheader, hd)
+                .map_err(|e| format!("{e}{in_place_hint}"))?,
+        ),
+        None => None,
+    };
     let slot_dir = code_patch_slot_dir(&game_dir);
     let slot_plugin_path = slot_dir.join(&game_cfg.plugin_name);
+    let hdhud_slot_dir = code_patch_hdhud_slot_dir(&game_dir);
+    let hdhud_slot_plugin_path = hdhud_slot_dir.join(&game_cfg.plugin_name);
     let staging_dir = slot_dir
         .parent()
         .unwrap_or(&game_dir)
         .join(".code_patch.staging");
     let staging_plugin_path = staging_dir.join(&game_cfg.plugin_name);
+    let hdhud_staging_dir = hdhud_slot_dir
+        .parent()
+        .unwrap_or(&game_dir)
+        .join(".code_patch_hdhud.staging");
+    let hdhud_staging_plugin_path = hdhud_staging_dir.join(&game_cfg.plugin_name);
     prepare_slot_dir_and_inputs(&staging_dir, &prepared_patch)?;
+    if let Some(ref prep_hd) = prepared_hd_hud {
+        prepare_slot_dir_and_inputs(&hdhud_staging_dir, prep_hd)?;
+    }
     theme.print_step_done(
         1,
         2,
@@ -1268,37 +1309,93 @@ pub fn run_switch_patch_install(
 
     let s2 = Instant::now();
     theme.print_step_progress(2, 2, "Compiling patched AOT plugin...", 60);
-    let stage_result = (|| -> Result<(SwitchPluginOutput, usize), String> {
-        let patch_plugin_out = compile_switch_aot_plugin(&AotCompileRequest {
-            code_bytes: &prepared_patch.code_bytes,
-            ex_bytes: &prepared_patch.exheader_bytes,
-            vanilla_code_hash: &vanilla_code_hash,
-            extended_code_range: prepared_patch.extended_code_range,
-            game_cfg: &game_cfg,
-            plugin_path: &staging_plugin_path,
-            jobs: opts.jobs,
-            sample_profile: opts.sample_profile,
-        })?;
-        let romfs_files = finalize_code_patch_slot(
-            &game_dir,
-            &config_dir,
-            &staging_dir,
-            &game_cfg,
-            &resolved,
-            &prepared_patch,
-        )?;
-        Ok((patch_plugin_out, romfs_files))
-    })();
-    let (patch_plugin_out, romfs_files) = match stage_result {
+    struct StagedSlotArtifacts {
+        plugin: SwitchPluginOutput,
+        romfs_files: usize,
+        texture_files: usize,
+    }
+    let stage_result =
+        (|| -> Result<(StagedSlotArtifacts, Option<StagedSlotArtifacts>), String> {
+            let patch_plugin_out = compile_switch_aot_plugin(&AotCompileRequest {
+                code_bytes: &prepared_patch.code_bytes,
+                ex_bytes: &prepared_patch.exheader_bytes,
+                vanilla_code_hash: &vanilla_code_hash,
+                extended_code_range: prepared_patch.extended_code_range,
+                game_cfg: &game_cfg,
+                plugin_path: &staging_plugin_path,
+                jobs: opts.jobs,
+                sample_profile: opts.sample_profile,
+            })?;
+            let (romfs_files, texture_files) = finalize_code_patch_slot(
+                &game_dir,
+                &config_dir,
+                &staging_dir,
+                &game_cfg,
+                &resolved,
+                &prepared_patch,
+                true,
+            )?;
+            let hd_hud_out = if let (Some(ref hd_resolved), Some(ref hd_prep)) =
+                (&resolved_hd_hud, &prepared_hd_hud)
+            {
+                let hd_plugin_out = compile_switch_aot_plugin(&AotCompileRequest {
+                    code_bytes: &hd_prep.code_bytes,
+                    ex_bytes: &hd_prep.exheader_bytes,
+                    vanilla_code_hash: &vanilla_code_hash,
+                    extended_code_range: hd_prep.extended_code_range,
+                    game_cfg: &game_cfg,
+                    plugin_path: &hdhud_staging_plugin_path,
+                    jobs: opts.jobs,
+                    sample_profile: opts.sample_profile,
+                })?;
+                let (hd_romfs, hd_tex) = finalize_code_patch_slot(
+                    &game_dir,
+                    &config_dir,
+                    &hdhud_staging_dir,
+                    &game_cfg,
+                    hd_resolved,
+                    hd_prep,
+                    false,
+                )?;
+                Some(StagedSlotArtifacts {
+                    plugin: hd_plugin_out,
+                    romfs_files: hd_romfs,
+                    texture_files: hd_tex,
+                })
+            } else {
+                None
+            };
+            Ok((
+                StagedSlotArtifacts {
+                    plugin: patch_plugin_out,
+                    romfs_files,
+                    texture_files,
+                },
+                hd_hud_out,
+            ))
+        })();
+    let (primary_staged, hd_hud_staged) = match stage_result {
         Ok(res) => {
             swap_staged_code_patch_slot(&staging_dir, &slot_dir)?;
+            if res.1.is_some() {
+                swap_staged_code_patch_slot(&hdhud_staging_dir, &hdhud_slot_dir)?;
+            } else if hdhud_slot_dir.exists() {
+                remove_code_patch_slot(&hdhud_slot_dir);
+            }
             res
         }
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_dir_all(&hdhud_staging_dir);
             return Err(e);
         }
     };
+    let StagedSlotArtifacts {
+        plugin: patch_plugin_out,
+        romfs_files,
+        texture_files,
+    } = primary_staged;
+    let hd_hud_staged = hd_hud_staged.map(|s| (s.plugin, s.romfs_files, s.texture_files));
     theme.print_step_done(
         2,
         2,
@@ -1324,6 +1421,35 @@ pub fn run_switch_patch_install(
             if romfs_files == 1 { "file" } else { "files" },
         ));
     }
+    if texture_files > 0 {
+        theme.print_detail(&format!(
+            "Staged {texture_files} companion texture {} in game/{CODE_PATCH_SUBDIR}/textures",
+            if texture_files == 1 { "file" } else { "files" },
+        ));
+    }
+    let (
+        hdhud_slot_out,
+        hdhud_plugin_out_path,
+        hdhud_plugin_bytes,
+        hdhud_functions,
+        hdhud_romfs_files,
+        hdhud_texture_files,
+    ) = if let Some((ref hd_out, hd_romfs, hd_tex)) = hd_hud_staged {
+        theme.print_detail(&format!(
+            "Staged companion HD HUD slot in game/{CODE_PATCH_HDHUD_SUBDIR} ({} functions, {hd_romfs} RomFS files)",
+            crate::ui::format_count(hd_out.total_functions),
+        ));
+        (
+            Some(hdhud_slot_dir),
+            Some(hdhud_slot_plugin_path),
+            hd_out.elf_stats.total_bytes,
+            hd_out.total_functions,
+            hd_romfs,
+            hd_tex,
+        )
+    } else {
+        (None, None, 0, 0, 0, 0)
+    };
 
     let vanilla_plugin_path = game_dir.join(&game_cfg.plugin_name);
     let vanilla_plugin_bytes = fs::metadata(&vanilla_plugin_path)
@@ -1348,7 +1474,14 @@ pub fn run_switch_patch_install(
         code_patch_name: Some(resolved.name),
         code_patch_variant: Some(resolved.variant),
         code_patch_romfs_files: romfs_files,
+        code_patch_texture_files: texture_files,
         code_patch_companion_romfs: resolved.companion_romfs_source,
+        code_patch_hdhud_slot_dir: hdhud_slot_out,
+        code_patch_hdhud_plugin_path: hdhud_plugin_out_path,
+        code_patch_hdhud_plugin_bytes: hdhud_plugin_bytes,
+        code_patch_hdhud_functions: hdhud_functions,
+        code_patch_hdhud_romfs_files: hdhud_romfs_files,
+        code_patch_hdhud_texture_files: hdhud_texture_files,
         skipped_code_patches: Vec::new(),
         skipped_missing_romfs_patches: Vec::new(),
         patch_only_fast_path: true,
@@ -1454,7 +1587,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     // or zero-terminal auto-discovered flat files, extracted folders, or `.zip`/`.7z` archives).
     let mut patch_search_dirs = opts.extra_patch_search_dirs.clone();
     patch_search_dirs.push(sm3dl_dir.clone());
-    let (resolved_patch, skipped_code_patches, skipped_missing_romfs_patches) =
+    let (resolved_patch, resolved_hd_hud, skipped_code_patches, skipped_missing_romfs_patches) =
         match opts.ips_patch_path {
             Some(ref explicit) => (
                 Some(resolve_explicit_code_patch_in_dirs(
@@ -1464,6 +1597,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     &code_bytes_buf,
                     program_id,
                 )?),
+                None,
                 Vec::new(),
                 Vec::new(),
             ),
@@ -1476,6 +1610,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                 )?;
                 (
                     discovery.matched,
+                    discovery.matched_hd_hud,
                     discovery.skipped_incompatible,
                     discovery.skipped_missing_romfs,
                 )
@@ -1484,10 +1619,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     let mut in_place_extended_code_range: Option<(u32, u32)> = None;
     let mut dual_patch_prepared: Option<PreparedPatchBuffers> = None;
+    let mut dual_hdhud_prepared: Option<PreparedPatchBuffers> = None;
     let mut applied_ips: Option<(String, IpsPatchStats, String)> = None;
     let mut cleared_stale_patch_slot = false;
     let slot_dir = code_patch_slot_dir(&game_dir);
     let slot_plugin_path = slot_dir.join(&game_cfg.plugin_name);
+    let hdhud_slot_dir = code_patch_hdhud_slot_dir(&game_dir);
+    let hdhud_slot_plugin_path = hdhud_slot_dir.join(&game_cfg.plugin_name);
 
     if let Some(ref resolved) = resolved_patch {
         let prepared_patch = prepare_patched_buffers(&code_bytes_buf, &ex_bytes_buf, resolved)?;
@@ -1501,11 +1639,20 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             // the patched code + ExHeader inside `game/patches/code_patch/`.
             prepare_slot_dir_and_inputs(&slot_dir, &prepared_patch)?;
             dual_patch_prepared = Some(prepared_patch);
+            if let Some(ref hd_resolved) = resolved_hd_hud {
+                let prepared_hd =
+                    prepare_patched_buffers(&code_bytes_buf, &ex_bytes_buf, hd_resolved)?;
+                prepare_slot_dir_and_inputs(&hdhud_slot_dir, &prepared_hd)?;
+                dual_hdhud_prepared = Some(prepared_hd);
+            } else if hdhud_slot_dir.exists() {
+                remove_code_patch_slot(&hdhud_slot_dir);
+            }
         } else {
             // Legacy single-payload mode: overwrite `game/code.bin` & `game/exheader.bin`
             // directly in place, removing any stale side-by-side patch slot so it cannot
             // shadow the in-place build.
             remove_code_patch_slot(&slot_dir);
+            remove_code_patch_slot(&hdhud_slot_dir);
             in_place_extended_code_range = prepared_patch.extended_code_range;
             code_bytes_buf = prepared_patch.code_bytes;
             ex_bytes_buf = prepared_patch.exheader_bytes;
@@ -1516,10 +1663,11 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     .map_err(|e| format!("write patched exheader.bin: {e}"))?;
             }
         }
-    } else if slot_dir.exists() {
+    } else if slot_dir.exists() || hdhud_slot_dir.exists() {
         // Removing a code patch and re-running full setup cleanly removes any stale
-        // side-by-side patch slot so no mismatched AOT binary lingers.
+        // side-by-side patch slots so no mismatched AOT binary lingers.
         remove_code_patch_slot(&slot_dir);
+        remove_code_patch_slot(&hdhud_slot_dir);
         cleared_stale_patch_slot = true;
     }
 
@@ -1697,7 +1845,14 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         });
 
         let t_aot = Instant::now();
-        let aot_out: Result<(SwitchPluginOutput, Option<SwitchPluginOutput>), String> = (|| {
+        let aot_out: Result<
+            (
+                SwitchPluginOutput,
+                Option<SwitchPluginOutput>,
+                Option<SwitchPluginOutput>,
+            ),
+            String,
+        > = (|| {
             let main_out = compile_switch_aot_plugin(&AotCompileRequest {
                 code_bytes,
                 ex_bytes,
@@ -1722,7 +1877,21 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             } else {
                 None
             };
-            Ok((main_out, patched_out))
+            let hdhud_out = if let Some(ref hp) = dual_hdhud_prepared {
+                Some(compile_switch_aot_plugin(&AotCompileRequest {
+                    code_bytes: &hp.code_bytes,
+                    ex_bytes: &hp.exheader_bytes,
+                    vanilla_code_hash: code_hash,
+                    extended_code_range: hp.extended_code_range,
+                    game_cfg: &game_cfg,
+                    plugin_path: &hdhud_slot_plugin_path,
+                    jobs: aot_jobs,
+                    sample_profile: opts.sample_profile,
+                })?)
+            } else {
+                None
+            };
+            Ok((main_out, patched_out, hdhud_out))
         })();
         let aot_sec = t_aot.elapsed().as_secs_f64();
         // Release reserved cores to the shader worker pool immediately (even on error, so no
@@ -1739,7 +1908,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             }
             guard.unwrap()
         };
-        if let (Ok(io_sec), Ok((ref plugin_out, ref patched_out))) = (io_status, &aot_out) {
+        if let (Ok(io_sec), Ok((ref plugin_out, ref patched_out, ref _hdhud_out))) =
+            (io_status, &aot_out)
+        {
             let _ui = ui_lock.lock().unwrap();
             theme.print_step_done(
                 1,
@@ -1822,14 +1993,20 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             if dual_patch_prepared.is_some() {
                 remove_code_patch_slot(&slot_dir);
             }
+            if dual_hdhud_prepared.is_some() {
+                remove_code_patch_slot(&hdhud_slot_dir);
+            }
             return Err(e);
         }
     };
-    let (plugin_out, patched_plugin_out) = match aot_res {
+    let (plugin_out, patched_plugin_out, hdhud_plugin_out) = match aot_res {
         Ok(v) => v,
         Err(e) => {
             if dual_patch_prepared.is_some() {
                 remove_code_patch_slot(&slot_dir);
+            }
+            if dual_hdhud_prepared.is_some() {
+                remove_code_patch_slot(&hdhud_slot_dir);
             }
             return Err(e);
         }
@@ -1894,18 +2071,28 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let mut code_patch_name: Option<String> = None;
     let mut code_patch_variant: Option<String> = None;
     let mut code_patch_romfs_files = 0usize;
+    let mut code_patch_texture_files = 0usize;
     let mut code_patch_companion_romfs: Option<String> = None;
+    let mut code_patch_hdhud_slot_out: Option<PathBuf> = None;
+    let mut code_patch_hdhud_plugin_out_path: Option<PathBuf> = None;
+    let mut code_patch_hdhud_plugin_bytes = 0usize;
+    let mut code_patch_hdhud_functions = 0usize;
+    let mut code_patch_hdhud_romfs_files = 0usize;
+    let mut code_patch_hdhud_texture_files = 0usize;
     if let (Some(ref resolved), Some(ref dp), Some(ref po)) =
         (&resolved_patch, &dual_patch_prepared, &patched_plugin_out)
     {
-        code_patch_romfs_files = finalize_code_patch_slot(
+        let (romfs_cnt, tex_cnt) = finalize_code_patch_slot(
             &game_dir,
             &config_dir,
             &slot_dir,
             &game_cfg,
             resolved,
             dp,
+            true,
         )?;
+        code_patch_romfs_files = romfs_cnt;
+        code_patch_texture_files = tex_cnt;
         code_patch_slot_out = Some(slot_dir.clone());
         code_patch_plugin_out_path = Some(slot_plugin_path.clone());
         code_patch_plugin_bytes = po.elf_stats.total_bytes;
@@ -1913,6 +2100,25 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_name = Some(resolved.name.clone());
         code_patch_variant = Some(resolved.variant.clone());
         code_patch_companion_romfs = resolved.companion_romfs_source.clone();
+    }
+    if let (Some(ref hd_resolved), Some(ref hp), Some(ref hpo)) =
+        (&resolved_hd_hud, &dual_hdhud_prepared, &hdhud_plugin_out)
+    {
+        let (hd_romfs, hd_tex) = finalize_code_patch_slot(
+            &game_dir,
+            &config_dir,
+            &hdhud_slot_dir,
+            &game_cfg,
+            hd_resolved,
+            hp,
+            false,
+        )?;
+        code_patch_hdhud_romfs_files = hd_romfs;
+        code_patch_hdhud_texture_files = hd_tex;
+        code_patch_hdhud_slot_out = Some(hdhud_slot_dir.clone());
+        code_patch_hdhud_plugin_out_path = Some(hdhud_slot_plugin_path.clone());
+        code_patch_hdhud_plugin_bytes = hpo.elf_stats.total_bytes;
+        code_patch_hdhud_functions = hpo.total_functions;
     }
 
     let o2r_bytes = build_store_zip(&[
@@ -2055,7 +2261,14 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_name,
         code_patch_variant,
         code_patch_romfs_files,
+        code_patch_texture_files,
         code_patch_companion_romfs,
+        code_patch_hdhud_slot_dir: code_patch_hdhud_slot_out,
+        code_patch_hdhud_plugin_path: code_patch_hdhud_plugin_out_path,
+        code_patch_hdhud_plugin_bytes,
+        code_patch_hdhud_functions,
+        code_patch_hdhud_romfs_files,
+        code_patch_hdhud_texture_files,
         skipped_code_patches,
         skipped_missing_romfs_patches,
         patch_only_fast_path: false,

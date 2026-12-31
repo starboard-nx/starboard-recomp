@@ -407,6 +407,34 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
                 ),
             );
         }
+        if summary.code_patch_texture_files > 0 {
+            theme.print_kv(
+                "Textures",
+                &format!(
+                    "{} companion texture {} (visible in Display > HD textures when code patch is ON)",
+                    summary.code_patch_texture_files,
+                    if summary.code_patch_texture_files == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    },
+                ),
+            );
+        }
+        if summary.code_patch_hdhud_slot_dir.is_some() {
+            theme.print_kv(
+                "HD HUD",
+                &format!(
+                    "Installed side-by-side ({} {}, toggleable in Display > HD textures when code patch is ON)",
+                    format_count(summary.code_patch_hdhud_functions),
+                    if summary.code_patch_hdhud_functions == 1 {
+                        "function"
+                    } else {
+                        "functions"
+                    },
+                ),
+            );
+        }
         theme.print_kv(
             "Toggle",
             "Enabled by default. Switch Off / On anytime in Settings.",
@@ -486,6 +514,34 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
                         "file"
                     } else {
                         "files"
+                    },
+                ),
+            );
+        }
+        if summary.code_patch_texture_files > 0 {
+            theme.print_kv(
+                "Textures",
+                &format!(
+                    "{} companion texture {} (visible in Display > HD textures when code patch is ON)",
+                    summary.code_patch_texture_files,
+                    if summary.code_patch_texture_files == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    },
+                ),
+            );
+        }
+        if summary.code_patch_hdhud_slot_dir.is_some() {
+            theme.print_kv(
+                "HD HUD",
+                &format!(
+                    "Installed side-by-side ({} {}, toggleable in Display > HD textures when code patch is ON)",
+                    format_count(summary.code_patch_hdhud_functions),
+                    if summary.code_patch_hdhud_functions == 1 {
+                        "function"
+                    } else {
+                        "functions"
                     },
                 ),
             );
