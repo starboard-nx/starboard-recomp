@@ -1934,6 +1934,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // Epilogue (BT3: skip dead-at-return GPR flushes on normal `BX lr` / `MOV pc, lr` returns)
         let flush_cached = if matches!(term, LeafTerm::RetLr)
             && self.fast_abi
+            && !self.force_branch_returns
             && !self.ctx.cfg.block_entry_hooks
         {
             dirty_cached & self.return_live_gprs

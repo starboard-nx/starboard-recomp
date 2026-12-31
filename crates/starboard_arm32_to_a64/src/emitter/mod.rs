@@ -10639,6 +10639,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn return_epilogue_label(&mut self, kind: u32) -> LabelId {
+        let kind = if kind == 0 && self.force_branch_returns { 1 } else { kind };
         let use_ret = kind == 0
             && self.fast_abi
             && !self.ctx.cfg.block_entry_hooks

@@ -5062,6 +5062,149 @@ mod tests {
     }
 
     #[test]
+    fn test_force_branch_returns_pop_pc_spills_all_promoted_gprs() {
+        // Non-local return helper (like a bitstream writer jumping to its caller's
+        // `pop {r1, r4-r11, pc}` error epilogue): no matching `push {..., lr}` in
+        // this function, so `returns_entry_lr` excludes it (`force_branch_returns = true`).
+        // Even though its direct caller overwrites r6/r7/r9 immediately after `bl`,
+        // the non-local `pop {..., pc}` unwinds into a grandparent frame where r6/r7/r9
+        // are live, so the epilogue MUST flush r6/r7/r9 back to `[x21]`!
+        let helper_pc = 0x0016_C048u32;
+        let pop_pc = 0x0016_BFF8u32;
+        let caller_pc = 0x0016_BEB0u32;
+
+        let f_helper = IrFunction {
+            name: "nonlocal_pop_helper".into(),
+            symbol: "ExecuteFunction_0016c048".into(),
+            entry: helper_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: helper_pc,
+                    end_pc: helper_pc + 20,
+                    insns: vec![
+                        IrInsn { pc: helper_pc, raw: 0xE043_3007 },      // sub r3, r3, r7
+                        IrInsn { pc: helper_pc + 4, raw: 0xE184_4006 },  // orr r4, r4, r6
+                        IrInsn { pc: helper_pc + 8, raw: 0xE3A0_9000 },  // mov r9, #0
+                        IrInsn { pc: helper_pc + 12, raw: 0xE355_0000 }, // cmp r5, #0
+                        IrInsn { pc: helper_pc + 16, raw: 0x1A00_0000 }, // bne +8 (to bx lr)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: helper_pc + 16, target: Some(helper_pc + 24), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: helper_pc + 16, target: Some(pop_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pop_pc,
+                    end_pc: pop_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: pop_pc, raw: 0xE3A0_0000 },     // mov r0, #0
+                        IrInsn { pc: pop_pc + 4, raw: 0xE8BD_8FF2 }, // pop {r1, r4-r11, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pop_pc + 4, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: helper_pc + 24,
+                    end_pc: helper_pc + 32,
+                    insns: vec![
+                        IrInsn { pc: helper_pc + 24, raw: 0xE084_4009 }, // add r4, r4, r9
+                        IrInsn { pc: helper_pc + 28, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: helper_pc + 28, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![helper_pc],
+            dispatch_entries: vec![helper_pc],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // Direct caller invokes `f_helper` and immediately overwrites r6, r7, r9
+        // without reading them, so direct-caller return-liveness marks r6/r7/r9 dead.
+        let f_caller = IrFunction {
+            name: "direct_caller".into(),
+            symbol: "ExecuteFunction_0016beb0".into(),
+            entry: caller_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: caller_pc,
+                    end_pc: caller_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: caller_pc, raw: 0xE92D_4FF2 },     // push {r1, r4-r11, lr}
+                        IrInsn { pc: caller_pc + 4, raw: 0xEB00_0064 }, // bl helper_pc
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: caller_pc + 4, target: Some(helper_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: caller_pc + 4, target: Some(caller_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: caller_pc + 8,
+                    end_pc: caller_pc + 24,
+                    insns: vec![
+                        IrInsn { pc: caller_pc + 8, raw: 0xE3A0_6000 },  // mov r6, #0 (kills r6)
+                        IrInsn { pc: caller_pc + 12, raw: 0xE3A0_7000 }, // mov r7, #0 (kills r7)
+                        IrInsn { pc: caller_pc + 16, raw: 0xE3A0_9000 }, // mov r9, #0 (kills r9)
+                        IrInsn { pc: caller_pc + 20, raw: 0xE8BD_8FF2 }, // pop {r1, r4-r11, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: caller_pc + 20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![caller_pc, caller_pc + 8],
+            dispatch_entries: vec![caller_pc, caller_pc + 8],
+            direct_calls: vec![(caller_pc + 4, helper_pc)],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![f_helper, f_caller];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        assert!(
+            !pinfo.returns_entry_lr.contains(&helper_pc),
+            "helper with unmatched pop {{..., pc}} must not be in returns_entry_lr"
+        );
+        // Confirm our test actually triggers the hazardous direct-caller dead-GPR condition:
+        assert_eq!(
+            cf.return_live_gprs[&helper_pc] & (1 << 9),
+            0,
+            "direct caller kills r9 so cf.return_live_gprs marks r9 dead"
+        );
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+
+        // Check that r9 ([x21, #0x24]) is stored back to context in the emitted code!
+        // Either `str wN, [x21, #0x24]` (base 0xB900_26A0, mask 0xFFFF_FFE0) or
+        // `stp wA, wB, [x21, #0x20]` (offset #0x20 = 8*4, imm7=8 -> 0x2904_02A0, mask 0xFFE0_03E0) or
+        // `stp wA, wB, [x21, #0x24]` (offset #0x24 = 9*4, imm7=9 -> 0x2904_82A0, mask 0xFFE0_03E0).
+        let stores_r9 = words.iter().any(|&w| {
+            (w & 0xFFFF_FFE0) == 0xB900_26A0
+                || (w & 0xFFE0_03E0) == 0x2904_02A0
+                || (w & 0xFFE0_03E0) == 0x2904_82A0
+        });
+        assert!(
+            stores_r9,
+            "force_branch_returns helper with pop {{..., pc}} MUST spill r9 back to [x21, #0x24]!"
+        );
+    }
+
+    #[test]
     fn test_batch_ba_frameless_rmw_shifted_ro_and_dsp() {
         // BA1 positive: actor_tick_a pattern (LDR r1,[r0,#0]; LDR r2,[r0,#4]; ADD r1,r1,r2; STR r1,[r0,#0]; BX lr)
         // Must share ONE write-page lookup (1 `ldr x7, [x22, x10, lsl #3]`) and downstream STR reuses `cbz x7`!
