@@ -5988,3 +5988,544 @@ fn translated_libgcc_strided_add_pc_div_and_mod() {
         assert_eq!(got[0] as i32, a / b, "idiv({a}, {b}) quotient mismatch");
     }
 }
+
+/// Phase 1 (Rank 5) differential execution test:
+/// Function A computes NZCV flags (`SUBS`/`ADDS`), live GPRs, and live VFP, then falls
+/// straight through (`EdgeKind::Fallthrough` to external `fn_b.entry`) into Function B,
+/// which consumes all 4 CPSR flags (`ADC`, `ADDLT`, `ADDVS`, `ADDNE`) and returns.
+/// Verifies BOTH direct `b sm3dl_afast_...` tail-call emission AND bit-exact execution
+/// across all flag combinations (N/Z/C/V) vs expected ARM32 semantics!
+#[test]
+fn translated_phase1_external_fallthrough_tail_call_preserves_flags_and_regs() {
+    let _guard = exclusive();
+    let fa_pc = PROGRAM_BASE;
+    let fb_pc = PROGRAM_BASE + 0x10;
+
+    // fn_a (0x100000):
+    //   0x00: vadd.f32 s0, s0, s1
+    //   0x04: mov r4, r2
+    //   0x08: add r5, r2, #3
+    //   0x0C: subs r0, r0, r1       (sets N, Z, C, V -> live across external fallthrough!)
+    //   (falls straight through to fb_pc = 0x100010!)
+    let fn_a = IrFunction {
+        name: "fn_r5_ft_a".into(),
+        entry: fa_pc,
+        symbol: "fn_r5_ft_a".into(),
+        blocks: vec![IrBlock {
+            pc: fa_pc,
+            end_pc: fb_pc,
+            insns: vec![
+                IrInsn { pc: fa_pc + 0x00, raw: 0xEE30_0A00 | (1 << 0) }, // vadd.f32 s0, s0, s2? Wait: s1 is M=1 -> (1<<5):
+                IrInsn { pc: fa_pc + 0x04, raw: 0xE1A0_4002 },            // mov r4, r2
+                IrInsn { pc: fa_pc + 0x08, raw: 0xE282_5003 },            // add r5, r2, #3
+                IrInsn { pc: fa_pc + 0x0C, raw: 0xE050_0001 },            // subs r0, r0, r1
+            ],
+            successors: vec![IrEdge {
+                kind: EdgeKind::Fallthrough,
+                site: fa_pc + 0x0C,
+                target: Some(fb_pc),
+                has_cond: false,
+            }],
+        }],
+        resume_entries: vec![fa_pc],
+        dispatch_entries: vec![fa_pc],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+    // Fix s1 encoding cleanly: vadd.f32 s0, s0, s1 => Vd=0, Vn=0, Vm=0, M=1 (bit 5) => 0xEE30_0A20
+    let mut fn_a = fn_a;
+    fn_a.blocks[0].insns[0].raw = 0xEE30_0A20;
+
+    // fn_b (0x100010):
+    //   0x10: adc r3, r4, r5       (reads C!)
+    //   0x14: addlt r3, r3, #100   (reads N != V!)
+    //   0x18: addvs r3, r3, #1000  (reads V == 1!)
+    //   0x1C: addeq r3, r3, #10000 (reads Z == 1!) -> use #0x400 (1024, imm8 rot)
+    //   0x20: addmi r3, r3, #0x800 (reads N == 1!)
+    //   0x24: add r0, r0, r3
+    //   0x28: bx lr
+    let fn_b = IrFunction {
+        name: "fn_r5_ft_b".into(),
+        entry: fb_pc,
+        symbol: "fn_r5_ft_b".into(),
+        blocks: vec![IrBlock {
+            pc: fb_pc,
+            end_pc: fb_pc + 0x1C,
+            insns: vec![
+                IrInsn { pc: fb_pc + 0x00, raw: 0xE0A4_3005 }, // adc r3, r4, r5
+                IrInsn { pc: fb_pc + 0x04, raw: 0xB283_3064 }, // addlt r3, r3, #100
+                IrInsn { pc: fb_pc + 0x08, raw: 0x6283_3F7D }, // addvs r3, r3, #500 (0x7D ror 30 = 500)
+                IrInsn { pc: fb_pc + 0x0C, raw: 0x0283_3B01 }, // addeq r3, r3, #1024 (1 ror 22)
+                IrInsn { pc: fb_pc + 0x10, raw: 0x4283_3B02 }, // addmi r3, r3, #2048 (2 ror 22)
+                IrInsn { pc: fb_pc + 0x14, raw: 0xE080_0003 }, // add r0, r0, r3
+                IrInsn { pc: fb_pc + 0x18, raw: 0xE12F_FF1E }, // bx lr
+            ],
+            successors: vec![IrEdge {
+                kind: EdgeKind::Return,
+                site: fb_pc + 0x18,
+                target: None,
+                has_cond: false,
+            }],
+        }],
+        resume_entries: vec![fb_pc],
+        dispatch_entries: vec![fb_pc],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    let funcs = vec![fn_a, fn_b];
+    // Verify fn_a emits a direct AArch64 `b` tail-call to `sm3dl_afast_00100010` (no dispatch bounce).
+    {
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (unit, _) = compile_shard_to_unit(0, &funcs, &[0, 1], 0, &ctx, true, None).unwrap();
+        let text = &unit.sections.iter().find(|s| s.name == ".text").unwrap().data;
+        let sym_a = unit.symbols.iter().find(|s| s.name == "sm3dl_afast_00100000").unwrap();
+        let sym_b = unit.symbols.iter().find(|s| s.name == "sm3dl_afast_00100010").unwrap();
+        let a_words = &text[sym_a.value as usize..(sym_a.value + sym_a.size) as usize];
+        let mut found_direct_b_to_b = false;
+        for (i, c) in a_words.chunks_exact(4).enumerate() {
+            let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if (w & 0xFC00_0000) == 0x1400_0000 {
+                let mut imm26 = (w & 0x03FF_FFFF) as i32;
+                if (imm26 & 0x0200_0000) != 0 {
+                    imm26 |= !0x03FF_FFFF;
+                }
+                let tgt = (sym_a.value as i64) + ((i as i64) * 4) + ((imm26 as i64) * 4);
+                if tgt as u64 == sym_b.value {
+                    found_direct_b_to_b = true;
+                }
+            }
+        }
+        assert!(
+            found_direct_b_to_b,
+            "Rank 5: external fallthrough must emit direct AArch64 `b` tail-call to fn_b"
+        );
+    }
+
+    let Some(mut m) = Machine::new(&funcs, true) else { return };
+    // Cover all combinations of (N, Z, C, V) produced by `subs r0, r0, r1`:
+    let cases: &[(u32, u32, u32)] = &[
+        (10, 10, 5),                   // Z=1, C=1, N=0, V=0
+        (20, 5, 7),                    // Z=0, C=1, N=0, V=0
+        (5, 20, 11),                   // Z=0, C=0, N=1, V=0
+        (0x8000_0000, 1, 13),          // Z=0, C=1, N=0, V=1 (signed underflow: LT=1, VS=1!)
+        (0x7FFF_FFFF, 0xFFFF_FFFF, 3), // Z=0, C=0, N=1, V=1 (signed overflow: LT=0, VS=1, MI=1!)
+    ];
+    for &(a, b, r2_in) in cases {
+        let mut r = [0u32; 16];
+        r[0] = a;
+        r[1] = b;
+        r[2] = r2_in;
+        r[13] = FUZZ_GUEST + 0x7F00;
+        r[14] = 0x00C0_FFEE;
+        let mut s = [0u32; 32];
+        s[0] = 1.5f32.to_bits();
+        s[1] = 2.25f32.to_bits();
+        m.set_start(&r, [false; 4], &s);
+        assert!(m.run(fa_pc, FZ), "fallthrough case ({a:#x}, {b:#x}): left native");
+
+        // Exact ARM32 reference computation:
+        let diff = a.wrapping_sub(b);
+        let n = (diff >> 31) != 0;
+        let z = diff == 0;
+        let c = a >= b;
+        let v = (((a ^ b) & (a ^ diff)) >> 31) != 0;
+        let mut r3 = r2_in.wrapping_add(r2_in.wrapping_add(3)).wrapping_add(u32::from(c));
+        if n != v { r3 = r3.wrapping_add(100); }
+        if v { r3 = r3.wrapping_add(500); }
+        if z { r3 = r3.wrapping_add(1024); }
+        if n { r3 = r3.wrapping_add(2048); }
+        let want_r0 = diff.wrapping_add(r3);
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], want_r0, "fallthrough r0 mismatch for ({a:#x}, {b:#x})");
+        assert_eq!(got[3], r3, "fallthrough r3 mismatch for ({a:#x}, {b:#x})");
+        assert_eq!(got[4], r2_in, "fallthrough r4 mismatch");
+        assert_eq!(got[5], r2_in.wrapping_add(3), "fallthrough r5 mismatch");
+        assert_eq!(m.s(0), 3.75f32.to_bits(), "fallthrough VFP s0 mismatch");
+    }
+}
+
+/// Phase 1 (Rank 2A) differential execution test:
+/// Exercises multi-store blocks with sunk `stur x3, [x22, #-32]` across:
+/// 1. All-fast-path stores to 3 distinct pages (verifying exact bytes, `mRangeGeneration`,
+///    and monotonic per-page `WriteGeneration` stamps),
+/// 2. Store 1 fast-path -> Store 2 slow-path (slow_write page), verifying Store 1's bump
+///    is committed via `.cold` `stur x3` BEFORE Store 2's C++ slow-path helper increments it,
+/// 3. Store 1 fast-path -> `LDREX` -> `STREX` -> Store 2, verifying `LDREX`/`STREX` observes
+///    the exact up-to-date `mRangeGeneration` and writes cleanly!
+#[test]
+fn translated_phase1_rank2a_multi_store_fast_slow_and_ldrex() {
+    let _guard = exclusive();
+    let f_multi_pc = PROGRAM_BASE;
+    let f_excl_pc = PROGRAM_BASE + 0x100;
+
+    // f_multi: 3 consecutive distinct-base stores (Rank 2A sinks S1 & S2 hot `stur x3`!)
+    let f_multi = IrFunction {
+        name: "fn_r2a_exec_multi".into(),
+        entry: f_multi_pc,
+        symbol: "fn_r2a_exec_multi".into(),
+        blocks: vec![
+            IrBlock {
+                pc: f_multi_pc,
+                end_pc: f_multi_pc + 8,
+                insns: vec![
+                    IrInsn { pc: f_multi_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                    IrInsn { pc: f_multi_pc + 4, raw: 0x0A00_0002 }, // beq ret
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: f_multi_pc + 4, target: Some(f_multi_pc + 0x14), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: f_multi_pc + 4, target: Some(f_multi_pc + 8), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: f_multi_pc + 8,
+                end_pc: f_multi_pc + 0x14,
+                insns: vec![
+                    IrInsn { pc: f_multi_pc + 0x08, raw: 0xE580_4000 }, // str r4, [r0]
+                    IrInsn { pc: f_multi_pc + 0x0C, raw: 0xE581_5000 }, // str r5, [r1]
+                    IrInsn { pc: f_multi_pc + 0x10, raw: 0xE582_6000 }, // str r6, [r2]
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_multi_pc + 0x10, target: Some(f_multi_pc + 0x14), has_cond: false }],
+            },
+            IrBlock {
+                pc: f_multi_pc + 0x14,
+                end_pc: f_multi_pc + 0x18,
+                insns: vec![IrInsn { pc: f_multi_pc + 0x14, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_multi_pc + 0x14, target: None, has_cond: false }],
+            },
+        ],
+        resume_entries: vec![f_multi_pc],
+        dispatch_entries: vec![f_multi_pc],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    // f_excl: STR r4, [r0]; LDREX r7, [r1]; STREX r8, r5, [r1]; STR r6, [r2]; BX lr
+    let f_excl = IrFunction {
+        name: "fn_r2a_exec_excl".into(),
+        entry: f_excl_pc,
+        symbol: "fn_r2a_exec_excl".into(),
+        blocks: vec![
+            IrBlock {
+                pc: f_excl_pc,
+                end_pc: f_excl_pc + 8,
+                insns: vec![
+                    IrInsn { pc: f_excl_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                    IrInsn { pc: f_excl_pc + 4, raw: 0x0A00_0003 }, // beq ret
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: f_excl_pc + 4, target: Some(f_excl_pc + 0x18), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: f_excl_pc + 4, target: Some(f_excl_pc + 8), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: f_excl_pc + 8,
+                end_pc: f_excl_pc + 0x18,
+                insns: vec![
+                    IrInsn { pc: f_excl_pc + 0x08, raw: 0xE580_4000 }, // str r4, [r0]
+                    IrInsn { pc: f_excl_pc + 0x0C, raw: 0xE191_7F9F }, // ldrex r7, [r1]
+                    IrInsn { pc: f_excl_pc + 0x10, raw: 0xE181_8F95 }, // strex r8, r5, [r1]
+                    IrInsn { pc: f_excl_pc + 0x14, raw: 0xE582_6000 }, // str r6, [r2]
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_excl_pc + 0x14, target: Some(f_excl_pc + 0x18), has_cond: false }],
+            },
+            IrBlock {
+                pc: f_excl_pc + 0x18,
+                end_pc: f_excl_pc + 0x1C,
+                insns: vec![IrInsn { pc: f_excl_pc + 0x18, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_excl_pc + 0x18, target: None, has_cond: false }],
+            },
+        ],
+        resume_entries: vec![f_excl_pc],
+        dispatch_entries: vec![f_excl_pc],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    let funcs = vec![f_multi, f_excl];
+    let Some(mut m) = Machine::new(&funcs, true) else { return };
+    let guest_base = FUZZ_GUEST;
+    let mut mem = vec![0u8; 4 * 4096];
+    let mut pages = Vec::new();
+    let gen_idx = (OFF_MEM_RANGE_GEN / 8) as usize;
+
+    // Case 1: All 3 pages fast-writable!
+    m.map_region(guest_base, &mut mem, &mut pages);
+    m.memory[gen_idx] = 100;
+    let mut r = [0u32; 16];
+    r[0] = guest_base + 0x0010;
+    r[1] = guest_base + 0x1020;
+    r[2] = guest_base + 0x2030;
+    r[4] = 0x1111_2222;
+    r[5] = 0x3333_4444;
+    r[6] = 0x5555_6666;
+    r[13] = guest_base + 0x3F00;
+    r[14] = 0x00C0_FFEE;
+    m.set_start(&r, [false; 4], &[0u32; 32]);
+    assert!(m.run(f_multi_pc, FZ), "Rank 2A case 1 left native");
+    assert_eq!(u32::from_le_bytes(mem[0x0010..0x0014].try_into().unwrap()), 0x1111_2222);
+    assert_eq!(u32::from_le_bytes(mem[0x1020..0x1024].try_into().unwrap()), 0x3333_4444);
+    assert_eq!(u32::from_le_bytes(mem[0x2030..0x2034].try_into().unwrap()), 0x5555_6666);
+    assert_eq!(m.memory[gen_idx], 103, "Rank 2A: mRangeGeneration must advance by exactly +3");
+    let p0 = ((guest_base >> 12) as usize) & 0xFF;
+    assert_eq!(pages[p0][2], 101, "page 0 WriteGen must be 101");
+    assert_eq!(pages[p0 + 1][2], 102, "page 1 WriteGen must be 102");
+    assert_eq!(pages[p0 + 2][2], 103, "page 2 WriteGen must be 103");
+
+    // Case 2: Page 1 marked slow_write (bit 1) -> Store 1 runs fast (sunk stur x3),
+    // Store 2 hits `.cold` slow path (MUST flush Store 1's 201 before calling write32_stub -> 202!),
+    // Store 3 runs fast (203)!
+    mem.fill(0);
+    m.map_region(guest_base, &mut mem, &mut pages);
+    m.set_slow_pages(guest_base, &mut mem, &mut pages, 0, 1 << 1);
+    m.memory[gen_idx] = 200;
+    m.set_start(&r, [false; 4], &[0u32; 32]);
+    assert!(m.run(f_multi_pc, FZ), "Rank 2A case 2 left native");
+    assert_eq!(u32::from_le_bytes(mem[0x0010..0x0014].try_into().unwrap()), 0x1111_2222);
+    assert_eq!(u32::from_le_bytes(mem[0x1020..0x1024].try_into().unwrap()), 0x3333_4444);
+    assert_eq!(u32::from_le_bytes(mem[0x2030..0x2034].try_into().unwrap()), 0x5555_6666);
+    assert_eq!(
+        m.memory[gen_idx], 203,
+        "Rank 2A: Store 1 fast + Store 2 cold slow-path + Store 3 fast must yield 203 (not lost 202!)"
+    );
+    assert_eq!(pages[p0][2], 201, "page 0 WriteGen must be 201");
+    assert_eq!(pages[p0 + 2][2], 203, "page 2 WriteGen must be 203");
+
+    // Case 3: STR -> LDREX -> STREX -> STR (all fast pages).
+    mem.fill(0);
+    mem[0x1020..0x1024].copy_from_slice(&0xABCD_EF01u32.to_le_bytes());
+    m.map_region(guest_base, &mut mem, &mut pages);
+    m.memory[gen_idx] = 300;
+    m.set_start(&r, [false; 4], &[0u32; 32]);
+    assert!(m.run(f_excl_pc, FZ), "Rank 2A case 3 (LDREX/STREX) left native");
+    let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+    assert_eq!(got[7], 0xABCD_EF01, "LDREX must read initial value");
+    assert_eq!(got[8], 0, "STREX must succeed (status == 0) with valid generation token");
+    assert_eq!(u32::from_le_bytes(mem[0x0010..0x0014].try_into().unwrap()), 0x1111_2222);
+    assert_eq!(u32::from_le_bytes(mem[0x1020..0x1024].try_into().unwrap()), 0x3333_4444);
+    assert_eq!(u32::from_le_bytes(mem[0x2030..0x2034].try_into().unwrap()), 0x5555_6666);
+    assert!(m.memory[gen_idx] >= 303, "mRangeGeneration must reflect STR + STREX + STR");
+}
+
+/// Phase 1 (Rank 1) differential execution test:
+/// Multi-function chunked hot/cold shard (`indices.len() > 1` -> `hot_cold.enabled = true`)
+/// exercising: (a) an `omit_fp_lr` leaf taking a `.cold` slow-write & slow-read path,
+/// (b) a framed function with low-use inlined `csw` AND a second with 4-use wrapped `csw`
+/// hitting slow reads on every single base, and (c) resuming into a mid-function resume entry
+/// via the chunked cold `emit_pc_switch` jump table (`WordLabelDiff` from `.cold` to `.hot`)!
+#[test]
+fn translated_phase1_chunked_hot_cold_multi_fn_and_omit_fp_lr_cold() {
+    let _guard = exclusive();
+    let f_omit_pc = PROGRAM_BASE;
+    let f_csw_pc = PROGRAM_BASE + 0x100;
+    let f_res_pc = PROGRAM_BASE + 0x200;
+
+    // 1. omit_fp_lr leaf doing slow-read + slow-write (exercises local stp/ldp x29,x30 in cold chunk!).
+    let f_omit = IrFunction {
+        name: "fn_r1_exec_omit".into(),
+        entry: f_omit_pc,
+        symbol: "fn_r1_exec_omit".into(),
+        blocks: vec![
+            IrBlock {
+                pc: f_omit_pc,
+                end_pc: f_omit_pc + 8,
+                insns: vec![
+                    IrInsn { pc: f_omit_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                    IrInsn { pc: f_omit_pc + 4, raw: 0x0A00_0002 }, // beq ret
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: f_omit_pc + 4, target: Some(f_omit_pc + 0x14), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: f_omit_pc + 4, target: Some(f_omit_pc + 8), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: f_omit_pc + 8,
+                end_pc: f_omit_pc + 0x14,
+                insns: vec![
+                    IrInsn { pc: f_omit_pc + 0x08, raw: 0xE590_2000 }, // ldr r2, [r0]
+                    IrInsn { pc: f_omit_pc + 0x0C, raw: 0xE282_202A }, // add r2, r2, #42
+                    IrInsn { pc: f_omit_pc + 0x10, raw: 0xE581_2000 }, // str r2, [r1]
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_omit_pc + 0x10, target: Some(f_omit_pc + 0x14), has_cond: false }],
+            },
+            IrBlock {
+                pc: f_omit_pc + 0x14,
+                end_pc: f_omit_pc + 0x18,
+                insns: vec![IrInsn { pc: f_omit_pc + 0x14, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_omit_pc + 0x14, target: None, has_cond: false }],
+            },
+        ],
+        resume_entries: vec![f_omit_pc],
+        dispatch_entries: vec![f_omit_pc],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    // 2. High-pressure 4-LDR framed leaf exercising break-even wrapped `sm3dl_csw_*` on slow reads.
+    let f_csw = IrFunction {
+        name: "fn_r1_exec_csw".into(),
+        entry: f_csw_pc,
+        symbol: "fn_r1_exec_csw".into(),
+        blocks: vec![
+            IrBlock {
+                pc: f_csw_pc,
+                end_pc: f_csw_pc + 8,
+                insns: vec![
+                    IrInsn { pc: f_csw_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                    IrInsn { pc: f_csw_pc + 4, raw: 0x0A00_000E }, // beq ret (+0x40)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 4, target: Some(f_csw_pc + 0x44), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 4, target: Some(f_csw_pc + 8), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: f_csw_pc + 8,
+                end_pc: f_csw_pc + 0x44,
+                insns: vec![
+                    IrInsn { pc: f_csw_pc + 0x08, raw: 0xE590_4000 }, // ldr r4, [r0]
+                    IrInsn { pc: f_csw_pc + 0x0C, raw: 0xE591_5000 }, // ldr r5, [r1]
+                    IrInsn { pc: f_csw_pc + 0x10, raw: 0xE592_6000 }, // ldr r6, [r2]
+                    IrInsn { pc: f_csw_pc + 0x14, raw: 0xE593_7000 }, // ldr r7, [r3]
+                    IrInsn { pc: f_csw_pc + 0x18, raw: 0xE084_4005 }, // add r4, r4, r5
+                    IrInsn { pc: f_csw_pc + 0x1C, raw: 0xE086_6007 }, // add r6, r6, r7
+                    IrInsn { pc: f_csw_pc + 0x20, raw: 0xE088_8004 }, // add r8, r8, r4
+                    IrInsn { pc: f_csw_pc + 0x24, raw: 0xE089_9006 }, // add r9, r9, r6
+                    IrInsn { pc: f_csw_pc + 0x28, raw: 0xE088_8009 }, // add r8, r8, r9
+                    IrInsn { pc: f_csw_pc + 0x2C, raw: 0xE08A_A008 }, // add r10, r10, r8
+                    IrInsn { pc: f_csw_pc + 0x30, raw: 0xEE30_0A20 }, // vadd.f32 s0, s0, s1
+                    IrInsn { pc: f_csw_pc + 0x34, raw: 0xEE30_0A20 }, // vadd.f32 s0, s0, s1
+                    IrInsn { pc: f_csw_pc + 0x38, raw: 0xE080_000A }, // add r0, r0, r10
+                    IrInsn { pc: f_csw_pc + 0x3C, raw: 0xE080_0004 }, // add r0, r0, r4
+                    IrInsn { pc: f_csw_pc + 0x40, raw: 0xE080_0006 }, // add r0, r0, r6
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x40, target: Some(f_csw_pc + 0x44), has_cond: false }],
+            },
+            IrBlock {
+                pc: f_csw_pc + 0x44,
+                end_pc: f_csw_pc + 0x48,
+                insns: vec![IrInsn { pc: f_csw_pc + 0x44, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x44, target: None, has_cond: false }],
+            },
+        ],
+        resume_entries: vec![f_csw_pc],
+        dispatch_entries: vec![f_csw_pc],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    // 3. Multi-block function with 6 resume entries (triggers binary-search WordLabelDiff table in cold chunk!).
+    let mut res_blocks = Vec::new();
+    let mut res_entries = Vec::new();
+    for k in 0..6u32 {
+        let bpc = f_res_pc + k * 8;
+        res_entries.push(bpc);
+        let next = bpc + 8;
+        let is_last = k == 5;
+        res_blocks.push(IrBlock {
+            pc: bpc,
+            end_pc: next,
+            insns: if is_last {
+                vec![
+                    IrInsn { pc: bpc, raw: 0xE280_0001 + k },
+                    IrInsn { pc: bpc + 4, raw: 0xE12F_FF1E },
+                ]
+            } else {
+                vec![
+                    IrInsn { pc: bpc, raw: 0xE280_0001 + k },
+                    IrInsn { pc: bpc + 4, raw: 0xEAFF_FFFF }, // b next (pc+8-4 = bpc+8)
+                ]
+            },
+            successors: if is_last {
+                vec![IrEdge { kind: EdgeKind::Return, site: bpc + 4, target: None, has_cond: false }]
+            } else {
+                vec![IrEdge { kind: EdgeKind::Branch, site: bpc + 4, target: Some(next), has_cond: false }]
+            },
+        });
+    }
+    let f_res = IrFunction {
+        name: "fn_r1_exec_resume".into(),
+        entry: f_res_pc,
+        symbol: "fn_r1_exec_resume".into(),
+        blocks: res_blocks,
+        resume_entries: res_entries.clone(),
+        dispatch_entries: res_entries,
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    let funcs = vec![f_omit, f_csw, f_res];
+    let Some(mut m) = Machine::new(&funcs, true) else { return };
+    let guest_base = FUZZ_GUEST;
+    let mut mem = vec![0u8; 4 * 4096];
+    let mut pages = Vec::new();
+
+    // Mark ALL pages slow_read + slow_write so EVERY load/store executes the cold chunk stubs!
+    mem[0x0010..0x0014].copy_from_slice(&100u32.to_le_bytes());
+    mem[0x1010..0x1014].copy_from_slice(&200u32.to_le_bytes());
+    mem[0x2010..0x2014].copy_from_slice(&300u32.to_le_bytes());
+    mem[0x3010..0x3014].copy_from_slice(&400u32.to_le_bytes());
+    m.map_region(guest_base, &mut mem, &mut pages);
+    m.set_slow_pages(guest_base, &mut mem, &mut pages, 0xF, 0xF);
+
+    // Run f_omit (omit_fp_lr cold stub).
+    let mut r = [0u32; 16];
+    r[0] = guest_base + 0x0010;
+    r[1] = guest_base + 0x1020;
+    r[13] = guest_base + 0x3F00;
+    r[14] = 0x00C0_FFEE;
+    m.set_start(&r, [false; 4], &[0u32; 32]);
+    assert!(m.run(f_omit_pc, FZ), "f_omit cold slow path left native");
+    assert_eq!(u32::from_le_bytes(mem[0x1020..0x1024].try_into().unwrap()), 142);
+
+    // Run f_csw (wrapped csw cold stub across 4 slow reads + live caller-saved GPRs & VFP).
+    let mut r2 = [0u32; 16];
+    r2[0] = guest_base + 0x0010;
+    r2[1] = guest_base + 0x1010;
+    r2[2] = guest_base + 0x2010;
+    r2[3] = guest_base + 0x3010;
+    r2[8] = 7;
+    r2[9] = 11;
+    r2[10] = 13;
+    r2[13] = guest_base + 0x3F00;
+    r2[14] = 0x00C0_FFEE;
+    let mut s2 = [0u32; 32];
+    s2[0] = 1.0f32.to_bits();
+    s2[1] = 2.5f32.to_bits();
+    m.set_start(&r2, [false; 4], &s2);
+    assert!(m.run(f_csw_pc, FZ), "f_csw cold slow path left native");
+    let got2 = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+    // r4=100+200=300, r6=300+400=700, r8=7+300=307, r9=11+700=711, r8=307+711=1018,
+    // r10=13+1018=1031, r0=(guest_base+0x10)+1031+300+700
+    assert_eq!(got2[0], (guest_base + 0x0010).wrapping_add(1031 + 300 + 700));
+    assert_eq!(m.s(0), 6.0f32.to_bits(), "f_csw VFP s0 must survive 4 cold csw slow reads");
+
+    // Run f_res with block budget = 1 so EVERY block bounces through the chunked cold
+    // binary-search `emit_pc_switch` (`WordLabelDiff` cold -> hot)!
+    let mut r3 = [0u32; 16];
+    r3[0] = 10;
+    r3[13] = guest_base + 0x3F00;
+    r3[14] = 0x00C0_FFEE;
+    m.set_start(&r3, [false; 4], &[0u32; 32]);
+    assert!(m.run_with_budget(f_res_pc, FZ, 1), "f_res chunked cold resume switch failed");
+    let got3 = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+    // 10 + 1 + 2 + 3 + 4 + 5 + 6 = 31
+    assert_eq!(got3[0], 31, "f_res chunked cold resume switch result mismatch");
+}

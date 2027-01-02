@@ -1209,7 +1209,7 @@ pub fn compute_asm_program_info_ex_jobs(
                                         if !cset.contains(&ti) {
                                             cset.push(ti);
                                         }
-                                        if e.kind == EdgeKind::Branch {
+                                        if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
                                             if !lr_tails.contains(&ti) {
                                                 lr_tails.push(ti);
                                             }
@@ -1219,7 +1219,7 @@ pub fn compute_asm_program_info_ex_jobs(
                                         continue;
                                     }
                                 }
-                                if e.kind == EdgeKind::Branch {
+                                if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
                                     // AZ1: Known leaf external tail-call override (e.g. Mtx3x4CopyIfDistinct).
                                     if let Some(ext) = external_access.get(&t) {
                                         gr |= ext.in_gpr_mask | (1 << 14);

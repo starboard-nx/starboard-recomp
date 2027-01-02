@@ -77,12 +77,105 @@ pub struct ShardContext<'a> {
     pub program_info: Option<&'a AsmProgramInfo>,
 }
 
+/// Chunk caps for `.text` hot/cold splitting (`hot + cold + 4 KiB align <= 836 KiB < 1 MiB`),
+/// guaranteeing every hot-to-cold `b.cond`/`cbz`/`cbnz`/`adr` stays well within signed
+/// `imm19`/`imm21` +-1 MiB reach with zero veneers while packing hot functions into pure
+/// 4 KiB hot pages for Cortex-A57 L1 ITLB / L2 I-cache efficiency.
+pub const CHUNK_HOT_CAP: usize = 384 * 1024;
+pub const CHUNK_COLD_CAP: usize = 384 * 1024;
+pub const CHUNK_TOTAL_CAP: usize = 832 * 1024;
+
+pub struct ColdFdeInfo {
+    pub fs: u32,
+    pub omit_fp_lr: bool,
+    pub save_pairs: Vec<(u32, bool, u8, Option<u8>)>,
+}
+
+pub struct DeferredLocalHelper {
+    pub name: String,
+    pub buf: ColdBuf,
+}
+
+pub struct DeferredColdEntry {
+    pub cold_sym_name: Option<String>,
+    pub cold_fde: Option<ColdFdeInfo>,
+    pub buf: ColdBuf,
+    pub extra_helpers: Vec<DeferredLocalHelper>,
+}
+
+impl DeferredColdEntry {
+    pub fn byte_len_upper_bound(&self) -> usize {
+        let mut total = self.buf.byte_len_upper_bound();
+        for h in &self.extra_helpers {
+            total += h.buf.byte_len_upper_bound();
+        }
+        total + 16
+    }
+
+    pub fn emit_into(self, obj: &mut A64ObjectBuilder) {
+        if !self.buf.ops.is_empty() {
+            let sym = self
+                .cold_sym_name
+                .as_deref()
+                .map(|name| obj.define_local_func_sym(name));
+            if let Some(ref fde) = self.cold_fde {
+                obj.cfi_startproc();
+                if fde.fs > 0 {
+                    obj.cfi_def_cfa_offset(fde.fs);
+                    if !fde.omit_fp_lr {
+                        obj.cfi_offset(29, -(fde.fs as i32));
+                        obj.cfi_offset(30, -((fde.fs - 8) as i32));
+                    }
+                    for &(off, is_d, r0, r1_opt) in &fde.save_pairs {
+                        let base_reg = if is_d { 64 } else { 0 };
+                        obj.cfi_offset(base_reg + r0 as u32, -((fde.fs - off) as i32));
+                        if let Some(r1) = r1_opt {
+                            obj.cfi_offset(base_reg + r1 as u32, -((fde.fs - (off + 8)) as i32));
+                        }
+                    }
+                }
+                self.buf.flush_into(obj);
+                obj.cfi_endproc();
+            } else {
+                self.buf.flush_into_no_cfi(obj);
+            }
+            if let Some(s) = sym {
+                obj.end_sym_size(s);
+            }
+        }
+        for helper in self.extra_helpers {
+            let hsym = obj.define_local_func_sym(&helper.name);
+            helper.buf.flush_into_no_cfi(obj);
+            obj.end_sym_size(hsym);
+        }
+    }
+}
+
+pub struct HotColdChunk {
+    pub enabled: bool,
+    pub hot_bytes: usize,
+    pub cold_bytes: usize,
+    pub entries: Vec<DeferredColdEntry>,
+}
+
+impl HotColdChunk {
+    pub fn new() -> Self {
+        Self {
+            enabled: false,
+            hot_bytes: 0,
+            cold_bytes: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
 /// Reusable scratch buffers carried across functions in a shard (zero per-fn Vec allocs).
 pub struct ShardScratch {
     pub body: ColdBuf,
     pub cold: ColdBuf,
     pub helpers: ShardHelperTable,
     pub folded_literals: HashSet<u32>,
+    pub hot_cold: HotColdChunk,
     sym_cache: HashMap<String, SymId>,
 }
 
@@ -93,8 +186,21 @@ impl ShardScratch {
             cold: ColdBuf::with_capacity(2048),
             helpers: ShardHelperTable::new(),
             folded_literals: fx_set(),
+            hot_cold: HotColdChunk::new(),
             sym_cache: fx_map(),
         }
+    }
+
+    /// Flush all deferred cold entries in the current chunk on a fresh 4 KiB page boundary.
+    pub fn flush_cold_chunk(&mut self, obj: &mut A64ObjectBuilder) {
+        if !self.hot_cold.entries.is_empty() {
+            obj.align(4096);
+            for entry in self.hot_cold.entries.drain(..) {
+                entry.emit_into(obj);
+            }
+        }
+        self.hot_cold.hot_bytes = 0;
+        self.hot_cold.cold_bytes = 0;
     }
 
     pub fn intern_sym(&mut self, obj: &mut A64ObjectBuilder, name: &str) -> SymId {
@@ -132,6 +238,422 @@ pub fn insn_clobbers_nzcv(w: u32) -> bool {
     // BR/BLR/RET
     if (w & 0xFE1F_FC1F) == 0xD61F_0000 { return true; }
     false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum X3DeferredWord {
+    Safe,
+    AddX3Imm,
+    Unsafe,
+}
+
+/// Rank 2A: Ultra-conservative AArch64 word classifier for intra-block sinking of
+/// `stur x3, [x22, #-32]` (`mRangeGeneration` flush). Returns `Safe` only for
+/// straight-line instructions proven never to branch/call/barrier/atomic, never to
+/// read `[x22, #-32]` (or write `[x22, ...]`), never to write `x22`, and never to
+/// read/write `x3`/`w3` (except `str x3, [fp_reg, #16]` stamping a fast-page entry).
+#[inline]
+fn classify_word_for_deferred_x3(w: u32) -> X3DeferredWord {
+    let op0 = (w >> 25) & 0xF;
+    match op0 {
+        // Branches / Exception / System: only allow NZCV save/restore and NOP.
+        0b1010 | 0b1011 => {
+            if matches!(w, 0xD53B_4218 | 0xD51B_4218 | 0xD503_201F) {
+                X3DeferredWord::Safe
+            } else {
+                X3DeferredWord::Unsafe
+            }
+        }
+        // Data Processing - Immediate
+        0b1000 | 0b1001 => {
+            // `add x3, x3, #uimm12` (sh = 0): exact generation bump before the next `stur x3`.
+            if (w & 0xFFC0_03FF) == 0x9100_0063 {
+                return X3DeferredWord::AddX3Imm;
+            }
+            let rd = w & 0x1F;
+            if rd == 3 || rd == 22 {
+                return X3DeferredWord::Unsafe;
+            }
+            // MOVZ/MOVN/MOVK and ADR/ADRP have immediate bits in [9:5], not Rn.
+            if (w & 0x1F80_0000) == 0x1280_0000 || (w & 0x1F00_0000) == 0x1000_0000 {
+                return X3DeferredWord::Safe;
+            }
+            let rn = (w >> 5) & 0x1F;
+            if rn == 3 {
+                return X3DeferredWord::Unsafe;
+            }
+            // EXTR also reads Rm in [20:16].
+            if (w & 0x1F80_0000) == 0x1380_0000 && ((w >> 16) & 0x1F) == 3 {
+                return X3DeferredWord::Unsafe;
+            }
+            X3DeferredWord::Safe
+        }
+        // Data Processing - Register
+        0b0101 | 0b1101 => {
+            // CCMP/CCMN: bits [3:0] are NZCV imm (never writes a GPR).
+            if (w & 0x3FE0_0410) == 0x3A40_0000 {
+                let rn = (w >> 5) & 0x1F;
+                let is_imm = (w & (1 << 11)) != 0;
+                let rm = (w >> 16) & 0x1F;
+                if rn == 3 || (!is_imm && rm == 3) {
+                    return X3DeferredWord::Unsafe;
+                }
+                return X3DeferredWord::Safe;
+            }
+            let rd = w & 0x1F;
+            let rn = (w >> 5) & 0x1F;
+            if rd == 3 || rd == 22 || rn == 3 {
+                return X3DeferredWord::Unsafe;
+            }
+            // 1-source DP (`rbit`/`rev`/`clz`) has opcode in [20:16], not Rm.
+            if (w & 0x5FE0_0000) != 0x5AC0_0000 && ((w >> 16) & 0x1F) == 3 {
+                return X3DeferredWord::Unsafe;
+            }
+            // 3-source DP (`madd`/`msub`/`smaddl`/`umaddl`) also reads Ra in [14:10].
+            if (w & 0x1F00_0000) == 0x1B00_0000 && ((w >> 10) & 0x1F) == 3 {
+                return X3DeferredWord::Unsafe;
+            }
+            X3DeferredWord::Safe
+        }
+        // Scalar FP & NEON
+        0b0111 | 0b1111 => {
+            // Scalar FP <-> GPR conversion / FMOV.
+            if (w & 0x5F20_FC00) == 0x1E20_0000 {
+                let rd = w & 0x1F;
+                let rn = (w >> 5) & 0x1F;
+                if rd == 3 || rd == 22 || rn == 3 {
+                    return X3DeferredWord::Unsafe;
+                }
+                return X3DeferredWord::Safe;
+            }
+            // Vector copy / DUP / INS / UMOV / SMOV.
+            if (w & 0x9F20_0400) == 0x0E00_0400 {
+                let rd = w & 0x1F;
+                let rn = (w >> 5) & 0x1F;
+                if rd == 3 || rd == 22 || rn == 3 {
+                    return X3DeferredWord::Unsafe;
+                }
+                return X3DeferredWord::Safe;
+            }
+            // Pure scalar FP arithmetic / compare / select or pure NEON bitwise ops (no GPR access).
+            if (w & 0x5F00_0000) == 0x1E00_0000 || (w & 0x9F20_0000) == 0x0E20_0000 {
+                return X3DeferredWord::Safe;
+            }
+            X3DeferredWord::Unsafe
+        }
+        // Loads and Stores
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            // Reject all exclusives / ordered / atomics (`ldxr`/`stxr`/`ldaxr`/`stlxr`/etc.).
+            if (w & 0x3F00_0000) == 0x0800_0000 {
+                return X3DeferredWord::Unsafe;
+            }
+            // LDP / STP
+            if (w & 0x3A00_0000) == 0x2800_0000 {
+                let is_fp = (w & (1 << 26)) != 0;
+                let rn = (w >> 5) & 0x1F;
+                let rt = w & 0x1F;
+                let rt2 = (w >> 10) & 0x1F;
+                if rn == 3 || rn == 22 {
+                    return X3DeferredWord::Unsafe;
+                }
+                if !is_fp && (rt == 3 || rt == 22 || rt2 == 3 || rt2 == 22) {
+                    return X3DeferredWord::Unsafe;
+                }
+                return X3DeferredWord::Safe;
+            }
+            // Single-register LDR / STR / LDUR / STUR
+            if (w & 0x3B00_0000) == 0x3800_0000 || (w & 0x3B00_0000) == 0x3900_0000 {
+                let is_unsigned = (w & 0x0100_0000) != 0;
+                let is_fp = (w & (1 << 26)) != 0;
+                let opc = (w >> 22) & 3;
+                let is_load = if is_fp { (opc & 1) != 0 } else { opc != 0 };
+                let rn = (w >> 5) & 0x1F;
+                let rt = w & 0x1F;
+                if rn == 3 {
+                    return X3DeferredWord::Unsafe;
+                }
+                if !is_unsigned {
+                    if (w & 0x0020_0C00) == 0x0020_0800 {
+                        // Register-offset load/store: `[rn, rm, ext #sh]`.
+                        let rm = (w >> 16) & 0x1F;
+                        if rm == 3 {
+                            return X3DeferredWord::Unsafe;
+                        }
+                        if rn == 22 {
+                            // Allow only unsigned-index reads of `mFastPageGroups[idx >= 0]`.
+                            let opt = (w >> 13) & 7;
+                            if !is_load || !matches!(opt, 2 | 3) {
+                                return X3DeferredWord::Unsafe;
+                            }
+                        }
+                    } else if (w & 0x0020_0C00) == 0x0000_0000 || (w & 0x0020_0400) == 0x0000_0400 {
+                        // Unscaled LDUR/STUR or pre/post-index writeback: never touch x22 (protects [x22, #-32]).
+                        if rn == 22 {
+                            return X3DeferredWord::Unsafe;
+                        }
+                    } else {
+                        return X3DeferredWord::Unsafe;
+                    }
+                } else if !is_load && rn == 22 {
+                    return X3DeferredWord::Unsafe;
+                }
+                if !is_fp && is_load && (rt == 3 || rt == 22) {
+                    return X3DeferredWord::Unsafe;
+                }
+                // Note: `!is_fp && !is_load && rt == 3 && rn != 22 && rn != 3` is `str x3, [fp, #16]`,
+                // which stamps the fast-page WriteGeneration with the live bumped `x3` -> Safe!
+                return X3DeferredWord::Safe;
+            }
+            X3DeferredWord::Unsafe
+        }
+        _ => X3DeferredWord::Unsafe,
+    }
+}
+
+/// Rank 2A: Intra-block sinking of redundant `stur x3, [x22, #-32]` (`mRangeGeneration`) flushes.
+///
+/// Within a single straight-line basic-block segment, if store `S1` emits `stur x3, [x22, #-32]`
+/// and a subsequent store `S2` emits `add x3, x3, #c2; stur x3, [x22, #-32]` with no intervening
+/// branches-in (other than pure cold-return labels), no calls/barriers/atomics, and no reads/writes
+/// of `x3` or `[x22, #-32]`, we delete `S1`'s hot `stur x3, [x22, #-32]` and insert a compensating
+/// `stur x3, [x22, #-32]` at the entry of each per-instruction `.cold` slow-path stub jumped to
+/// strictly between `S1` and `S2`. Every fast-path page stamp (`str x3, [fp, #16]`) remains intact
+/// and every slow-path/fault/exit observes the exact same `mRangeGeneration` value.
+fn sink_block_range_gen_flushes(
+    body_ops: &mut Vec<ColdOp>,
+    blk_body_start: usize,
+    cold_ops: &mut Vec<ColdOp>,
+    blk_cold_start: usize,
+) {
+    let stur_word = starboard_a64_elf::encode::enc_ldst_simm9(
+        3,
+        false,
+        0,
+        0,
+        3,
+        22,
+        OFF_MEM_REL_RANGE_GEN as i64,
+    )
+    .unwrap();
+    let body_slice = &body_ops[blk_body_start..];
+    let mut stur_positions: Vec<usize> = Vec::new();
+    for (i, &op) in body_slice.iter().enumerate() {
+        if matches!(op, ColdOp::Word(w) if w == stur_word) {
+            stur_positions.push(i);
+        }
+    }
+    if stur_positions.len() < 2 {
+        return;
+    }
+
+    let cold_slice = &cold_ops[blk_cold_start..];
+
+    // Index all labels referenced in `body_slice` (`min_idx..=max_idx`) and in `cold_slice`.
+    let mut hot_ref_span: HashMap<LabelId, (usize, usize)> = fx_map();
+    for (i, &op) in body_slice.iter().enumerate() {
+        let lbl_opt = match op {
+            ColdOp::BLbl(l)
+            | ColdOp::BlLbl(l)
+            | ColdOp::BCondLbl(_, l)
+            | ColdOp::CbzLbl(_, _, l)
+            | ColdOp::CbnzLbl(_, _, l)
+            | ColdOp::TbzLbl(_, _, l)
+            | ColdOp::TbnzLbl(_, _, l)
+            | ColdOp::AdrLbl(_, l)
+            | ColdOp::AdrpLbl(_, l)
+            | ColdOp::AddLo12Lbl(_, _, l) => Some(l),
+            ColdOp::WordLabelDiff(t, b) => {
+                for l in [t, b] {
+                    hot_ref_span
+                        .entry(l)
+                        .and_modify(|e| { e.0 = e.0.min(i); e.1 = e.1.max(i); })
+                        .or_insert((i, i));
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(l) = lbl_opt {
+            hot_ref_span
+                .entry(l)
+                .and_modify(|e| { e.0 = e.0.min(i); e.1 = e.1.max(i); })
+                .or_insert((i, i));
+        }
+    }
+
+    let mut cold_bind_pos: HashMap<LabelId, usize> = fx_map();
+    let mut cold_refs: HashSet<LabelId> = fx_set();
+    for (ci, &op) in cold_slice.iter().enumerate() {
+        match op {
+            ColdOp::Bind(l) => {
+                cold_bind_pos.insert(l, ci);
+            }
+            ColdOp::BLbl(l)
+            | ColdOp::BlLbl(l)
+            | ColdOp::BCondLbl(_, l)
+            | ColdOp::CbzLbl(_, _, l)
+            | ColdOp::CbnzLbl(_, _, l)
+            | ColdOp::TbzLbl(_, _, l)
+            | ColdOp::TbnzLbl(_, _, l)
+            | ColdOp::AdrLbl(_, l)
+            | ColdOp::AdrpLbl(_, l)
+            | ColdOp::AddLo12Lbl(_, _, l) => {
+                cold_refs.insert(l);
+            }
+            ColdOp::WordLabelDiff(t, b) => {
+                cold_refs.insert(t);
+                cold_refs.insert(b);
+            }
+            _ => {}
+        }
+    }
+
+    let mut delete_body_rel: Vec<usize> = Vec::new();
+    let mut patch_cold_rel: Vec<usize> = Vec::new();
+    let mut patched_cold_labels: HashSet<LabelId> = fx_set();
+
+    for w in stur_positions.windows(2) {
+        let pos1 = w[0];
+        let pos2 = w[1];
+        let mut ok = true;
+        let mut seen_add_x3 = false;
+        let mut pair_cold_lbls: Vec<(LabelId, usize)> = Vec::new();
+
+        for i in (pos1 + 1)..pos2 {
+            match body_slice[i] {
+                ColdOp::Bind(l) => {
+                    // Only pure cold-return `done_lbl`s may appear inside (pos1, pos2).
+                    if hot_ref_span.contains_key(&l) || !cold_refs.contains(&l) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ColdOp::BCondLbl(_, l)
+                | ColdOp::CbzLbl(_, _, l)
+                | ColdOp::CbnzLbl(_, _, l)
+                | ColdOp::TbzLbl(_, _, l)
+                | ColdOp::TbnzLbl(_, _, l) => {
+                    if seen_add_x3 {
+                        ok = false;
+                        break;
+                    }
+                    let Some(&ci) = cold_bind_pos.get(&l) else {
+                        ok = false;
+                        break;
+                    };
+                    // `l` must be exclusively entered from inside `(pos1, pos2)` (no outside hot
+                    // refs, no cold refs, and no fallthrough from a preceding cold stub).
+                    let &(min_r, max_r) = hot_ref_span.get(&l).unwrap();
+                    if min_r <= pos1 || max_r >= pos2 || cold_refs.contains(&l) {
+                        ok = false;
+                        break;
+                    }
+                    // Verify zero fallthrough into `cold_slice[ci]`: preceding non-CFI op must
+                    // be absent (`ci == 0`) or an unconditional terminator (`b`, `b_sym`, `ret`).
+                    let mut prev_ok = true;
+                    let mut p = ci;
+                    while p > 0 {
+                        p -= 1;
+                        match cold_slice[p] {
+                            ColdOp::CfiDefCfa(_)
+                            | ColdOp::CfiOff(_, _)
+                            | ColdOp::CfiRemember
+                            | ColdOp::CfiRestore => continue,
+                            ColdOp::BLbl(_) | ColdOp::BSym(_) | ColdOp::Word(0xD65F_03C0) => {
+                                prev_ok = true;
+                                break;
+                            }
+                            _ => {
+                                prev_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !prev_ok {
+                        ok = false;
+                        break;
+                    }
+                    if matches!(
+                        cold_slice.get(ci + 1),
+                        Some(ColdOp::DataWord(_) | ColdOp::WordLabelDiff(_, _) | ColdOp::Align(_))
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    if !pair_cold_lbls.iter().any(|&(pl, _)| pl == l) {
+                        pair_cold_lbls.push((l, ci));
+                        if pair_cold_lbls.len() > 3 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ColdOp::Word(word) => match classify_word_for_deferred_x3(word) {
+                    X3DeferredWord::Safe => {}
+                    X3DeferredWord::AddX3Imm => {
+                        if seen_add_x3 {
+                            ok = false;
+                            break;
+                        }
+                        seen_add_x3 = true;
+                    }
+                    X3DeferredWord::Unsafe => {
+                        ok = false;
+                        break;
+                    }
+                },
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if ok {
+            delete_body_rel.push(pos1);
+            for (l, ci) in pair_cold_lbls {
+                if patched_cold_labels.insert(l) {
+                    patch_cold_rel.push(ci);
+                }
+            }
+        }
+    }
+
+    if delete_body_rel.is_empty() {
+        return;
+    }
+
+    // Remove eliminated hot `stur x3, [x22, #-32]` words in a single linear pass.
+    let mut del_idx = 0usize;
+    let mut write_idx = blk_body_start;
+    let old_len = body_ops.len();
+    for read_idx in blk_body_start..old_len {
+        if del_idx < delete_body_rel.len() && read_idx == blk_body_start + delete_body_rel[del_idx] {
+            del_idx += 1;
+            continue;
+        }
+        body_ops[write_idx] = body_ops[read_idx];
+        write_idx += 1;
+    }
+    body_ops.truncate(write_idx);
+
+    // Insert compensating `stur x3, [x22, #-32]` immediately after each patched cold `Bind(l)`.
+    if !patch_cold_rel.is_empty() {
+        patch_cold_rel.sort_unstable();
+        let add_n = patch_cold_rel.len();
+        let old_cold_len = cold_ops.len();
+        let mut new_cold_tail = Vec::with_capacity((old_cold_len - blk_cold_start) + add_n);
+        let mut p_idx = 0usize;
+        for (ci, &op) in cold_ops[blk_cold_start..].iter().enumerate() {
+            new_cold_tail.push(op);
+            if p_idx < patch_cold_rel.len() && ci == patch_cold_rel[p_idx] {
+                new_cold_tail.push(ColdOp::Word(stur_word));
+                p_idx += 1;
+            }
+        }
+        cold_ops.truncate(blk_cold_start);
+        cold_ops.extend_from_slice(&new_cold_tail);
+    }
 }
 
 #[inline]
@@ -4495,7 +5017,7 @@ pub struct FnEmitter<'a, 'b> {
     pub tail_nf_labels: BTreeMap<u32, LabelId>,
     pub tail_ind_lbl: Option<LabelId>,
     pub tail_ind_nf_lbl: Option<LabelId>,
-    pub cs_shard_wrappers: BTreeMap<(ShardHelper, u16), LabelId>,
+    pub cs_shard_wrappers: BTreeMap<(ShardHelper, u16), (LabelId, u32)>,
 
     // Mutable per-block / per-function emission state
     pub hw_nzcv_valid: bool,
@@ -7633,7 +8155,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
         let target = branch_target(term.pc, term.raw);
-        if !self.block_pcs.contains(&target) {
+        let ft_pc_chk = term.pc.wrapping_add(4);
+        if !self.block_pcs.contains(&target) || !self.block_pcs.contains(&ft_pc_chk) {
             return false;
         }
         let pcond = (insns[start].raw >> 28) & 0xF;
@@ -8162,7 +8685,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
         let target = branch_target(term.pc, term.raw);
-        if !self.block_pcs.contains(&target) {
+        let ft_pc_chk = term.pc.wrapping_add(4);
+        if !self.block_pcs.contains(&target) || !self.block_pcs.contains(&ft_pc_chk) {
             return false;
         }
         let inv_cond = invert_cond(tcond);
@@ -10741,6 +11265,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().b_lbl(epi);
     }
 
+    pub fn emit_resume_or_branch(&mut self, target: u32) {
+        if self.block_pcs.contains(&target) {
+            let need_sw_exit = self.cur_sw_deferred_hdr.map_or(false, |hpc| {
+                self.sw_deferred_blk_to_hdr.get(&target) != Some(&hpc)
+            });
+            if self.in_cond_depth == 0 && self.next_block_pc == Some(target) {
+                if need_sw_exit {
+                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                    self.emit_hot_sw_deferred_flush(fp_c);
+                }
+                return;
+            }
+            let lbl = self.branch_target_label(target);
+            self.hot().b_lbl(lbl);
+        } else {
+            self.emit_return_flow_imm(1, target, 0);
+        }
+    }
+
     pub fn emit_goto_or_branch(&mut self, target: u32) {
         if self.block_pcs.contains(&target) {
             let need_sw_exit = self.cur_sw_deferred_hdr.map_or(false, |hpc| {
@@ -10755,6 +11298,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             let lbl = self.branch_target_label(target);
             self.hot().b_lbl(lbl);
+        } else if !self.force_branch_returns && self.ctx.function_symbols.contains_key(&target) {
+            if self.cur_sw_deferred_hdr.is_some() {
+                let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                self.emit_hot_sw_deferred_flush(fp_c);
+            }
+            let nf = self.uses_flags
+                && !self.ctx.cfg.block_entry_hooks
+                && (!self.flags_dirty_in_block
+                    || !self.callee_needs_flags(target)
+                    || (self.return_flags_dead && !self.callee_reads_flags(target)));
+            let tlbl = self.tail_label(target, nf);
+            if nf {
+                if self.in_cond_depth == 0 {
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                }
+                self.hot().b_lbl(tlbl);
+            } else {
+                self.emit_materialize_nzcv();
+                self.hot().b_lbl(tlbl);
+            }
         } else {
             self.emit_return_flow_imm(1, target, 0);
         }
@@ -11293,12 +11858,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             };
             if !extra_entries.is_empty() {
                 let resume_lbl = self.new_label();
-                if self.tiny_function {
-                    // AX1/AZ2: 1-insn hot resume check (w0 == 0 on normal calls, 1 on resume).
-                    // `resume_lbl` is bound at offset 0 of `.cold`, so displacement <= body_bytes+256 <= 28.3 KB < 32 KB.
-                    self.scratch.body.tbnz_lbl(0, 0, resume_lbl);
-                } else if self.small_function {
-                    // AZ2: Medium functions (28-960 KB) also get 1-insn `cbnz w0, resume_lbl`!
+                if self.small_function {
+                    // AZ2 + Rank 1: 1-insn hot resume check (w0 == 0 on normal calls, 1 on resume)
+                    // with +-1 MiB imm19 reach across chunked hot/cold blocks.
                     self.scratch.body.cbnz_lbl(0, 0, resume_lbl);
                 } else {
                     let cont = self.new_label();
@@ -11798,6 +12360,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let idx = emit_order[emit_pos];
             let block = &blocks[idx];
             let bpc = block.pc;
+            let blk_body_start = self.scratch.body.ops.len();
+            let blk_cold_start = self.scratch.cold.ops.len();
             self.cur_block_pc = bpc;
             self.next_block_pc = emit_order.get(emit_pos + 1).map(|&ni| blocks[ni].pc);
             self.cur_is_sw_block = false;
@@ -13243,6 +13807,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.x3_gen_valid && (bi == n_insns || rcache_terminal_preserves_cache(block)),
                 );
             }
+            if self.plan.needs_mem_writes && self.cur_sw_deferred_hdr.is_none() {
+                sink_block_range_gen_flushes(
+                    &mut self.scratch.body.ops,
+                    blk_body_start,
+                    &mut self.scratch.cold.ops,
+                    blk_cold_start,
+                );
+            }
         }
         self.next_block_pc = None;
         for (hpc, expected) in &active_rc_headers {
@@ -13380,10 +13952,47 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             c
         };
-        let csw_inline_flush = paired_ops_count(&csvfp_flush_items) + paired_ops_count(&csgpr_flush_items) <= 2;
-        let csw_inline_reload = paired_ops_count(&self.csvfp_items) + paired_ops_count(&self.csgpr_items) <= 2;
+        let flush_paired = paired_ops_count(&csvfp_flush_items) + paired_ops_count(&csgpr_flush_items);
+        let reload_paired = paired_ops_count(&self.csvfp_items) + paired_ops_count(&self.csgpr_items);
+        let csw_inline_flush = flush_paired <= 2;
+        let csw_inline_reload = reload_paired <= 2;
+        let flush_insns = if flush_paired == 0 {
+            0
+        } else if csw_inline_flush {
+            flush_paired
+        } else {
+            1
+        };
+        let reload_insns = if reload_paired == 0 {
+            0
+        } else if csw_inline_reload {
+            reload_paired
+        } else {
+            1
+        };
+        let csw_extra_per_site = flush_insns + reload_insns;
+        let csw_wrapper_insns = 4 + csw_extra_per_site; // stp + flush + bl + reload + ldp + ret
 
-        // If any cs_shard_wrappers exist and need > 2 flush/reload ops, ensure the mini-helpers are emitted.
+        // Rank 1: Break-even gate `sm3dl_csw_*` wrappers (inline low-use sites directly into
+        // `.cold`, and emit surviving wrappers without FDEs since all ShardHelpers are noexcept).
+        let mut kept_cs_wraps: Vec<((ShardHelper, u16), LabelId, LabelId)> = Vec::new();
+        let mut inline_csw_map: HashMap<LabelId, LabelId> = fx_map();
+        let mut inline_csw_extra_bytes: usize = 0;
+        for (&(sh, hi16), &(wlbl, uses)) in &self.cs_shard_wrappers {
+            let target_lbl = if hi16 == 0 {
+                self.scratch.helpers.get_or_alloc(self.obj, sh)
+            } else {
+                self.scratch.helpers.get_or_alloc_hi16(self.obj, sh, hi16)
+            };
+            if (uses as usize) * csw_extra_per_site > csw_wrapper_insns {
+                kept_cs_wraps.push(((sh, hi16), wlbl, target_lbl));
+            } else {
+                inline_csw_map.insert(wlbl, target_lbl);
+                inline_csw_extra_bytes += (uses as usize) * csw_extra_per_site * 4;
+            }
+        }
+
+        // If any cs_shard_wrappers (kept or inlined) need > 2 flush/reload ops, ensure the mini-helpers are emitted.
         if !self.cs_shard_wrappers.is_empty() {
             if !csw_inline_flush {
                 let has_v = !csvfp_flush_items.is_empty();
@@ -13404,6 +14013,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if self.has_csgpr {
                     self.used_csgpr_reload = true;
                 }
+            }
+        }
+
+        let mut csw_flush_buf = ColdBuf::with_capacity(4);
+        let mut csw_reload_buf = ColdBuf::with_capacity(4);
+        if !self.cs_shard_wrappers.is_empty() {
+            if csw_inline_flush {
+                Self::emit_paired_vfp_ops(&mut csw_flush_buf, &csvfp_flush_items, false);
+                Self::emit_paired_gpr_ops(&mut csw_flush_buf, &csgpr_flush_items, false);
+            } else {
+                let has_v = !csvfp_flush_items.is_empty();
+                let has_g = !csgpr_flush_items.is_empty();
+                if has_v && has_g {
+                    csw_flush_buf.bl_lbl(self.cs_flush_lbl);
+                } else if has_v {
+                    csw_flush_buf.bl_lbl(self.csvfp_flush_lbl);
+                } else if has_g {
+                    csw_flush_buf.bl_lbl(self.csgpr_flush_lbl);
+                }
+            }
+            if csw_inline_reload {
+                Self::emit_paired_vfp_ops(&mut csw_reload_buf, &self.csvfp_items, true);
+                Self::emit_paired_gpr_ops(&mut csw_reload_buf, &self.csgpr_items, true);
+            } else if self.has_csvfp && self.has_csgpr {
+                csw_reload_buf.bl_lbl(self.cs_reload_lbl);
+            } else if self.has_csvfp {
+                csw_reload_buf.bl_lbl(self.csvfp_reload_lbl);
+            } else if self.has_csgpr {
+                csw_reload_buf.bl_lbl(self.csgpr_reload_lbl);
             }
         }
 
@@ -13590,10 +14228,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // AO1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
-        // `tiny_function` (`tbz`/`tbnz`, ±32 KB) only branches within `body`.
-        // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, ±1 MB) only branches within
-        // `body + epilogue (<=512 B) + cold + vfp_slow (<=256 B) + tail epilogues (<=256 B each)`.
+        // AO1 + Rank 1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
+        // `tiny_function` (`tbz`/`tbnz`, +-32 KB) only branches within `body`.
+        // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, +-1 MB) only branches within the active
+        // hot/cold chunk (`hot_bytes + cold_bytes + 4 KB align <= CHUNK_TOTAL_CAP + 4 KB < 1 MB`).
         let body_bytes = self.scratch.body.byte_len_upper_bound();
         let cold_extra = if omit_fp_lr {
             self.scratch.cold.count_bl_ops() * 8
@@ -13601,18 +14239,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             0
         };
         let vfp_slow_bytes = if self.uses_vfp_slow { 256 } else { 0 };
-        let cold_bytes = self.scratch.cold.byte_len_upper_bound() + cold_extra + vfp_slow_bytes;
+        let blim_bytes = if used_blim_raw || self.used_blim_raw_full || used_blim_tail || used_blim_tail_nf {
+            160
+        } else {
+            0
+        };
         let tail_bytes = (self.tail_labels.len() + usize::from(self.tail_ind_lbl.is_some())) * 256;
-        let total_bytes = body_bytes + 512 + cold_bytes + tail_bytes;
-        if self.small_function && total_bytes > 960_000 {
+        let hot_est = body_bytes + 512 + tail_bytes;
+        let cold_est = self.scratch.cold.byte_len_upper_bound()
+            + cold_extra
+            + inline_csw_extra_bytes
+            + vfp_slow_bytes
+            + blim_bytes
+            + kept_cs_wraps.len() * 48
+            + 384;
+        if self.small_function && hot_est + cold_est > CHUNK_TOTAL_CAP {
             return Some(EmitRetry::Range(RangeMode::Large));
         }
         if self.tiny_function && body_bytes > 28_000 {
             return Some(EmitRetry::Range(RangeMode::SmallOnly));
         }
 
+        // Flush the active hot/cold chunk before starting this function if adding it would
+        // exceed the chunk span budget (or if this is a giant `!small_function` function).
+        if self.scratch.hot_cold.enabled {
+            let fits_cur = self.small_function
+                && self.scratch.hot_cold.hot_bytes + hot_est <= CHUNK_HOT_CAP
+                && self.scratch.hot_cold.cold_bytes + cold_est <= CHUNK_COLD_CAP
+                && self.scratch.hot_cold.hot_bytes
+                    + self.scratch.hot_cold.cold_bytes
+                    + hot_est
+                    + cold_est
+                    <= CHUNK_TOTAL_CAP;
+            if self.scratch.hot_cold.hot_bytes > 0 && !fits_cur {
+                self.scratch.flush_cold_chunk(self.obj);
+            }
+            if self.scratch.hot_cold.hot_bytes == 0 {
+                self.obj.align(4096);
+            }
+        }
+        let hot_start = self.obj.cur_offset();
+
         // -------------------------------------------------------------------
-        // Now emit final machine code directly into `self.obj`!
+        // Now emit final hot machine code directly into `self.obj`!
         // -------------------------------------------------------------------
         self.obj.align(4);
 
@@ -13819,9 +14488,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             None
         };
 
-        // Shared epilogue (BN2: when dead-return pruning trims at least one flush, place the
-        // pruned hot normal-return epilogue immediately after `body` and the full-flush epilogue
-        // for BlockLimit/Fault/SVC exits cold right after `ret`).
+        // Shared HOT epilogue (BN2: when dead-return pruning trims at least one flush, place
+        // the pruned hot normal-return epilogue immediately after `body`, while the cold
+        // full-flush epilogue for Fault/SVC/BlockLimit exits goes to `.cold`).
         if has_split_ret {
             if self.uses_flags && self.epi_ret_reached {
                 self.obj.bind(self.epi_ret_lbl);
@@ -13845,31 +14514,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
             }
             self.obj.ret();
-
-            // CF1: Cold abnormal call-return normalizer (`Returned(0)` -> `Branch(1)`) so no
-            // abnormal callee exit ever leaks `w0 == 0` with `pc != entry_lr`.
-            if self.epi_abn_reached {
-                self.obj.bind(self.epi_abn_lbl);
-                self.obj.cbnz_lbl(0, 0, self.epi_raw_lbl);
-                self.obj.orr_x_imm(0, 0, 1);
-                self.obj.b_lbl(self.epi_raw_lbl);
-            }
-
-            // Cold full-flush epilogue for Fault / SVC / BlockLimit / non-return exits
-            if self.uses_flags && self.epi_reached {
-                self.obj.bind(self.epi_lbl);
-                Self::emit_flush_flags_raw(self.obj);
-                self.obj.bind(self.epi_nf_lbl);
-            } else {
-                self.obj.bind(self.epi_lbl);
-                self.obj.bind(self.epi_nf_lbl);
-            }
-            if !self.fast_abi {
-                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-            }
-            Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
-            Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
-            self.obj.b_lbl(self.epi_raw_lbl);
         } else {
             let any_flag_epi = self.epi_reached || self.epi_ret_reached;
             if self.uses_flags {
@@ -13905,159 +14549,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
             }
             self.obj.ret();
-
-            if self.epi_abn_reached {
-                self.obj.bind(self.epi_abn_lbl);
-                self.obj.cbnz_lbl(0, 0, self.epi_raw_lbl);
-                self.obj.orr_x_imm(0, 0, 1);
-                self.obj.b_lbl(self.epi_raw_lbl);
-            }
         }
 
-        // Flush cold stubs
-        if omit_fp_lr {
-            self.scratch.cold.flush_into_zero_frame(self.obj, fs);
-        } else {
-            self.scratch.cold.flush_into(self.obj);
-        }
-
-        // CL-1b: Shared per-shard `ShardHelper::Blim` tails emitted directly to `self.obj`
-        // (supports `zero_frame_leaf`, `omit_fp_lr`, and framed functions without forcing a frame).
-        if used_blim_raw || self.used_blim_raw_full || used_blim_tail || used_blim_tail_nf {
-            let blim_sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Blim);
-            if used_blim_raw {
-                self.obj.bind(blim_raw_lbl);
-                if fn_hi16 != 0 {
-                    self.obj.movk_w(3, fn_hi16, 16);
-                }
-            }
-            if used_blim_raw || self.used_blim_raw_full {
-                self.obj.bind(self.blim_raw_full_lbl);
-                if zero_frame_leaf && !self.ctx.cfg.sample_profile && self.fast_abi {
-                    self.obj.b_lbl(blim_sh_lbl);
-                } else if !omit_fp_lr {
-                    self.obj.bl_lbl(blim_sh_lbl);
-                    self.obj.b_lbl(self.epi_raw_lbl);
-                } else {
-                    self.obj.cfi_remember_state();
-                    Self::emit_restore_frame(self.obj, &save_pairs, fs, true);
-                    self.obj.cfi_def_cfa_offset(0);
-                    self.obj.b_lbl(blim_sh_lbl);
-                    self.obj.cfi_restore_state();
-                }
-            }
-            if used_blim_tail {
-                self.obj.bind(blim_tail_lbl);
-                if fn_hi16 != 0 {
-                    self.obj.movk_w(3, fn_hi16, 16);
-                }
-                self.obj.bind(blim_tail_raw_lbl);
-                if omit_fp_lr {
-                    self.obj.cfi_remember_state();
-                    self.obj.stp_x_pre(29, 30, SP, -16);
-                    self.obj.cfi_def_cfa_offset(fs + 16);
-                    self.obj.bl_lbl(blim_sh_lbl);
-                    self.obj.ldp_x_post(29, 30, SP, 16);
-                    self.obj.cfi_restore_state();
-                } else {
-                    self.obj.bl_lbl(blim_sh_lbl);
-                }
-                self.obj.b_lbl(self.epi_lbl);
-            }
-            if used_blim_tail_nf {
-                self.obj.bind(blim_tail_nf_lbl);
-                if fn_hi16 != 0 {
-                    self.obj.movk_w(3, fn_hi16, 16);
-                }
-                self.obj.bind(blim_tail_nf_raw_lbl);
-                if omit_fp_lr {
-                    self.obj.cfi_remember_state();
-                    self.obj.stp_x_pre(29, 30, SP, -16);
-                    self.obj.cfi_def_cfa_offset(fs + 16);
-                    self.obj.bl_lbl(blim_sh_lbl);
-                    self.obj.ldp_x_post(29, 30, SP, 16);
-                    self.obj.cfi_restore_state();
-                } else {
-                    self.obj.bl_lbl(blim_sh_lbl);
-                }
-                self.obj.b_lbl(self.epi_nf_lbl);
-            }
-        }
-
-        // BN1 + BQ2: Shared VFP slow helper stub emitted directly into `self.obj` (supports
-        // omit_fp_lr leaves with local `stp/ldp x29, x30` + fault pop into `epi_lbl`).
-        if let Some(sh_lbl) = vfp_slow_sh_lbl {
-            self.obj.bind(self.vfp_slow_lbl);
-            if fn_hi16 != 0 {
-                self.obj.movk_w(1, fn_hi16, 16);
-            }
-            self.obj.bind(self.vfp_slow_raw_lbl);
-            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-            if omit_fp_lr {
-                self.obj.cfi_remember_state();
-                self.obj.stp_x_pre(FP, LR, SP, -16);
-                self.obj.cfi_def_cfa_offset(fs + 32);
-                self.obj.cfi_offset(29, -((fs + 32) as i32));
-                self.obj.cfi_offset(30, -((fs + 24) as i32));
-                Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
-                if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
-                    Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
-                } else {
-                    self.obj.bl_lbl(self.csgpr_flush_lbl);
-                }
-                self.obj.bl_lbl(sh_lbl);
-                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                if Self::paired_ops_len(&self.csgpr_items) <= 1 {
-                    Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
-                } else {
-                    self.obj.bl_lbl(self.csgpr_reload_lbl);
-                }
-                Self::emit_paired_vfp_ops(self.obj, &vfp_r, true);
-                self.obj.ldp_x_post(FP, LR, SP, 16);
-                self.obj.cfi_def_cfa_offset(fs + 16);
-                self.obj.tst_w_imm(0, 0xFF);
-                let vfp_fault_pop = self.obj.new_label();
-                self.obj.b_cond_lbl(CC_NE, vfp_fault_pop);
-                self.obj.ret();
-                self.obj.bind(vfp_fault_pop);
-                self.obj.ldp_x_post(FP, LR, SP, 16);
-                self.obj.cfi_def_cfa_offset(fs);
-                self.obj.b_lbl(self.epi_lbl);
-                self.obj.cfi_restore_state();
-            } else {
-                self.obj.str_x(LR, SP, self.spill0_off);
-                Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
-                if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
-                    Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
-                } else {
-                    self.obj.bl_lbl(self.csgpr_flush_lbl);
-                }
-                self.obj.bl_lbl(sh_lbl);
-                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                if self.plan.use_fpscr_cache && self.plan.fpscr_bad_reg.is_none() {
-                    self.obj.ldr_w(8, SP, self.fpscr_spill_off as u32);
-                }
-                if Self::paired_ops_len(&self.csgpr_items) <= 1 {
-                    Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
-                } else {
-                    self.obj.bl_lbl(self.csgpr_reload_lbl);
-                }
-                Self::emit_paired_vfp_ops(self.obj, &vfp_r, true);
-                self.obj.tst_w_imm(0, 0xFF);
-                if self.small_function {
-                    self.obj.b_cond_lbl(CC_NE, self.epi_lbl);
-                } else {
-                    let ok = self.obj.new_label();
-                    self.obj.b_cond_lbl(CC_EQ, ok);
-                    self.obj.b_lbl(self.epi_lbl);
-                    self.obj.bind(ok);
-                }
-                self.obj.ldr_x(LR, SP, self.spill0_off);
-                self.obj.ret();
-            }
-        }
-
-        // Direct tail call epilogues
+        // Direct tail call epilogues (kept HOT inside `body_sym` so tail-calling functions
+        // and fallthrough veneers never touch a `.cold` page on normal gameplay paths).
         let tail_entries: Vec<(u32, LabelId)> = self.tail_labels.iter().map(|(&k, &v)| (k, v)).collect();
         for (tpc, t_lbl) in tail_entries {
             let is_fast_tail = self.fast_abi
@@ -14140,7 +14635,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Tail indirect epilogue
+        // Tail indirect epilogue (kept HOT inside `body_sym`)
         if let Some(ti_lbl) = self.tail_ind_lbl {
             if self.uses_flags {
                 if self.tail_ind_flag_reached {
@@ -14239,130 +14734,369 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         self.obj.cfi_endproc();
         self.obj.end_sym_size(body_sym);
+        let hot_written = self.obj.cur_offset().saturating_sub(hot_start);
 
-        // AQ1: Emit per-function caller-saved flush/reload mini-helpers and
-        // cs_shard_wrappers with dedicated local ELF STT_FUNC symbols so
-        // objdump and sample profilers attribute every `bl` cleanly.
-        if self.used_cs_flush {
-            let fsym = self.obj.define_local_func_sym(&format!("sm3dl_csf_{fn_entry:08x}"));
-            self.obj.bind(self.cs_flush_lbl);
-            Self::emit_paired_vfp_ops(self.obj, &csvfp_flush_items, false);
-            if self.used_csgpr_flush {
-                self.obj.end_sym_size(fsym);
-                let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgf_{fn_entry:08x}"));
-                self.obj.bind(self.csgpr_flush_lbl);
-                Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
-                self.obj.ret();
-                self.obj.end_sym_size(gsym);
+        // -------------------------------------------------------------------
+        // Build COLD stream (deferred to chunk cold block when `hot_cold.enabled`).
+        // Only emit a cold DWARF FDE if `.cold` contains a potentially-throwing `bl_sym`
+        // (`sm3dl_afast_indirect` or `sm3dl_asm_run_block_hook`).
+        // -------------------------------------------------------------------
+        let emit_cold_fde = self.scratch.cold.has_bl_sym();
+        let mut cold_out = ColdBuf::with_capacity(self.scratch.cold.ops.len() + 32);
+
+        // CF1: Cold abnormal call-return normalizer (`Returned(0)` -> `Branch(1)`).
+        if self.epi_abn_reached {
+            cold_out.bind(self.epi_abn_lbl);
+            if self.small_function {
+                cold_out.cbnz_lbl(0, 0, self.epi_raw_lbl);
+                cold_out.orr_x_imm(0, 0, 1);
+                cold_out.b_lbl(self.epi_raw_lbl);
             } else {
-                self.obj.bind(self.csgpr_flush_lbl);
-                Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
-                self.obj.ret();
-                self.obj.end_sym_size(fsym);
+                let norm = self.obj.new_label();
+                cold_out.cbz_lbl(0, 0, norm);
+                cold_out.b_lbl(self.epi_raw_lbl);
+                cold_out.bind(norm);
+                cold_out.orr_x_imm(0, 0, 1);
+                cold_out.b_lbl(self.epi_raw_lbl);
+            }
+        }
+
+        // Cold full-flush epilogue for Fault / SVC / BlockLimit / non-return exits (when split).
+        if has_split_ret {
+            if self.uses_flags && self.epi_reached {
+                cold_out.bind(self.epi_lbl);
+                Self::emit_flush_flags_raw(&mut cold_out);
+                cold_out.bind(self.epi_nf_lbl);
+            } else {
+                cold_out.bind(self.epi_lbl);
+                cold_out.bind(self.epi_nf_lbl);
+            }
+            if !self.fast_abi {
+                cold_out.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            Self::emit_paired_gpr_ops(&mut cold_out, &gpr_flush_all, false);
+            Self::emit_paired_vfp_ops(&mut cold_out, &vfp_flush_all, false);
+            cold_out.b_lbl(self.epi_raw_lbl);
+        }
+
+        // Expand cold stubs (inlining low-use `csw` sites and bracketing `omit_fp_lr` calls).
+        self.scratch.cold.expand_cold_into(
+            &mut cold_out,
+            omit_fp_lr,
+            fs,
+            emit_cold_fde,
+            &inline_csw_map,
+            &csw_flush_buf,
+            &csw_reload_buf,
+        );
+
+        // CL-1b: Shared per-shard `ShardHelper::Blim` tails (noexcept).
+        if used_blim_raw || self.used_blim_raw_full || used_blim_tail || used_blim_tail_nf {
+            let blim_sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Blim);
+            if used_blim_raw {
+                cold_out.bind(blim_raw_lbl);
+                if fn_hi16 != 0 {
+                    cold_out.movk_w(3, fn_hi16, 16);
+                }
+            }
+            if used_blim_raw || self.used_blim_raw_full {
+                cold_out.bind(self.blim_raw_full_lbl);
+                if zero_frame_leaf && !self.ctx.cfg.sample_profile && self.fast_abi {
+                    cold_out.b_lbl(blim_sh_lbl);
+                } else if !omit_fp_lr {
+                    cold_out.bl_lbl(blim_sh_lbl);
+                    cold_out.b_lbl(self.epi_raw_lbl);
+                } else {
+                    if emit_cold_fde {
+                        cold_out.cfi_remember_state();
+                    }
+                    Self::emit_restore_frame(&mut cold_out, &save_pairs, fs, true);
+                    if emit_cold_fde {
+                        cold_out.cfi_def_cfa_offset(0);
+                    }
+                    cold_out.b_lbl(blim_sh_lbl);
+                    if emit_cold_fde {
+                        cold_out.cfi_restore_state();
+                    }
+                }
+            }
+            if used_blim_tail {
+                cold_out.bind(blim_tail_lbl);
+                if fn_hi16 != 0 {
+                    cold_out.movk_w(3, fn_hi16, 16);
+                }
+                cold_out.bind(blim_tail_raw_lbl);
+                if omit_fp_lr {
+                    if emit_cold_fde {
+                        cold_out.cfi_remember_state();
+                    }
+                    cold_out.stp_x_pre(29, 30, SP, -16);
+                    if emit_cold_fde {
+                        cold_out.cfi_def_cfa_offset(fs + 16);
+                    }
+                    cold_out.bl_lbl(blim_sh_lbl);
+                    cold_out.ldp_x_post(29, 30, SP, 16);
+                    if emit_cold_fde {
+                        cold_out.cfi_restore_state();
+                    }
+                } else {
+                    cold_out.bl_lbl(blim_sh_lbl);
+                }
+                cold_out.b_lbl(self.epi_lbl);
+            }
+            if used_blim_tail_nf {
+                cold_out.bind(blim_tail_nf_lbl);
+                if fn_hi16 != 0 {
+                    cold_out.movk_w(3, fn_hi16, 16);
+                }
+                cold_out.bind(blim_tail_nf_raw_lbl);
+                if omit_fp_lr {
+                    if emit_cold_fde {
+                        cold_out.cfi_remember_state();
+                    }
+                    cold_out.stp_x_pre(29, 30, SP, -16);
+                    if emit_cold_fde {
+                        cold_out.cfi_def_cfa_offset(fs + 16);
+                    }
+                    cold_out.bl_lbl(blim_sh_lbl);
+                    cold_out.ldp_x_post(29, 30, SP, 16);
+                    if emit_cold_fde {
+                        cold_out.cfi_restore_state();
+                    }
+                } else {
+                    cold_out.bl_lbl(blim_sh_lbl);
+                }
+                cold_out.b_lbl(self.epi_nf_lbl);
+            }
+        }
+
+        // BN1 + BQ2: Shared VFP slow helper stub (noexcept).
+        if let Some(sh_lbl) = vfp_slow_sh_lbl {
+            cold_out.bind(self.vfp_slow_lbl);
+            if fn_hi16 != 0 {
+                cold_out.movk_w(1, fn_hi16, 16);
+            }
+            cold_out.bind(self.vfp_slow_raw_lbl);
+            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            if omit_fp_lr {
+                if emit_cold_fde {
+                    cold_out.cfi_remember_state();
+                }
+                cold_out.stp_x_pre(FP, LR, SP, -16);
+                if emit_cold_fde {
+                    cold_out.cfi_def_cfa_offset(fs + 32);
+                    cold_out.cfi_offset(29, -((fs + 32) as i32));
+                    cold_out.cfi_offset(30, -((fs + 24) as i32));
+                }
+                Self::emit_paired_vfp_ops(&mut cold_out, &vfp_flush_all, false);
+                if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
+                    Self::emit_paired_gpr_ops(&mut cold_out, &csgpr_flush_items, false);
+                } else {
+                    cold_out.bl_lbl(self.csgpr_flush_lbl);
+                }
+                cold_out.bl_lbl(sh_lbl);
+                cold_out.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if Self::paired_ops_len(&self.csgpr_items) <= 1 {
+                    Self::emit_paired_gpr_ops(&mut cold_out, &self.csgpr_items, true);
+                } else {
+                    cold_out.bl_lbl(self.csgpr_reload_lbl);
+                }
+                Self::emit_paired_vfp_ops(&mut cold_out, &vfp_r, true);
+                cold_out.ldp_x_post(FP, LR, SP, 16);
+                if emit_cold_fde {
+                    cold_out.cfi_def_cfa_offset(fs + 16);
+                }
+                cold_out.tst_w_imm(0, 0xFF);
+                let vfp_fault_pop = self.obj.new_label();
+                cold_out.b_cond_lbl(CC_NE, vfp_fault_pop);
+                cold_out.ret();
+                cold_out.bind(vfp_fault_pop);
+                cold_out.ldp_x_post(FP, LR, SP, 16);
+                if emit_cold_fde {
+                    cold_out.cfi_def_cfa_offset(fs);
+                }
+                cold_out.b_lbl(self.epi_lbl);
+                if emit_cold_fde {
+                    cold_out.cfi_restore_state();
+                }
+            } else {
+                cold_out.str_x(LR, SP, self.spill0_off);
+                Self::emit_paired_vfp_ops(&mut cold_out, &vfp_flush_all, false);
+                if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
+                    Self::emit_paired_gpr_ops(&mut cold_out, &csgpr_flush_items, false);
+                } else {
+                    cold_out.bl_lbl(self.csgpr_flush_lbl);
+                }
+                cold_out.bl_lbl(sh_lbl);
+                cold_out.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if self.plan.use_fpscr_cache && self.plan.fpscr_bad_reg.is_none() {
+                    cold_out.ldr_w(8, SP, self.fpscr_spill_off as u32);
+                }
+                if Self::paired_ops_len(&self.csgpr_items) <= 1 {
+                    Self::emit_paired_gpr_ops(&mut cold_out, &self.csgpr_items, true);
+                } else {
+                    cold_out.bl_lbl(self.csgpr_reload_lbl);
+                }
+                Self::emit_paired_vfp_ops(&mut cold_out, &vfp_r, true);
+                cold_out.tst_w_imm(0, 0xFF);
+                if self.small_function {
+                    cold_out.b_cond_lbl(CC_NE, self.epi_lbl);
+                } else {
+                    let ok = self.obj.new_label();
+                    cold_out.b_cond_lbl(CC_EQ, ok);
+                    cold_out.b_lbl(self.epi_lbl);
+                    cold_out.bind(ok);
+                }
+                cold_out.ldr_x(LR, SP, self.spill0_off);
+                cold_out.ret();
+            }
+        }
+
+        // AQ1 + Rank 1: Per-function caller-saved flush/reload mini-helpers and surviving
+        // break-even `sm3dl_csw_*` wrappers (all 100% noexcept, emitted without FDEs!).
+        let mut extra_helpers: Vec<DeferredLocalHelper> = Vec::new();
+        if self.used_cs_flush {
+            let mut fbuf = ColdBuf::with_capacity(8);
+            fbuf.bind(self.cs_flush_lbl);
+            Self::emit_paired_vfp_ops(&mut fbuf, &csvfp_flush_items, false);
+            if self.used_csgpr_flush {
+                extra_helpers.push(DeferredLocalHelper {
+                    name: format!("sm3dl_csf_{fn_entry:08x}"),
+                    buf: fbuf,
+                });
+                let mut gbuf = ColdBuf::with_capacity(8);
+                gbuf.bind(self.csgpr_flush_lbl);
+                Self::emit_paired_gpr_ops(&mut gbuf, &csgpr_flush_items, false);
+                gbuf.ret();
+                extra_helpers.push(DeferredLocalHelper {
+                    name: format!("sm3dl_csgf_{fn_entry:08x}"),
+                    buf: gbuf,
+                });
+            } else {
+                fbuf.bind(self.csgpr_flush_lbl);
+                Self::emit_paired_gpr_ops(&mut fbuf, &csgpr_flush_items, false);
+                fbuf.ret();
+                extra_helpers.push(DeferredLocalHelper {
+                    name: format!("sm3dl_csf_{fn_entry:08x}"),
+                    buf: fbuf,
+                });
             }
         } else if self.used_csgpr_flush {
-            let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgf_{fn_entry:08x}"));
-            self.obj.bind(self.csgpr_flush_lbl);
-            Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
-            self.obj.ret();
-            self.obj.end_sym_size(gsym);
+            let mut gbuf = ColdBuf::with_capacity(8);
+            gbuf.bind(self.csgpr_flush_lbl);
+            Self::emit_paired_gpr_ops(&mut gbuf, &csgpr_flush_items, false);
+            gbuf.ret();
+            extra_helpers.push(DeferredLocalHelper {
+                name: format!("sm3dl_csgf_{fn_entry:08x}"),
+                buf: gbuf,
+            });
         }
         if self.used_csvfp_flush {
-            let vsym = self.obj.define_local_func_sym(&format!("sm3dl_csvf_{fn_entry:08x}"));
-            self.obj.bind(self.csvfp_flush_lbl);
-            Self::emit_paired_vfp_ops(self.obj, &csvfp_flush_items, false);
-            self.obj.ret();
-            self.obj.end_sym_size(vsym);
+            let mut vbuf = ColdBuf::with_capacity(8);
+            vbuf.bind(self.csvfp_flush_lbl);
+            Self::emit_paired_vfp_ops(&mut vbuf, &csvfp_flush_items, false);
+            vbuf.ret();
+            extra_helpers.push(DeferredLocalHelper {
+                name: format!("sm3dl_csvf_{fn_entry:08x}"),
+                buf: vbuf,
+            });
         }
         if self.used_cs_reload {
-            let rsym = self.obj.define_local_func_sym(&format!("sm3dl_csr_{fn_entry:08x}"));
-            self.obj.bind(self.cs_reload_lbl);
-            Self::emit_paired_vfp_ops(self.obj, &self.csvfp_items, true);
+            let mut rbuf = ColdBuf::with_capacity(8);
+            rbuf.bind(self.cs_reload_lbl);
+            Self::emit_paired_vfp_ops(&mut rbuf, &self.csvfp_items, true);
             if self.used_csgpr_reload {
-                self.obj.end_sym_size(rsym);
-                let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgr_{fn_entry:08x}"));
-                self.obj.bind(self.csgpr_reload_lbl);
-                Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
-                self.obj.ret();
-                self.obj.end_sym_size(gsym);
+                extra_helpers.push(DeferredLocalHelper {
+                    name: format!("sm3dl_csr_{fn_entry:08x}"),
+                    buf: rbuf,
+                });
+                let mut gbuf = ColdBuf::with_capacity(8);
+                gbuf.bind(self.csgpr_reload_lbl);
+                Self::emit_paired_gpr_ops(&mut gbuf, &self.csgpr_items, true);
+                gbuf.ret();
+                extra_helpers.push(DeferredLocalHelper {
+                    name: format!("sm3dl_csgr_{fn_entry:08x}"),
+                    buf: gbuf,
+                });
             } else {
-                self.obj.bind(self.csgpr_reload_lbl);
-                Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
-                self.obj.ret();
-                self.obj.end_sym_size(rsym);
+                rbuf.bind(self.csgpr_reload_lbl);
+                Self::emit_paired_gpr_ops(&mut rbuf, &self.csgpr_items, true);
+                rbuf.ret();
+                extra_helpers.push(DeferredLocalHelper {
+                    name: format!("sm3dl_csr_{fn_entry:08x}"),
+                    buf: rbuf,
+                });
             }
         } else if self.used_csgpr_reload {
-            let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgr_{fn_entry:08x}"));
-            self.obj.bind(self.csgpr_reload_lbl);
-            Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
-            self.obj.ret();
-            self.obj.end_sym_size(gsym);
+            let mut gbuf = ColdBuf::with_capacity(8);
+            gbuf.bind(self.csgpr_reload_lbl);
+            Self::emit_paired_gpr_ops(&mut gbuf, &self.csgpr_items, true);
+            gbuf.ret();
+            extra_helpers.push(DeferredLocalHelper {
+                name: format!("sm3dl_csgr_{fn_entry:08x}"),
+                buf: gbuf,
+            });
         }
         if self.used_csvfp_reload {
-            let vsym = self.obj.define_local_func_sym(&format!("sm3dl_csvr_{fn_entry:08x}"));
-            self.obj.bind(self.csvfp_reload_lbl);
-            Self::emit_paired_vfp_ops(self.obj, &self.csvfp_items, true);
-            self.obj.ret();
-            self.obj.end_sym_size(vsym);
+            let mut vbuf = ColdBuf::with_capacity(8);
+            vbuf.bind(self.csvfp_reload_lbl);
+            Self::emit_paired_vfp_ops(&mut vbuf, &self.csvfp_items, true);
+            vbuf.ret();
+            extra_helpers.push(DeferredLocalHelper {
+                name: format!("sm3dl_csvr_{fn_entry:08x}"),
+                buf: vbuf,
+            });
         }
 
-        // Out-of-line caller-saved shard wrappers (each with own local ELF symbol & CFI FDE)
-        let cs_wraps: Vec<((ShardHelper, u16), LabelId)> =
-            self.cs_shard_wrappers.iter().map(|(&k, &v)| (k, v)).collect();
-        for ((sh, hi16), wlbl) in cs_wraps {
-            let target_lbl = if hi16 == 0 {
-                self.scratch.helpers.get_or_alloc(self.obj, sh)
-            } else {
-                self.scratch.helpers.get_or_alloc_hi16(self.obj, sh, hi16)
-            };
+        // Surviving break-even `sm3dl_csw_*` wrappers (100% noexcept -> no FDE!).
+        for ((sh, hi16), wlbl, target_lbl) in kept_cs_wraps {
             let wname = if hi16 == 0 {
                 format!("sm3dl_csw_{fn_entry:08x}_{}", sh.short_name())
             } else {
                 format!("sm3dl_csw_{fn_entry:08x}_{}_hi{hi16:04x}", sh.short_name())
             };
-            let wsym = self.obj.define_local_func_sym(&wname);
-            self.obj.bind(wlbl);
-            self.obj.cfi_startproc();
-            self.obj.stp_x_pre(FP, LR, SP, -16);
-            self.obj.cfi_def_cfa_offset(16);
-            self.obj.cfi_offset(29, -16);
-            self.obj.cfi_offset(30, -8);
-            if csw_inline_flush {
-                Self::emit_paired_vfp_ops(self.obj, &csvfp_flush_items, false);
-                Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+            let mut wbuf = ColdBuf::with_capacity(8);
+            wbuf.bind(wlbl);
+            wbuf.stp_x_pre(FP, LR, SP, -16);
+            wbuf.ops.extend_from_slice(&csw_flush_buf.ops);
+            wbuf.bl_lbl(target_lbl);
+            wbuf.ops.extend_from_slice(&csw_reload_buf.ops);
+            wbuf.ldp_x_post(FP, LR, SP, 16);
+            wbuf.ret();
+            extra_helpers.push(DeferredLocalHelper { name: wname, buf: wbuf });
+        }
+
+        let cold_entry = DeferredColdEntry {
+            cold_sym_name: Some(format!("sm3dl_cold_{fn_entry:08x}")),
+            cold_fde: if emit_cold_fde {
+                Some(ColdFdeInfo {
+                    fs,
+                    omit_fp_lr,
+                    save_pairs,
+                })
             } else {
-                let has_v = !csvfp_flush_items.is_empty();
-                let has_g = !csgpr_flush_items.is_empty();
-                if has_v && has_g {
-                    self.obj.bl_lbl(self.cs_flush_lbl);
-                } else if has_v {
-                    self.obj.bl_lbl(self.csvfp_flush_lbl);
-                } else if has_g {
-                    self.obj.bl_lbl(self.csgpr_flush_lbl);
-                }
+                None
+            },
+            buf: cold_out,
+            extra_helpers,
+        };
+        if self.scratch.hot_cold.enabled {
+            self.scratch.hot_cold.hot_bytes += hot_written;
+            if !cold_entry.buf.ops.is_empty() || !cold_entry.extra_helpers.is_empty() {
+                self.scratch.hot_cold.cold_bytes += cold_entry.byte_len_upper_bound();
+                self.scratch.hot_cold.entries.push(cold_entry);
             }
-            self.obj.bl_lbl(target_lbl);
-            if csw_inline_reload {
-                Self::emit_paired_vfp_ops(self.obj, &self.csvfp_items, true);
-                Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
-            } else if self.has_csvfp && self.has_csgpr {
-                self.obj.bl_lbl(self.cs_reload_lbl);
-            } else if self.has_csvfp {
-                self.obj.bl_lbl(self.csvfp_reload_lbl);
-            } else if self.has_csgpr {
-                self.obj.bl_lbl(self.csgpr_reload_lbl);
+            if !self.small_function {
+                self.scratch.flush_cold_chunk(self.obj);
             }
-            self.obj.ldp_x_post(FP, LR, SP, 16);
-            self.obj.cfi_def_cfa_offset(0);
-            self.obj.ret();
-            self.obj.cfi_endproc();
-            self.obj.end_sym_size(wsym);
+        } else {
+            cold_entry.emit_into(self.obj);
         }
         None
     }
 
-    fn emit_restore_frame(
-        obj: &mut A64ObjectBuilder,
+    fn emit_restore_frame<E: EmitA64 + ?Sized>(
+        obj: &mut E,
         save_pairs: &[(u32, bool, u8, Option<u8>)],
         fs: u32,
         omit_fp_lr: bool,

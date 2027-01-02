@@ -311,6 +311,138 @@ impl ColdBuf {
         }
     }
 
+    pub fn flush_into_no_cfi(&self, dst: &mut A64ObjectBuilder) {
+        let ops = &self.ops;
+        let mut i = 0;
+        let mut batch = [0u32; 64];
+        while i < ops.len() {
+            if let ColdOp::Word(w0) = ops[i] {
+                batch[0] = w0;
+                let mut n = 1;
+                i += 1;
+                while i < ops.len() && n < batch.len() {
+                    if let ColdOp::Word(w) = ops[i] {
+                        batch[n] = w;
+                        n += 1;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                dst.emit_u32_slice(&batch[..n]);
+                continue;
+            }
+            let op = ops[i];
+            i += 1;
+            match op {
+                ColdOp::Word(w) => dst.emit_u32(w),
+                ColdOp::DataWord(w) => dst.emit_data_u32(w),
+                ColdOp::Bind(l) => dst.bind(l),
+                ColdOp::BLbl(l) => dst.b_lbl(l),
+                ColdOp::BlLbl(l) => dst.bl_lbl(l),
+                ColdOp::BCondLbl(c, l) => dst.b_cond_lbl(c, l),
+                ColdOp::CbzLbl(sf, r, l) => dst.cbz_lbl(sf, r, l),
+                ColdOp::CbnzLbl(sf, r, l) => dst.cbnz_lbl(sf, r, l),
+                ColdOp::TbzLbl(r, b, l) => dst.tbz_lbl(r, b, l),
+                ColdOp::TbnzLbl(r, b, l) => dst.tbnz_lbl(r, b, l),
+                ColdOp::AdrLbl(r, l) => dst.adr_lbl(r, l),
+                ColdOp::AdrpLbl(r, l) => dst.adrp_lbl(r, l),
+                ColdOp::AddLo12Lbl(d, n, l) => dst.add_lo12_lbl(d, n, l),
+                ColdOp::WordLabelDiff(t, b) => dst.emit_word_label_diff(t, b),
+                ColdOp::BSym(s) => dst.b_sym(s),
+                ColdOp::BlSym(s) => dst.bl_sym(s),
+                ColdOp::AdrpSym(r, s) => dst.adrp_sym(r, s),
+                ColdOp::AddLo12Sym(d, n, s) => dst.add_lo12_sym(d, n, s),
+                ColdOp::Align(a) => dst.align(a),
+                ColdOp::CfiDefCfa(_)
+                | ColdOp::CfiOff(_, _)
+                | ColdOp::CfiRemember
+                | ColdOp::CfiRestore => {}
+            }
+        }
+    }
+
+    pub fn has_bl_sym(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, ColdOp::BlSym(_)))
+    }
+
+    /// Expand a function's `.cold` op stream into `dst`, applying:
+    /// - Break-even inline expansion for low-use `sm3dl_csw_*` wrappers (`inline_csw`),
+    /// - Local `stp/ldp x29, x30` bracketing around calls when `omit_fp_lr` (using ONE pair
+    ///   around an entire inlined `flush + bl target + reload` sequence!),
+    /// - Optional CFI stripping when `emit_cfi == false` (`noexcept` cold blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn expand_cold_into(
+        &self,
+        dst: &mut ColdBuf,
+        omit_fp_lr: bool,
+        base_fs: u32,
+        emit_cfi: bool,
+        inline_csw: &starboard_a64_elf::fxhash::FxHashMap<LabelId, LabelId>,
+        csw_flush: &ColdBuf,
+        csw_reload: &ColdBuf,
+    ) {
+        dst.ops.reserve(self.ops.len());
+        for &op in &self.ops {
+            if let ColdOp::BlLbl(l) = op {
+                if let Some(&target_lbl) = inline_csw.get(&l) {
+                    if omit_fp_lr {
+                        if emit_cfi {
+                            dst.cfi_remember_state();
+                        }
+                        dst.stp_x_pre(FP, LR, SP, -16);
+                        if emit_cfi {
+                            dst.cfi_def_cfa_offset(base_fs + 16);
+                            dst.cfi_offset(29, -((base_fs + 16) as i32));
+                            dst.cfi_offset(30, -((base_fs + 8) as i32));
+                        }
+                    }
+                    dst.ops.extend_from_slice(&csw_flush.ops);
+                    dst.bl_lbl(target_lbl);
+                    dst.ops.extend_from_slice(&csw_reload.ops);
+                    if omit_fp_lr {
+                        dst.ldp_x_post(FP, LR, SP, 16);
+                        if emit_cfi {
+                            dst.cfi_def_cfa_offset(base_fs);
+                            dst.cfi_restore_state();
+                        }
+                    }
+                    continue;
+                }
+            }
+            if omit_fp_lr && matches!(op, ColdOp::BlLbl(_) | ColdOp::BlSym(_)) {
+                if emit_cfi {
+                    dst.cfi_remember_state();
+                }
+                dst.stp_x_pre(FP, LR, SP, -16);
+                if emit_cfi {
+                    dst.cfi_def_cfa_offset(base_fs + 16);
+                    dst.cfi_offset(29, -((base_fs + 16) as i32));
+                    dst.cfi_offset(30, -((base_fs + 8) as i32));
+                }
+                dst.ops.push(op);
+                dst.ldp_x_post(FP, LR, SP, 16);
+                if emit_cfi {
+                    dst.cfi_def_cfa_offset(base_fs);
+                    dst.cfi_restore_state();
+                }
+                continue;
+            }
+            if !emit_cfi
+                && matches!(
+                    op,
+                    ColdOp::CfiDefCfa(_)
+                        | ColdOp::CfiOff(_, _)
+                        | ColdOp::CfiRemember
+                        | ColdOp::CfiRestore
+                )
+            {
+                continue;
+            }
+            dst.ops.push(op);
+        }
+    }
+
     pub fn count_bl_ops(&self) -> usize {
         self.ops.iter().filter(|op| matches!(op, ColdOp::BlLbl(_) | ColdOp::BlSym(_))).count()
     }

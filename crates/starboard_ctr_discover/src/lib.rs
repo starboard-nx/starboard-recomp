@@ -1331,4 +1331,196 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rank5_fallthrough_splits_into_tail_call_without_cloning() {
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x1000];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000 (entry): calls fn_a (0x100010) and fn_b (0x100018) directly.
+        put(0x00, 0xEB00_0002); // bl 0x100010 (fn_a)
+        put(0x04, 0xEB00_0003); // bl 0x100018 (fn_b)
+        put(0x08, 0xE12F_FF1E); // bx lr
+        put(0x0C, 0xE1A0_0000); // nop
+        // 0x100010 (fn_a): adds r0, r0, #1; mov r1, #7 -> falls straight through into fn_b (0x100018)!
+        put(0x10, 0xE290_0001); // adds r0, r0, #1
+        put(0x14, 0xE3A0_1007); // mov r1, #7
+        // 0x100018 (fn_b): self-contained direct call target!
+        put(0x18, 0xE0A0_0001); // adc r0, r0, r1
+        put(0x1C, 0xE280_0002); // add r0, r0, #2
+        put(0x20, 0xE12F_FF1E); // bx lr
+
+        let ex = make_exheader(base, 0x24, base + 0x1000, 0);
+        let (prog, _) = discover_program_with_options(&code, &ex, "ctr", DiscoverOptions::for_aot()).unwrap();
+        let by_entry: std::collections::HashMap<u32, &AotFunction> =
+            prog.functions.iter().map(|f| (f.entry, f)).collect();
+        let fn_a = by_entry.get(&0x0010_0010).expect("fn_a must be discovered");
+        let fn_b = by_entry.get(&0x0010_0018).expect("fn_b must be discovered");
+        let fn_a_pcs: Vec<u32> = fn_a.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+        assert!(
+            !fn_a_pcs.contains(&0x0010_0018),
+            "Rank 5: fn_a must not clone fn_b on fallthrough: {fn_a_pcs:x?}"
+        );
+        assert!(
+            fn_a.tail_calls.iter().any(|&(_, tgt)| tgt == 0x0010_0018),
+            "Rank 5: fn_a must record fallthrough tail_call to fn_b: {:?}",
+            fn_a.tail_calls
+        );
+        let fn_b_pcs: Vec<u32> = fn_b.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+        assert!(fn_b_pcs.contains(&0x0010_0018), "fn_b must own its own entry block");
+    }
+
+    #[test]
+    fn rank5_shared_tail_promotion_threshold_and_loop_preservation() {
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x2000];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        let b_rel = |from_off: usize, to_off: usize, cond: u32| -> u32 {
+            let diff = (to_off as i32) - (from_off as i32 + 8);
+            (cond << 28) | 0x0A00_0000 | (((diff >> 2) as u32) & 0x00FF_FFFF)
+        };
+        let bl_rel = |from_off: usize, to_off: usize| -> u32 {
+            let diff = (to_off as i32) - (from_off as i32 + 8);
+            0xEB00_0000 | (((diff >> 2) as u32) & 0x00FF_FFFF)
+        };
+
+        // Entry 0x100000 calls 5 callers (c1..c5) that all jump into a large shared PUSH {r4,lr}
+        // tail at 0x100100 (10 insns * 4 clones = 40 >= 32 waste -> MUST promote to shared_tail!),
+        // plus 2 callers (s1, s2) that share a tiny 2-insn epilogue at 0x100180 (must stay inline!),
+        // plus a loop function at 0x100200 (loop header must NEVER be promoted!).
+        put(0x00, bl_rel(0x00, 0x30));
+        put(0x04, bl_rel(0x04, 0x40));
+        put(0x08, bl_rel(0x08, 0x50));
+        put(0x0C, bl_rel(0x0C, 0x60));
+        put(0x10, bl_rel(0x10, 0x70));
+        put(0x14, bl_rel(0x14, 0x80));
+        put(0x18, bl_rel(0x18, 0x90));
+        put(0x1C, bl_rel(0x1C, 0x200));
+        put(0x20, 0xE12F_FF1E); // bx lr
+
+        // 5 callers jumping to shared PUSH {r4, lr} tail at 0x100100.
+        for (i, off) in [0x30usize, 0x40, 0x50, 0x60, 0x70].into_iter().enumerate() {
+            put(off, 0xE3A0_1000 | (i as u32 + 1)); // mov r1, #(i+1)
+            put(off + 4, b_rel(off + 4, 0x100, 0xE)); // b 0x100100
+        }
+
+        // 2 callers jumping to tiny 2-insn leaf tail at 0x100180 (below threshold -> stays inline).
+        put(0x80, 0xE3A0_1001); // mov r1, #1
+        put(0x84, b_rel(0x84, 0x180, 0xE));
+        put(0x90, 0xE3A0_1002); // mov r1, #2
+        put(0x94, b_rel(0x94, 0x180, 0xE));
+
+        // 0x100100: 10-insn self-contained shared tail starting with PUSH {r4, lr}
+        put(0x100, 0xE92D_4010); // push {r4, lr}
+        put(0x104, 0xE080_4001); // add r4, r0, r1
+        put(0x108, 0xE084_4002); // add r4, r4, r2
+        put(0x10C, 0xE084_4003); // add r4, r4, r3
+        put(0x110, 0xE284_4001); // add r4, r4, #1
+        put(0x114, 0xE284_4002); // add r4, r4, #2
+        put(0x118, 0xE284_4003); // add r4, r4, #3
+        put(0x11C, 0xE284_4004); // add r4, r4, #4
+        put(0x120, 0xE1A0_0004); // mov r0, r4
+        put(0x124, 0xE8BD_8010); // pop {r4, pc}
+
+        // 0x100180: tiny 2-insn shared leaf tail (MUST NOT promote).
+        put(0x180, 0xE080_0001); // add r0, r0, r1
+        put(0x184, 0xE12F_FF1E); // bx lr
+
+        // 0x100200: function with a 12-insn loop at 0x100210 jumped to by 0x100200 and itself.
+        put(0x200, 0xE3A0_2000); // mov r2, #0
+        put(0x204, b_rel(0x204, 0x210, 0xE)); // b loop_hdr
+        put(0x210, 0xE282_2001); // loop_hdr: add r2, r2, #1
+        for k in 1..10usize {
+            put(0x210 + k * 4, 0xE080_0002); // add r0, r0, r2
+        }
+        put(0x238, 0xE352_000A); // cmp r2, #10
+        put(0x23C, b_rel(0x23C, 0x210, 0x1)); // bne loop_hdr
+        put(0x240, 0xE12F_FF1E); // bx lr
+
+        let ex = make_exheader(base, 0x244, base + 0x1000, 0);
+        let (prog, _) = discover_program_with_options(&code, &ex, "ctr", DiscoverOptions::for_aot()).unwrap();
+        let by_entry: std::collections::HashMap<u32, &AotFunction> =
+            prog.functions.iter().map(|f| (f.entry, f)).collect();
+
+        // 1. Large PUSH {lr} shared tail at 0x100100 MUST be promoted with origin == "shared_tail".
+        let st = by_entry
+            .get(&0x0010_0100)
+            .expect("Rank 5: large shared PUSH {lr} tail 0x100100 must promote");
+        assert_eq!(st.origin, "shared_tail");
+        for caller_pc in [0x0010_0030u32, 0x0010_0040, 0x0010_0050, 0x0010_0060, 0x0010_0070] {
+            let cf = by_entry[&caller_pc];
+            let pcs: Vec<u32> = cf.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+            assert!(
+                !pcs.contains(&0x0010_0100),
+                "Rank 5: caller 0x{caller_pc:08X} must not clone promoted shared_tail 0x100100"
+            );
+            assert!(
+                cf.tail_calls.iter().any(|&(_, t)| t == 0x0010_0100),
+                "Rank 5: caller 0x{caller_pc:08X} must tail-call 0x100100"
+            );
+        }
+
+        // 2. Tiny 2-insn shared tail at 0x100180 MUST stay inline (not promoted).
+        assert!(
+            !by_entry.contains_key(&0x0010_0180),
+            "Rank 5: tiny 2-insn epilogue 0x100180 must stay inline"
+        );
+
+        // 3. Loop header 0x100210 MUST NOT be split out of 0x100200.
+        assert!(
+            !by_entry.contains_key(&0x0010_0210),
+            "Rank 5: loop header 0x100210 must never be promoted"
+        );
+        let f_loop = by_entry[&0x0010_0200];
+        let loop_pcs: Vec<u32> = f_loop.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+        assert!(loop_pcs.contains(&0x0010_0210));
+    }
+
+    #[test]
+    fn rank5_subsumes_noisy_mid_function_address_taken_root() {
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x2000];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // Entry 0x100000 calls fn_big at 0x100010.
+        put(0x00, 0xEB00_0002); // bl 0x100010
+        put(0x04, 0xE12F_FF1E); // bx lr
+
+        // fn_big (0x100010): pushes {r4, lr}, branches to a mid-function join block at 0x100020
+        // which exits with unmatched POP {r4, pc}. .rodata also contains a noisy pointer to 0x100020!
+        put(0x10, 0xE92D_4010); // push {r4, lr}
+        put(0x14, 0xE350_0000); // cmp r0, #0
+        put(0x18, 0x0A00_0000); // beq 0x100020
+        put(0x1C, 0xE280_0001); // add r0, r0, #1
+        // 0x100020: mid-function block-start label referenced by noisy .rodata pointer (unmatched POP {r4, pc})!
+        put(0x20, 0xE280_4002); // add r4, r0, #2
+        put(0x24, 0xE080_0004); // add r0, r0, r4
+        put(0x28, 0xE8BD_8010); // pop {r4, pc}
+
+        // .rodata at offset 0x1000: noisy pointer to mid-function 0x00100020.
+        put(0x1000, 0x0010_0020);
+
+        let ex = make_exheader(base, 0x2C, base + 0x1000, 4);
+        let (prog, _) = discover_program_with_options(&code, &ex, "ctr", DiscoverOptions::for_aot()).unwrap();
+        let by_entry: std::collections::HashMap<u32, &AotFunction> =
+            prog.functions.iter().map(|f| (f.entry, f)).collect();
+
+        // Noisy mid-function root 0x100020 MUST be subsumed into 0x100010 (not cloned as its own fn),
+        // while 0x100020 remains a block owned by 0x100010 (so dispatch resume still covers it!).
+        assert!(
+            !by_entry.contains_key(&0x0010_0020),
+            "Rank 5: noisy mid-function address_taken root 0x100020 must be subsumed"
+        );
+        let f_big = by_entry[&0x0010_0010];
+        let pcs: Vec<u32> = f_big.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+        assert!(
+            pcs.contains(&0x0010_0020),
+            "Rank 5: subsumed PC 0x100020 must remain covered by enclosing fn 0x100010: {pcs:x?}"
+        );
+    }
 }

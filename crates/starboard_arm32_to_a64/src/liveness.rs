@@ -670,7 +670,9 @@ fn function_lr_scratch_is_frame_balanced(
                         needs_lr_clean = true;
                     }
                 }
-                EdgeKind::Branch | EdgeKind::IndirectBranch if !has_resumes => {
+                EdgeKind::Branch | EdgeKind::IndirectBranch | EdgeKind::Fallthrough
+                    if !has_resumes =>
+                {
                     needs_lr_clean = true;
                 }
                 _ => {}
@@ -1055,7 +1057,9 @@ pub fn compute_interprocedural_flags_with_ext_jobs(
                             }
                         }
                     } else if target_idx.is_none() {
-                        if eff_kind == EdgeKind::Branch {
+                        if eff_kind == EdgeKind::Branch
+                            || (eff_kind == EdgeKind::Fallthrough && !is_call)
+                        {
                             if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
                                 called_cis.push(ci);
                                 if !fn_tail_targets.contains(&ci) {
@@ -1083,9 +1087,15 @@ pub fn compute_interprocedural_flags_with_ext_jobs(
                 }
                 if fixed_mask != FLAG_NZCV {
                     match eff_kind {
-                        EdgeKind::DirectCall | EdgeKind::Branch | EdgeKind::Call => {
+                        EdgeKind::DirectCall
+                        | EdgeKind::Branch
+                        | EdgeKind::Call
+                        | EdgeKind::Fallthrough
+                            if eff_kind != EdgeKind::Fallthrough || !is_call =>
+                        {
+                            let is_tail = matches!(eff_kind, EdgeKind::Branch | EdgeKind::Fallthrough);
                             if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
-                                if eff_kind == EdgeKind::Branch {
+                                if is_tail {
                                     if !callee_tail_list.contains(&ci) {
                                         callee_tail_list.push(ci);
                                     }
@@ -1099,7 +1109,7 @@ pub fn compute_interprocedural_flags_with_ext_jobs(
                             } else if let Some(ext) = e.target.and_then(|t| external_access.get(&t)) {
                                 if ext.in_flags {
                                     fixed_mask = FLAG_NZCV;
-                                } else if eff_kind == EdgeKind::Branch {
+                                } else if is_tail {
                                     if !ext.out_flags {
                                         uses_ret = true;
                                     } else {
@@ -1131,9 +1141,15 @@ pub fn compute_interprocedural_flags_with_ext_jobs(
                 }
                 if reg_fixed_mask != ALL_GPR_VFP_REGS {
                     match eff_kind {
-                        EdgeKind::DirectCall | EdgeKind::Branch | EdgeKind::Call => {
+                        EdgeKind::DirectCall
+                        | EdgeKind::Branch
+                        | EdgeKind::Call
+                        | EdgeKind::Fallthrough
+                            if eff_kind != EdgeKind::Fallthrough || !is_call =>
+                        {
+                            let is_tail = matches!(eff_kind, EdgeKind::Branch | EdgeKind::Fallthrough);
                             if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
-                                if eff_kind == EdgeKind::Branch {
+                                if is_tail {
                                     if !reg_callee_tail_list.contains(&ci) {
                                         reg_callee_tail_list.push(ci);
                                     }
@@ -1147,7 +1163,7 @@ pub fn compute_interprocedural_flags_with_ext_jobs(
                             } else if let Some(ext) = e.target.and_then(|t| external_access.get(&t)) {
                                 reg_fixed_mask |= (ext.in_gpr_mask as u64)
                                     | if ext.touches_vfp { 0xFFFF_FFFFu64 << 16 } else { 0 };
-                                if eff_kind == EdgeKind::Branch {
+                                if is_tail {
                                     reg_uses_ret = true;
                                     has_other_ext_exit[bi] = true;
                                 }
@@ -2541,6 +2557,9 @@ pub fn analyze_function_liveness(
         let is_noreturn_svc = use_entry_reads
             && ip.map_or(false, |p| !p.all_returns_live)
             && block_last_is_noreturn_svc(blk);
+        let is_call_blk = blk.successors.iter().any(|e| {
+            matches!(e.kind, EdgeKind::DirectCall | EdgeKind::Call | EdgeKind::IndirectCall)
+        });
         let has_internal_resume = use_entry_reads
             && ip.is_some()
             && blk.successors.iter().any(|e| {
@@ -2574,10 +2593,16 @@ pub fn analyze_function_liveness(
             match ip {
                 None => ef = FLAG_NZCV,
                 Some(ip_info) => match eff_kind {
-                    EdgeKind::DirectCall | EdgeKind::Branch | EdgeKind::Call => {
+                    EdgeKind::DirectCall
+                    | EdgeKind::Branch
+                    | EdgeKind::Call
+                    | EdgeKind::Fallthrough
+                        if eff_kind != EdgeKind::Fallthrough || !is_call_blk =>
+                    {
+                        let is_tail = matches!(eff_kind, EdgeKind::Branch | EdgeKind::Fallthrough);
                         if let Some(t) = e.target {
                             if use_entry_reads {
-                                if eff_kind == EdgeKind::Branch {
+                                if is_tail {
                                     if let Some(&mk) = ip_info.must_kill_flags.get(&t) {
                                         if let Some(&cf) = ip_info.entry_reads.get(&t) {
                                             ef |= cf | (ip_ret_flags & !mk);

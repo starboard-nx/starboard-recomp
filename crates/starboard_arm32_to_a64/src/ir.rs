@@ -270,7 +270,7 @@ pub fn build_ir_from_program(
             resume_entries,
             dispatch_entries,
             direct_calls: f.direct_calls.clone(),
-            can_be_indirect_target: f.origin != "direct_target",
+            can_be_indirect_target: !matches!(f.origin, "direct_target" | "shared_tail"),
         }
     };
 

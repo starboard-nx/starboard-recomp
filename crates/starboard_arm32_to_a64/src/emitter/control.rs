@@ -753,7 +753,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
                 }
                 self.end_cond(skip);
-                self.emit_goto_or_branch(return_pc);
+                self.emit_resume_or_branch(return_pc);
                 return;
             }
 
@@ -1265,7 +1265,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
             }
             self.end_cond(skip);
-            self.emit_goto_or_branch(return_pc);
+            self.emit_resume_or_branch(return_pc);
             return;
         }
 
@@ -1309,7 +1309,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.end_cond(skip);
             if cond != 0xE {
-                self.emit_goto_or_branch(pc.wrapping_add(4));
+                if indirect_call {
+                    self.emit_resume_or_branch(pc.wrapping_add(4));
+                } else {
+                    self.emit_goto_or_branch(pc.wrapping_add(4));
+                }
             }
             return;
         }
@@ -1395,7 +1399,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.end_cond(skip);
             if cond != 0xE {
-                self.emit_goto_or_branch(pc.wrapping_add(4));
+                if indirect_call {
+                    self.emit_resume_or_branch(pc.wrapping_add(4));
+                } else {
+                    self.emit_goto_or_branch(pc.wrapping_add(4));
+                }
             }
             return;
         }
@@ -1466,7 +1474,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().b_lbl(epi);
             self.end_cond(skip);
             if cond != 0xE {
-                self.emit_goto_or_branch(pc.wrapping_add(4));
+                self.emit_resume_or_branch(pc.wrapping_add(4));
             }
             return;
         }
@@ -1489,6 +1497,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // Anything else goes the way it goes elsewhere (the runtime takes what is not
             // translated), then the runtime resumes after it.
             self.emit_non_control(raw, pc);
+            if self.uses_flags
+                && !self.flags_dirty_in_block
+                && crate::liveness::instruction_effects_raw(raw).flag_writes != 0
+            {
+                self.flags_dirty_in_block = true;
+            }
             self.emit_return_flow_imm(5, pc.wrapping_add(4), 0);
             return;
         };
@@ -1512,6 +1526,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         self.emit_non_control(raw, pc);
+        if self.uses_flags
+            && !self.flags_dirty_in_block
+            && crate::liveness::instruction_effects_raw(raw).flag_writes != 0
+        {
+            self.flags_dirty_in_block = true;
+        }
         if self.nzcv_in_hw_only
             && !self.ctx.cfg.block_entry_hooks
             && self.block_live_in.get(&ft).copied().unwrap_or(0xF) == 0
@@ -1773,7 +1793,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
             self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         }
-        self.emit_goto_or_branch(return_pc);
+        self.emit_resume_or_branch(return_pc);
     }
 
     fn emit_inlined_leaf_bl(&mut self, leaf: &crate::program_info::InlineLeafInfo, return_pc: u32) {
@@ -2116,7 +2136,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.hoist_x3_gen {
             self.x3_gen_valid = false;
         }
-        self.emit_goto_or_branch(return_pc);
+        self.emit_resume_or_branch(return_pc);
     }
 
     fn emit_inl_cond_branch(&mut self, tcond: u32, tgt_lbl: LabelId, need_mat: bool) {

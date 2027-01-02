@@ -875,7 +875,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Emit directly into self.obj + self.scratch.cold
+        // Emit directly into self.obj + self.scratch.cold (chunked hot/cold when enabled).
+        let leaf_hot_est = decoded.len() * 64 + 512;
+        let leaf_cold_est = decoded.len() * 96 + 256;
+        if self.scratch.hot_cold.enabled {
+            let fits_cur = self.scratch.hot_cold.hot_bytes + leaf_hot_est <= crate::emitter::CHUNK_HOT_CAP
+                && self.scratch.hot_cold.cold_bytes + leaf_cold_est <= crate::emitter::CHUNK_COLD_CAP
+                && self.scratch.hot_cold.hot_bytes
+                    + self.scratch.hot_cold.cold_bytes
+                    + leaf_hot_est
+                    + leaf_cold_est
+                    <= crate::emitter::CHUNK_TOTAL_CAP;
+            if self.scratch.hot_cold.hot_bytes > 0 && !fits_cur {
+                self.scratch.flush_cold_chunk(self.obj);
+            }
+            if self.scratch.hot_cold.hot_bytes == 0 {
+                self.obj.align(4096);
+            }
+        }
+        let hot_start = self.obj.cur_offset();
         self.obj.align(4);
         let fast_sym_name = fast_execute_symbol(fn_entry);
         let mangled_name = mangle_execute_symbol(&self.func.symbol);
@@ -2052,7 +2070,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        self.scratch.cold.flush_into(self.obj);
         self.obj.cfi_endproc();
         self.obj.end_sym_size(body_sym);
 
@@ -2082,6 +2099,50 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.obj.cfi_endproc();
             self.obj.end_sym_size(fsym);
+        }
+
+        let hot_written = self.obj.cur_offset().saturating_sub(hot_start);
+        if !self.scratch.cold.ops.is_empty() {
+            let has_throwing_cold = self.scratch.cold.has_bl_sym();
+            let mut cold_buf = ColdBuf::with_capacity(self.scratch.cold.ops.len());
+            if has_throwing_cold {
+                cold_buf.ops.extend_from_slice(&self.scratch.cold.ops);
+            } else {
+                for &op in &self.scratch.cold.ops {
+                    if !matches!(
+                        op,
+                        ColdOp::CfiDefCfa(_)
+                            | ColdOp::CfiOff(_, _)
+                            | ColdOp::CfiRemember
+                            | ColdOp::CfiRestore
+                    ) {
+                        cold_buf.ops.push(op);
+                    }
+                }
+            }
+            let entry = crate::emitter::DeferredColdEntry {
+                cold_sym_name: Some(format!("sm3dl_cold_{fn_entry:08x}")),
+                cold_fde: if has_throwing_cold {
+                    Some(crate::emitter::ColdFdeInfo {
+                        fs: 0,
+                        omit_fp_lr: true,
+                        save_pairs: Vec::new(),
+                    })
+                } else {
+                    None
+                },
+                buf: cold_buf,
+                extra_helpers: Vec::new(),
+            };
+            if self.scratch.hot_cold.enabled {
+                self.scratch.hot_cold.hot_bytes += hot_written;
+                self.scratch.hot_cold.cold_bytes += entry.byte_len_upper_bound();
+                self.scratch.hot_cold.entries.push(entry);
+            } else {
+                entry.emit_into(self.obj);
+            }
+        } else if self.scratch.hot_cold.enabled {
+            self.scratch.hot_cold.hot_bytes += hot_written;
         }
 
         true

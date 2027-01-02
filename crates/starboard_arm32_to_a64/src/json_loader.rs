@@ -455,7 +455,7 @@ pub fn load_program_and_selection(
         let can_be_indirect_target = record
             .get("origin")
             .and_then(|v| v.as_str())
-            .map_or(true, |o| o != "direct_target");
+            .map_or(true, |o| !matches!(o, "direct_target" | "shared_tail"));
         let symbol = sanitize_symbol(entry, &name);
         functions.push(IrFunction {
             entry,

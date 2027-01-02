@@ -429,10 +429,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let need_cs = emit_cs_save && !self.in_frameless && (self.has_cs_flush || self.has_cs_reload);
         if need_cs {
             let obj = &mut *self.obj;
-            let wlbl = *self
+            let entry = self
                 .cs_shard_wrappers
                 .entry((sh, hi16))
-                .or_insert_with(|| obj.new_label());
+                .or_insert_with(|| (obj.new_label(), 0));
+            entry.1 = entry.1.saturating_add(1);
+            let wlbl = entry.0;
             self.scratch.cold.bl_lbl(wlbl);
         } else {
             self.scratch.cold.bl_lbl(sh_lbl);
@@ -2482,7 +2484,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.commit_dst(dst_w, rd);
                         }
                     } else {
-                        self.emit_goto_or_branch(lit32);
+                        self.emit_resume_or_branch(lit32);
                     }
                     return;
                 }

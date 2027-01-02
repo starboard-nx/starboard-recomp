@@ -51,6 +51,48 @@ pub fn partition_shards(functions: &[IrFunction], shard_count: usize) -> Vec<Vec
     buckets
 }
 
+/// Partition functions into `shard_count` contiguous guest-PC ranges balanced by
+/// instruction count, preserving ascending guest-PC order both within and across shards.
+/// Improves instruction-cache and iTLB locality for direct Switch `.so` plugins because
+/// functions linked together in the original 3DS binary stay adjacent in `.text`.
+pub fn partition_shards_contiguous(functions: &[IrFunction], shard_count: usize) -> Vec<Vec<usize>> {
+    let n = shard_count.max(1);
+    let mut buckets = vec![Vec::new(); n];
+    if functions.is_empty() {
+        return buckets;
+    }
+    let mut sorted: Vec<usize> = (0..functions.len()).collect();
+    sorted.sort_unstable_by_key(|&i| (functions[i].entry, i));
+    let total_weight: u64 = sorted
+        .iter()
+        .map(|&i| functions[i].insn_count().max(1) as u64)
+        .sum();
+
+    let mut pos = 0usize;
+    let mut cum_weight = 0u64;
+    for (b, bucket) in buckets.iter_mut().enumerate() {
+        if pos >= sorted.len() {
+            break;
+        }
+        if b + 1 == n {
+            bucket.extend_from_slice(&sorted[pos..]);
+            break;
+        }
+        let target_weight = ((b as u64 + 1) * total_weight) / (n as u64);
+        let max_end = sorted.len().saturating_sub(n - 1 - b);
+        while pos < sorted.len() {
+            let idx = sorted[pos];
+            bucket.push(idx);
+            cum_weight += functions[idx].insn_count().max(1) as u64;
+            pos += 1;
+            if cum_weight >= target_weight || (sorted.len() >= n && pos >= max_end) {
+                break;
+            }
+        }
+    }
+    buckets
+}
+
 /// Options controlling whole-program AOT compilation to direct ELF64 `.o` shards.
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
@@ -112,11 +154,15 @@ fn compile_shard_to_unit(
     let mut obj = A64ObjectBuilder::with_capacity_hint(estimated_insns, indices.len());
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
+    scratch.hot_cold.enabled = indices.len() > 1;
 
     for &fn_idx in indices {
         let func = &functions[fn_idx];
         FnEmitter::emit_function_with_retry(func, ctx, &mut obj, &mut scratch);
     }
+
+    // Flush the final chunk's deferred cold code on a 4 KiB page boundary before cold helpers.
+    scratch.flush_cold_chunk(&mut obj);
 
     // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
     scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
@@ -125,6 +171,9 @@ fn compile_shard_to_unit(
     // plus optional binary dispatch tables (.data.rel.ro + .rodata) for `.o` builds.
     if shard_idx == 0 {
         if emit_fast_dispatch {
+            if scratch.hot_cold.enabled {
+                obj.align(4096);
+            }
             emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
         }
         if let Some(dt) = dispatch_tables {
@@ -149,16 +198,21 @@ pub fn compile_shard_to_elf(
     let mut obj = A64ObjectBuilder::with_capacity_hint(est_insns, indices.len());
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
+    scratch.hot_cold.enabled = indices.len() > 1;
 
     for &fn_idx in indices {
         let func = &functions[fn_idx];
         FnEmitter::emit_function_with_retry(func, ctx, &mut obj, &mut scratch);
     }
 
+    scratch.flush_cold_chunk(&mut obj);
     scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
 
     if shard_idx == 0 {
         if emit_fast_dispatch {
+            if scratch.hot_cold.enabled {
+                obj.align(4096);
+            }
             emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
         }
         if let Some(dt) = dispatch_tables {
@@ -407,7 +461,7 @@ pub fn compile_program_to_switch_plugin(
                 native_vfp,
                 cfg.sample_profile,
             );
-            let buckets = partition_shards(functions, shard_count);
+            let buckets = partition_shards_contiguous(functions, shard_count);
             let shard_weights: Vec<usize> = buckets
                 .iter()
                 .map(|b| b.iter().map(|&i| functions[i].insn_count()).sum())
@@ -441,7 +495,7 @@ pub fn compile_program_to_switch_plugin(
             native_vfp,
             cfg.sample_profile,
         );
-        let buckets = partition_shards(functions, shard_count);
+        let buckets = partition_shards_contiguous(functions, shard_count);
         let shard_weights: Vec<usize> = buckets
             .iter()
             .map(|b| b.iter().map(|&i| functions[i].insn_count()).sum())
@@ -3049,39 +3103,42 @@ mod tests {
                     end_pc: f_csw_pc + 0x08,
                     insns: vec![
                         IrInsn { pc: f_csw_pc + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
-                        IrInsn { pc: f_csw_pc + 0x04, raw: 0x0A00_000D }, // beq ret_blk (+0x3C)
+                        IrInsn { pc: f_csw_pc + 0x04, raw: 0x0A00_0010 }, // beq ret_blk (+0x48)
                     ],
                     successors: vec![
-                        IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x40), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x4C), has_cond: true },
                         IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x08), has_cond: false },
                     ],
                 },
                 IrBlock {
                     pc: f_csw_pc + 0x08,
-                    end_pc: f_csw_pc + 0x40,
+                    end_pc: f_csw_pc + 0x4C,
                     insns: vec![
                         IrInsn { pc: f_csw_pc + 0x08, raw: 0xE590_1000 }, // ldr r1, [r0]
-                        IrInsn { pc: f_csw_pc + 0x0C, raw: 0xE082_2001 }, // add r2, r2, r1
-                        IrInsn { pc: f_csw_pc + 0x10, raw: 0xE083_3002 }, // add r3, r3, r2
-                        IrInsn { pc: f_csw_pc + 0x14, raw: 0xE084_4003 }, // add r4, r4, r3
-                        IrInsn { pc: f_csw_pc + 0x18, raw: 0xE085_5004 }, // add r5, r5, r4
-                        IrInsn { pc: f_csw_pc + 0x1C, raw: 0xE086_6005 }, // add r6, r6, r5
-                        IrInsn { pc: f_csw_pc + 0x20, raw: 0xE087_7006 }, // add r7, r7, r6
-                        IrInsn { pc: f_csw_pc + 0x24, raw: 0xE088_8007 }, // add r8, r8, r7
-                        IrInsn { pc: f_csw_pc + 0x28, raw: 0xE082_2008 }, // add r2, r2, r8
-                        IrInsn { pc: f_csw_pc + 0x2C, raw: 0xE086_6008 }, // add r6, r6, r8
-                        IrInsn { pc: f_csw_pc + 0x30, raw: 0xE087_7002 }, // add r7, r7, r2
-                        IrInsn { pc: f_csw_pc + 0x34, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
-                        IrInsn { pc: f_csw_pc + 0x38, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
-                        IrInsn { pc: f_csw_pc + 0x3C, raw: 0xE080_0007 }, // add r0, r0, r7
+                        IrInsn { pc: f_csw_pc + 0x0C, raw: 0xE592_1000 }, // ldr r1, [r2]
+                        IrInsn { pc: f_csw_pc + 0x10, raw: 0xE593_1000 }, // ldr r1, [r3]
+                        IrInsn { pc: f_csw_pc + 0x14, raw: 0xE594_1000 }, // ldr r1, [r4]
+                        IrInsn { pc: f_csw_pc + 0x18, raw: 0xE082_2001 }, // add r2, r2, r1
+                        IrInsn { pc: f_csw_pc + 0x1C, raw: 0xE083_3002 }, // add r3, r3, r2
+                        IrInsn { pc: f_csw_pc + 0x20, raw: 0xE084_4003 }, // add r4, r4, r3
+                        IrInsn { pc: f_csw_pc + 0x24, raw: 0xE085_5004 }, // add r5, r5, r4
+                        IrInsn { pc: f_csw_pc + 0x28, raw: 0xE086_6005 }, // add r6, r6, r5
+                        IrInsn { pc: f_csw_pc + 0x2C, raw: 0xE087_7006 }, // add r7, r7, r6
+                        IrInsn { pc: f_csw_pc + 0x30, raw: 0xE088_8007 }, // add r8, r8, r7
+                        IrInsn { pc: f_csw_pc + 0x34, raw: 0xE082_2008 }, // add r2, r2, r8
+                        IrInsn { pc: f_csw_pc + 0x38, raw: 0xE086_6008 }, // add r6, r6, r8
+                        IrInsn { pc: f_csw_pc + 0x3C, raw: 0xE087_7002 }, // add r7, r7, r2
+                        IrInsn { pc: f_csw_pc + 0x40, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x44, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x48, raw: 0xE080_0007 }, // add r0, r0, r7
                     ],
-                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x3C, target: Some(f_csw_pc + 0x40), has_cond: false }],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x48, target: Some(f_csw_pc + 0x4C), has_cond: false }],
                 },
                 IrBlock {
-                    pc: f_csw_pc + 0x40,
-                    end_pc: f_csw_pc + 0x44,
-                    insns: vec![IrInsn { pc: f_csw_pc + 0x40, raw: 0xE12F_FF1E }], // bx lr
-                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x40, target: None, has_cond: false }],
+                    pc: f_csw_pc + 0x4C,
+                    end_pc: f_csw_pc + 0x50,
+                    insns: vec![IrInsn { pc: f_csw_pc + 0x4C, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x4C, target: None, has_cond: false }],
                 },
             ],
             resume_entries: vec![f_csw_pc],
@@ -3234,29 +3291,32 @@ mod tests {
                     end_pc: f_csw_pc + 0x08,
                     insns: vec![
                         IrInsn { pc: f_csw_pc + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
-                        IrInsn { pc: f_csw_pc + 0x04, raw: 0x0A00_0003 }, // beq ret (+0x14)
+                        IrInsn { pc: f_csw_pc + 0x04, raw: 0x0A00_0006 }, // beq ret (+0x20)
                     ],
                     successors: vec![
-                        IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x24), has_cond: true },
                         IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x08), has_cond: false },
                     ],
                 },
                 IrBlock {
                     pc: f_csw_pc + 0x08,
-                    end_pc: f_csw_pc + 0x18,
+                    end_pc: f_csw_pc + 0x24,
                     insns: vec![
                         IrInsn { pc: f_csw_pc + 0x08, raw: 0xE590_1000 }, // ldr r1, [r0]
-                        IrInsn { pc: f_csw_pc + 0x0C, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
-                        IrInsn { pc: f_csw_pc + 0x10, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
-                        IrInsn { pc: f_csw_pc + 0x14, raw: 0xE080_0001 }, // add r0, r0, r1
+                        IrInsn { pc: f_csw_pc + 0x0C, raw: 0xE592_1000 }, // ldr r1, [r2]
+                        IrInsn { pc: f_csw_pc + 0x10, raw: 0xE593_1000 }, // ldr r1, [r3]
+                        IrInsn { pc: f_csw_pc + 0x14, raw: 0xE594_1000 }, // ldr r1, [r4]
+                        IrInsn { pc: f_csw_pc + 0x18, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x1C, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x20, raw: 0xE080_0001 }, // add r0, r0, r1
                     ],
-                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x14, target: Some(f_csw_pc + 0x18), has_cond: false }],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x20, target: Some(f_csw_pc + 0x24), has_cond: false }],
                 },
                 IrBlock {
-                    pc: f_csw_pc + 0x18,
-                    end_pc: f_csw_pc + 0x1C,
-                    insns: vec![IrInsn { pc: f_csw_pc + 0x18, raw: 0xE12F_FF1E }], // bx lr
-                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x18, target: None, has_cond: false }],
+                    pc: f_csw_pc + 0x24,
+                    end_pc: f_csw_pc + 0x28,
+                    insns: vec![IrInsn { pc: f_csw_pc + 0x24, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x24, target: None, has_cond: false }],
                 },
             ],
             resume_entries: vec![f_csw_pc],
@@ -4509,9 +4569,10 @@ mod tests {
         };
         let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
         let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // AX1: ZERO `and w12, w0, #1` (0x1200_000C) and ZERO `and x0, x0, #-2` in hot prologue; has `tbnz w0, #0`!
+        // AX1 + Rank 1: ZERO `and w12, w0, #1` (0x1200_000C) and ZERO `and x0, x0, #-2` in hot prologue;
+        // has 1-insn `cbnz w0, resume_lbl` (+-1 MiB reach across hot/cold chunks)!
         assert!(!words.contains(&0x1200_000C), "AX1: unexpected `and w12, w0, #1` in fast-ABI prologue");
-        assert!(words.iter().any(|&w| (w & 0xFFF8_001F) == 0x3700_0000), "AX1: missing `tbnz w0, #0` resume check");
+        assert!(words.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000), "AX1: missing `cbnz w0` resume check");
         // AX1: Leaf function never reads frame spill -> ZERO `str x0, [sp, #16]` (0xF900_0BE0) in prologue
         // (note: cold resume_lbl still has one, so count should be <= 2 including dispatch helpers!)
         // AX3 + BI4a: `sm3dl_afast_indirect` has `cmp x3, x11, lsr #32` (0xEB4B_807F) + branch-free `csel x11, x11, x12, eq` (0x9A8C_016B)!
@@ -5476,12 +5537,12 @@ mod tests {
             program_info: Some(&pinfo),
         };
 
-        // BB1a check: `f_vwalk` MUST load w24 (`ldr w11, [x21, #60]` = 0xB940_3EAB) in its prologue BEFORE `tbnz w0, #0`!
+        // BB1a check: `f_vwalk` MUST load w24 (`ldr w11, [x21, #60]` = 0xB940_3EAB) in its prologue BEFORE `cbnz w0`!
         let (elf_vw, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
         let w_vw: Vec<u32> = elf_vw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let ldr_pos = w_vw.iter().position(|&w| w == 0xB940_3EAB).expect("BB1a: missing prologue flag load");
-        let tbnz_pos = w_vw.iter().position(|&w| (w & 0xFFF8_001F) == 0x3700_0000).expect("BB1a: missing tbnz w0, #0");
-        assert!(ldr_pos < tbnz_pos, "BB1a: vwalk loop must load w24 in prologue BEFORE tbnz w0, #0 ({ldr_pos} vs {tbnz_pos})");
+        let cbnz_pos = w_vw.iter().position(|&w| (w & 0xFF00_001F) == 0x3500_0000).expect("BB1a: missing cbnz w0");
+        assert!(ldr_pos < cbnz_pos, "BB1a: vwalk loop must load w24 in prologue BEFORE cbnz w0 ({ldr_pos} vs {cbnz_pos})");
 
         // BB1b check: `f_pushpop` (dead-flag CMP+CSEL leaf) MUST prune `str x24, [sp, #24]` (0xF900_0FF8) and `rbit w11, w24` (0x5AC0_030B)!
         let (elf_pp, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
@@ -16116,6 +16177,441 @@ mod tests {
         assert_eq!(
             flush_r4_r5_between, 0,
             "CX-3: clean r4/r5 in switch function must not be flushed before Call #2 (found {flush_r4_r5_between})"
+        );
+    }
+
+    #[test]
+    fn test_phase1_rank1_chunked_hot_cold_csw_gate_and_fde_pruning() {
+        // 1. Verify partition_shards_contiguous preserves strict ascending guest-PC order
+        //    both within and across shards.
+        let mk_leaf = |entry: u32, name: &str| IrFunction {
+            name: name.into(),
+            entry,
+            symbol: name.into(),
+            blocks: vec![IrBlock {
+                pc: entry,
+                end_pc: entry + 8,
+                insns: vec![
+                    IrInsn { pc: entry, raw: 0xE280_0001 },     // add r0, r0, #1
+                    IrInsn { pc: entry + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: entry + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![entry],
+            dispatch_entries: vec![entry],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // f_low_csw (0x0016_0000): 1 LDR with caller-saved promoted GPRs -> uses == 1 <= break-even
+        // -> MUST inline csw directly into .cold (NO `sm3dl_csw_00160000_*` symbol!) and emit 0 cold FDE!
+        let f_low_pc = 0x0016_0000u32;
+        let f_low_csw = IrFunction {
+            name: "fn_r1_low_csw".into(),
+            entry: f_low_pc,
+            symbol: "fn_r1_low_csw".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_low_pc,
+                    end_pc: f_low_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: f_low_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                        IrInsn { pc: f_low_pc + 4, raw: 0x0A00_000C }, // beq ret (+0x38)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f_low_pc + 4, target: Some(f_low_pc + 0x3C), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_low_pc + 4, target: Some(f_low_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_low_pc + 8,
+                    end_pc: f_low_pc + 0x3C,
+                    insns: vec![
+                        IrInsn { pc: f_low_pc + 0x08, raw: 0xE590_1000 }, // ldr r1, [r0] (ONLY 1 use!)
+                        IrInsn { pc: f_low_pc + 0x0C, raw: 0xE082_2001 }, // add r2, r2, r1
+                        IrInsn { pc: f_low_pc + 0x10, raw: 0xE083_3002 }, // add r3, r3, r2
+                        IrInsn { pc: f_low_pc + 0x14, raw: 0xE084_4003 }, // add r4, r4, r3
+                        IrInsn { pc: f_low_pc + 0x18, raw: 0xE085_5004 }, // add r5, r5, r4
+                        IrInsn { pc: f_low_pc + 0x1C, raw: 0xE086_6005 }, // add r6, r6, r5
+                        IrInsn { pc: f_low_pc + 0x20, raw: 0xE087_7006 }, // add r7, r7, r6
+                        IrInsn { pc: f_low_pc + 0x24, raw: 0xE088_8007 }, // add r8, r8, r7
+                        IrInsn { pc: f_low_pc + 0x28, raw: 0xE082_2008 }, // add r2, r2, r8
+                        IrInsn { pc: f_low_pc + 0x2C, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_low_pc + 0x30, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_low_pc + 0x34, raw: 0xE080_0007 }, // add r0, r0, r7
+                        IrInsn { pc: f_low_pc + 0x38, raw: 0xE080_0008 }, // add r0, r0, r8
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_low_pc + 0x38, target: Some(f_low_pc + 0x3C), has_cond: false }],
+                },
+                IrBlock {
+                    pc: f_low_pc + 0x3C,
+                    end_pc: f_low_pc + 0x40,
+                    insns: vec![IrInsn { pc: f_low_pc + 0x3C, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_low_pc + 0x3C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_low_pc],
+            dispatch_entries: vec![f_low_pc],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // f_hi_csw (0x0016_1000): 4 distinct-base LDRs with caller-saved promoted GPRs/VFP ->
+        // uses == 4 > break-even -> MUST emit `sm3dl_csw_00161000_*` with ZERO FDEs!
+        let f_hi_pc = 0x0016_1000u32;
+        let f_hi_csw = IrFunction {
+            name: "fn_r1_hi_csw".into(),
+            entry: f_hi_pc,
+            symbol: "fn_r1_hi_csw".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_hi_pc,
+                    end_pc: f_hi_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: f_hi_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                        IrInsn { pc: f_hi_pc + 4, raw: 0x0A00_000F }, // beq ret (+0x44)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f_hi_pc + 4, target: Some(f_hi_pc + 0x48), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_hi_pc + 4, target: Some(f_hi_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_hi_pc + 8,
+                    end_pc: f_hi_pc + 0x48,
+                    insns: vec![
+                        IrInsn { pc: f_hi_pc + 0x08, raw: 0xE590_1000 }, // ldr r1, [r0]
+                        IrInsn { pc: f_hi_pc + 0x0C, raw: 0xE592_1000 }, // ldr r1, [r2]
+                        IrInsn { pc: f_hi_pc + 0x10, raw: 0xE593_1000 }, // ldr r1, [r3]
+                        IrInsn { pc: f_hi_pc + 0x14, raw: 0xE594_1000 }, // ldr r1, [r4]
+                        IrInsn { pc: f_hi_pc + 0x18, raw: 0xE082_2001 }, // add r2, r2, r1
+                        IrInsn { pc: f_hi_pc + 0x1C, raw: 0xE083_3002 }, // add r3, r3, r2
+                        IrInsn { pc: f_hi_pc + 0x20, raw: 0xE084_4003 }, // add r4, r4, r3
+                        IrInsn { pc: f_hi_pc + 0x24, raw: 0xE085_5004 }, // add r5, r5, r4
+                        IrInsn { pc: f_hi_pc + 0x28, raw: 0xE086_6005 }, // add r6, r6, r5
+                        IrInsn { pc: f_hi_pc + 0x2C, raw: 0xE087_7006 }, // add r7, r7, r6
+                        IrInsn { pc: f_hi_pc + 0x30, raw: 0xE088_8007 }, // add r8, r8, r7
+                        IrInsn { pc: f_hi_pc + 0x34, raw: 0xE082_2008 }, // add r2, r2, r8
+                        IrInsn { pc: f_hi_pc + 0x38, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_hi_pc + 0x3C, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_hi_pc + 0x40, raw: 0xE080_0007 }, // add r0, r0, r7
+                        IrInsn { pc: f_hi_pc + 0x44, raw: 0xE080_0008 }, // add r0, r0, r8
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_hi_pc + 0x44, target: Some(f_hi_pc + 0x48), has_cond: false }],
+                },
+                IrBlock {
+                    pc: f_hi_pc + 0x48,
+                    end_pc: f_hi_pc + 0x4C,
+                    insns: vec![IrInsn { pc: f_hi_pc + 0x48, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_hi_pc + 0x48, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_hi_pc],
+            dispatch_entries: vec![f_hi_pc],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // f_ind (0x0016_2000): indirect call (`blx r3`) -> `.cold` calls `sm3dl_afast_indirect`
+        // via `bl_sym` -> MUST retain a valid cold FDE covering `sm3dl_cold_00162000`!
+        let f_ind_pc = 0x0016_2000u32;
+        let f_ind = IrFunction {
+            name: "fn_r1_ind".into(),
+            entry: f_ind_pc,
+            symbol: "fn_r1_ind".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_ind_pc,
+                    end_pc: f_ind_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: f_ind_pc, raw: 0xE92D_4010 },     // push {r4, lr}
+                        IrInsn { pc: f_ind_pc + 4, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: f_ind_pc + 4, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f_ind_pc + 4, target: Some(f_ind_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_ind_pc + 8,
+                    end_pc: f_ind_pc + 12,
+                    insns: vec![IrInsn { pc: f_ind_pc + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_ind_pc + 8, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_ind_pc, f_ind_pc + 8],
+            dispatch_entries: vec![f_ind_pc, f_ind_pc + 8],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // Pass functions intentionally out of PC order to verify partition_shards_contiguous sorts them.
+        let funcs = vec![
+            mk_leaf(0x0016_3000, "fn_r1_leaf_hi"),
+            f_ind,
+            f_low_csw,
+            f_hi_csw,
+            mk_leaf(0x0015_F000, "fn_r1_leaf_lo"),
+        ];
+        let buckets = partition_shards_contiguous(&funcs, 2);
+        let flattened: Vec<u32> = buckets
+            .iter()
+            .flat_map(|b| b.iter().map(|&i| funcs[i].entry))
+            .collect();
+        assert_eq!(
+            flattened,
+            vec![0x0015_F000, 0x0016_0000, 0x0016_1000, 0x0016_2000, 0x0016_3000],
+            "Rank 1: partition_shards_contiguous must strictly sort guest PCs across shards"
+        );
+
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // Compile all 5 functions in a single shard (indices.len() > 1 -> hot_cold.enabled = true!).
+        let indices: Vec<usize> = vec![4, 2, 3, 1, 0];
+        let (unit, _) = compile_shard_to_unit(0, &funcs, &indices, 0, &ctx, true, None).unwrap();
+        let text_sec = unit.sections.iter().find(|s| s.name == ".text").expect("missing .text");
+        assert_eq!(text_sec.align, 4096, "Rank 1: multi-fn shard .text must be 4 KiB page-aligned");
+
+        let sym_map: HashMap<&str, (u64, u64)> = unit
+            .symbols
+            .iter()
+            .filter(|s| s.sec_idx == Some(0))
+            .map(|s| (s.name.as_str(), (s.value, s.size)))
+            .collect();
+
+        // Low-use csw (uses == 1) must be inlined (no sm3dl_csw_00160000_* symbol).
+        assert!(
+            !sym_map.keys().any(|k| k.starts_with("sm3dl_csw_00160000")),
+            "Rank 1: 1-use csw must be inlined instead of emitting sm3dl_csw_00160000_*"
+        );
+        // High-use csw (uses == 4) must emit sm3dl_csw_00161000_* symbol.
+        let hi_csw_sym = sym_map
+            .iter()
+            .find(|(k, _)| k.starts_with("sm3dl_csw_00161000"))
+            .expect("Rank 1: 4-use csw must emit sm3dl_csw_00161000_*");
+
+        // All hot function bodies must precede the 4 KiB-aligned cold chunk!
+        let hot_end = sym_map
+            .iter()
+            .filter(|(k, _)| k.starts_with("sm3dl_afast_00"))
+            .map(|(_, &(v, sz))| v + sz)
+            .max()
+            .unwrap();
+        let cold_start = sym_map
+            .iter()
+            .filter(|(k, _)| k.starts_with("sm3dl_cold_"))
+            .map(|(_, &(v, _))| v)
+            .min()
+            .unwrap();
+        assert!(
+            cold_start >= hot_end && (cold_start & 0xFFF) == 0,
+            "Rank 1: cold chunk (0x{cold_start:x}) must start at a 4 KiB boundary >= hot_end (0x{hot_end:x})"
+        );
+
+        // Verify FDE pruning invariants:
+        // - Every FDE has non-zero range and is non-overlapping.
+        // - noexcept `sm3dl_csw_00161000_*` and noexcept `sm3dl_cold_00160000` / `sm3dl_cold_00161000` have NO FDE!
+        // - throwing `sm3dl_cold_00162000` (contains `bl sm3dl_afast_indirect`) MUST have an FDE!
+        let mut fde_ranges: Vec<(u64, u64)> = unit
+            .fdes
+            .iter()
+            .filter(|f| f.sec_idx == 0)
+            .map(|f| (f.start_off as u64, (f.start_off + f.size) as u64))
+            .collect();
+        fde_ranges.sort_unstable();
+        for w in fde_ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "Rank 1: overlapping FDEs {:?} vs {:?}", w[0], w[1]);
+        }
+        let has_fde_at = |addr: u64| fde_ranges.iter().any(|&(s, e)| addr >= s && addr < e);
+        assert!(
+            !has_fde_at(hi_csw_sym.1 .0),
+            "Rank 1: noexcept sm3dl_csw_* wrapper must not emit an FDE"
+        );
+        if let Some(&(cold_low_v, cold_low_sz)) = sym_map.get("sm3dl_cold_00160000") {
+            if cold_low_sz > 0 {
+                assert!(
+                    !has_fde_at(cold_low_v),
+                    "Rank 1: noexcept sm3dl_cold_00160000 must not emit an FDE"
+                );
+            }
+        }
+        let &(cold_ind_v, cold_ind_sz) = sym_map
+            .get("sm3dl_cold_00162000")
+            .expect("missing sm3dl_cold_00162000");
+        assert!(cold_ind_sz > 0);
+        assert!(
+            has_fde_at(cold_ind_v),
+            "Rank 1: throwing sm3dl_cold_00162000 (bl sm3dl_afast_indirect) MUST retain a DWARF FDE"
+        );
+    }
+
+    #[test]
+    fn test_phase1_rank2a_sinks_redundant_range_gen_stur() {
+        let stur_x3 = starboard_a64_elf::encode::enc_ldst_simm9(
+            3,
+            false,
+            0,
+            0,
+            3,
+            22,
+            crate::abi::OFF_MEM_REL_RANGE_GEN as i64,
+        )
+        .unwrap();
+
+        // f_sink (0x0017_0000): 3 consecutive uncached stores to 3 distinct base registers
+        // (r0, r1, r2) -> Rank 2A MUST sink hot `stur x3, [x22, #-32]` from 3 down to 1,
+        // while adding 2 compensating `stur x3`s to Store 2 & Store 3's `.cold` slow paths!
+        let f1_pc = 0x0017_0000u32;
+        let f_sink = IrFunction {
+            name: "fn_r2a_sink".into(),
+            entry: f1_pc,
+            symbol: "fn_r2a_sink".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f1_pc,
+                    end_pc: f1_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: f1_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                        IrInsn { pc: f1_pc + 4, raw: 0x0A00_0002 }, // beq ret (+0x10)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f1_pc + 4, target: Some(f1_pc + 0x14), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f1_pc + 4, target: Some(f1_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f1_pc + 8,
+                    end_pc: f1_pc + 0x14,
+                    insns: vec![
+                        IrInsn { pc: f1_pc + 0x08, raw: 0xE580_4000 }, // str r4, [r0]
+                        IrInsn { pc: f1_pc + 0x0C, raw: 0xE581_5000 }, // str r5, [r1]
+                        IrInsn { pc: f1_pc + 0x10, raw: 0xE582_6000 }, // str r6, [r2]
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f1_pc + 0x10, target: Some(f1_pc + 0x14), has_cond: false }],
+                },
+                IrBlock {
+                    pc: f1_pc + 0x14,
+                    end_pc: f1_pc + 0x18,
+                    insns: vec![IrInsn { pc: f1_pc + 0x14, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f1_pc],
+            dispatch_entries: vec![f1_pc],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // f_ldrex (0x0017_1000): STR -> LDREX -> STR MUST NOT sink across LDREX (reads [x22, #-32])!
+        let f2_pc = 0x0017_1000u32;
+        let f_ldrex = IrFunction {
+            name: "fn_r2a_ldrex_barrier".into(),
+            entry: f2_pc,
+            symbol: "fn_r2a_ldrex_barrier".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f2_pc,
+                    end_pc: f2_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: f2_pc, raw: 0xE350_0000 },     // cmp r0, #0
+                        IrInsn { pc: f2_pc + 4, raw: 0x0A00_0002 }, // beq ret (+0x10)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f2_pc + 4, target: Some(f2_pc + 0x14), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f2_pc + 4, target: Some(f2_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f2_pc + 8,
+                    end_pc: f2_pc + 0x14,
+                    insns: vec![
+                        IrInsn { pc: f2_pc + 0x08, raw: 0xE580_4000 }, // str r4, [r0]
+                        IrInsn { pc: f2_pc + 0x0C, raw: 0xE191_5F9F }, // ldrex r5, [r1]
+                        IrInsn { pc: f2_pc + 0x10, raw: 0xE582_6000 }, // str r6, [r2]
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f2_pc + 0x10, target: Some(f2_pc + 0x14), has_cond: false }],
+                },
+                IrBlock {
+                    pc: f2_pc + 0x14,
+                    end_pc: f2_pc + 0x18,
+                    insns: vec![IrInsn { pc: f2_pc + 0x14, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f2_pc + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f2_pc],
+            dispatch_entries: vec![f2_pc],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![f_sink, f_ldrex];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        let (unit, _) = compile_shard_to_unit(0, &funcs, &[0, 1], 0, &ctx, true, None).unwrap();
+        let text = &unit.sections.iter().find(|s| s.name == ".text").unwrap().data;
+        let count_stur = |sym_name: &str| -> usize {
+            let sym = unit
+                .symbols
+                .iter()
+                .find(|s| s.name == sym_name)
+                .unwrap_or_else(|| panic!("missing symbol {sym_name}"));
+            let s = sym.value as usize;
+            let e = s + sym.size as usize;
+            text[s..e]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .filter(|&w| w == stur_x3)
+                .count()
+        };
+
+        assert_eq!(
+            count_stur("sm3dl_afast_00170000"),
+            1,
+            "Rank 2A: 3 consecutive distinct-base stores must sink to 1 hot stur x3, [x22, #-32]"
+        );
+        assert_eq!(
+            count_stur("sm3dl_cold_00170000"),
+            2,
+            "Rank 2A: Store 2 & Store 3 cold stubs must each receive 1 compensating stur x3, [x22, #-32]"
+        );
+        assert_eq!(
+            count_stur("sm3dl_afast_00171000"),
+            2,
+            "Rank 2A: LDREX between stores must block sinking (both hot stur x3 flushes kept)"
         );
     }
 }

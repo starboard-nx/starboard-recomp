@@ -1273,6 +1273,240 @@ impl ClosureScratch {
     }
 }
 
+#[inline]
+fn insn_saves_lr_to_sp(w: u32) -> bool {
+    // Unconditional `STM/PUSH sp[!], {..., lr}` or `STR lr, [sp, #+/-imm][!]`.
+    (w & 0xFE5F_4000) == 0xE80D_4000 || (w & 0xFF5F_F000) == 0xE50D_E000
+}
+
+#[inline]
+fn insn_pops_pc_from_sp(w: u32) -> bool {
+    // Any (cond != 0xF) `LDM/POP sp[!], {..., pc}` or `LDR pc, [sp, ...]`.
+    (w >> 28) != 0xF
+        && ((w & 0x0E5F_8000) == 0x081D_8000 || (w & 0x0E5F_F000) == 0x041D_F000)
+}
+
+#[inline]
+fn block_starts_with_push_lr(img: &CodeImage, blk: &AotBlock) -> bool {
+    if blk.instruction_count == 0 {
+        return false;
+    }
+    img.pc_to_slot(blk.pc)
+        .map_or(false, |s| insn_saves_lr_to_sp(img.words[s]))
+}
+
+#[inline]
+fn sorted_usize_is_subset(sub: &[usize], sup: &[usize]) -> bool {
+    if sub.len() > sup.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < sub.len() && j < sup.len() {
+        if sub[i] == sup[j] {
+            i += 1;
+            j += 1;
+        } else if sub[i] > sup[j] {
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    i == sub.len()
+}
+
+/// Returns true iff there exists a path from `entry` within `allowed_blocks` that
+/// executes `POP {..., pc}` or `LDR pc, [sp, ...]` before any unconditional save of
+/// `lr` to `sp`. Such blocks depend on an enclosing caller's stack frame and cannot
+/// be standalone AAPCS entries without breaking `returns_entry_lr`.
+fn function_has_unmatched_stack_return(
+    entry: u32,
+    block_ids: &[usize],
+    img: &CodeImage,
+    entry_to_block: &[u32],
+    blocks: &[AotBlock],
+    allowed: &mut [u32],
+    allowed_gen: &mut u32,
+    scratch: &mut ClosureScratch,
+) -> bool {
+    let Some(es) = img.pc_to_slot(entry) else {
+        return false;
+    };
+    let start = entry_to_block[es];
+    if start == u32::MAX {
+        return false;
+    }
+    *allowed_gen = allowed_gen.wrapping_add(1);
+    if *allowed_gen == 0 {
+        allowed.fill(0);
+        *allowed_gen = 1;
+    }
+    let agen = *allowed_gen;
+    for &bid in block_ids {
+        allowed[bid] = agen;
+    }
+    let gen = scratch.next_gen();
+    scratch.stack.clear();
+    scratch.stack.push(start as usize);
+    while let Some(bid) = scratch.stack.pop() {
+        if scratch.seen[bid] == gen {
+            continue;
+        }
+        scratch.seen[bid] = gen;
+        let blk = &blocks[bid];
+        let Some(start_slot) = img.pc_to_slot(blk.pc) else {
+            continue;
+        };
+        let mut saved_lr = false;
+        for i in 0..blk.instruction_count {
+            let w = img.words[start_slot + i];
+            if insn_saves_lr_to_sp(w) {
+                saved_lr = true;
+                break;
+            }
+            if insn_pops_pc_from_sp(w) {
+                return true;
+            }
+        }
+        if saved_lr {
+            continue;
+        }
+        for edge in &blk.successors {
+            if !matches!(edge.kind, "branch" | "fallthrough" | "resume" | "switch_case") {
+                continue;
+            }
+            let Some(t) = edge.target else { continue };
+            let Some(ts) = img.pc_to_slot(t) else { continue };
+            let tbid = entry_to_block[ts];
+            if tbid == u32::MAX {
+                continue;
+            }
+            let tbid = tbid as usize;
+            if allowed[tbid] == agen && scratch.seen[tbid] != gen {
+                scratch.stack.push(tbid);
+            }
+        }
+    }
+    false
+}
+
+/// Inspect a candidate shared-tail subgraph rooted at `start_bid`, stopping at
+/// existing `is_func_entry` boundaries (other than `start_pc`).
+/// Returns `(tail_insns, reaches_self, unmatched_stack_ret, has_svc)`.
+fn inspect_shared_tail_candidate(
+    start_bid: usize,
+    img: &CodeImage,
+    entry_to_block: &[u32],
+    blocks: &[AotBlock],
+    is_func_entry: &[bool],
+    scratch: &mut ClosureScratch,
+    visited_out: &mut Vec<usize>,
+) -> (usize, bool, bool, bool) {
+    let start_pc = blocks[start_bid].pc;
+    if scratch.gen >= u32::MAX - 2 {
+        scratch.seen.fill(0);
+        scratch.gen = 0;
+    }
+    let gen = scratch.next_gen();
+    scratch.stack.clear();
+    scratch.stack.push(start_bid);
+    visited_out.clear();
+    let mut tail_insns = 0usize;
+    let mut reaches_self = false;
+    let mut has_svc = false;
+
+    while let Some(bid) = scratch.stack.pop() {
+        if scratch.seen[bid] == gen {
+            continue;
+        }
+        scratch.seen[bid] = gen;
+        visited_out.push(bid);
+        let blk = &blocks[bid];
+        tail_insns += blk.instruction_count;
+        for edge in &blk.successors {
+            if edge.kind == "svc" {
+                has_svc = true;
+                continue;
+            }
+            if !matches!(edge.kind, "branch" | "fallthrough" | "resume" | "switch_case") {
+                continue;
+            }
+            let Some(t) = edge.target else { continue };
+            let Some(ts) = img.pc_to_slot(t) else { continue };
+            let tbid = entry_to_block[ts];
+            if tbid == u32::MAX {
+                continue;
+            }
+            let tbid = tbid as usize;
+            if tbid == start_bid {
+                reaches_self = true;
+                continue;
+            }
+            if matches!(edge.kind, "branch" | "fallthrough") && is_func_entry[ts] && t != start_pc {
+                continue;
+            }
+            if scratch.seen[tbid] != gen {
+                scratch.stack.push(tbid);
+            }
+        }
+    }
+
+    // Check whether any path from `start_bid` within `visited_out` pops `pc` from `sp`
+    // without saving `lr` first.
+    let gen2 = scratch.next_gen();
+    scratch.stack.clear();
+    scratch.stack.push(start_bid);
+    let mut unmatched_stack_ret = false;
+    while let Some(bid) = scratch.stack.pop() {
+        if scratch.seen[bid] == gen2 {
+            continue;
+        }
+        scratch.seen[bid] = gen2;
+        let blk = &blocks[bid];
+        let Some(start_slot) = img.pc_to_slot(blk.pc) else {
+            continue;
+        };
+        let mut saved_lr = false;
+        for i in 0..blk.instruction_count {
+            let w = img.words[start_slot + i];
+            if insn_saves_lr_to_sp(w) {
+                saved_lr = true;
+                break;
+            }
+            if insn_pops_pc_from_sp(w) {
+                unmatched_stack_ret = true;
+                break;
+            }
+        }
+        if unmatched_stack_ret {
+            break;
+        }
+        if saved_lr {
+            continue;
+        }
+        for edge in &blk.successors {
+            if !matches!(edge.kind, "branch" | "fallthrough" | "resume" | "switch_case") {
+                continue;
+            }
+            let Some(t) = edge.target else { continue };
+            let Some(ts) = img.pc_to_slot(t) else { continue };
+            let tbid = entry_to_block[ts];
+            if tbid == u32::MAX {
+                continue;
+            }
+            let tbid = tbid as usize;
+            if matches!(edge.kind, "branch" | "fallthrough") && is_func_entry[ts] && t != start_pc {
+                continue;
+            }
+            if scratch.seen[tbid] == gen {
+                scratch.stack.push(tbid);
+            }
+        }
+    }
+
+    (tail_insns, reaches_self, unmatched_stack_ret, has_svc)
+}
+
 fn function_closure(
     entry: u32,
     base: u32,
@@ -1280,6 +1514,7 @@ fn function_closure(
     entry_to_block: &[u32],
     blocks: &[AotBlock],
     is_func_entry: &[bool],
+    is_fallthrough_stop: &[bool],
     scratch: &mut ClosureScratch,
 ) -> (
     Vec<usize>,
@@ -1381,7 +1616,10 @@ fn function_closure(
                         closed = false;
                         continue;
                     }
-                    if edge.kind == "branch" && is_func_entry[ts] && t != entry {
+                    if ((edge.kind == "branch" && is_func_entry[ts])
+                        || (edge.kind == "fallthrough" && is_fallthrough_stop[ts]))
+                        && t != entry
+                    {
                         tail_calls.push((edge.site, t));
                         continue;
                     }
@@ -1675,12 +1913,14 @@ pub fn discover_program_with_options(
             roots.insert(p);
         }
     }
+    let mut direct_call_targets: BTreeSet<u32> = BTreeSet::new();
     for b in &blocks {
         for e in &b.successors {
             if e.kind == "direct_call" {
                 if let Some(t) = e.target {
                     if has_block(t) {
                         roots.insert(t);
+                        direct_call_targets.insert(t);
                     }
                 }
             }
@@ -1716,7 +1956,12 @@ pub fn discover_program_with_options(
     let num_slots = img.num_slots;
     let block_count = blocks.len();
 
-    let build_root_fn = |entry: u32, scratch: &mut ClosureScratch| -> AotFunction {
+    let empty_ft_stop = vec![false; num_slots];
+    let build_root_fn = |entry: u32,
+                         is_fe: &[bool],
+                         is_ft: &[bool],
+                         scratch: &mut ClosureScratch|
+     -> AotFunction {
         let (end, name, origin) = if entry == text_addr {
             (Some(text_addr + 0x28), "ctr_entry".to_owned(), "inventory")
         } else if flow.pointer_roots.contains(&entry) {
@@ -1736,7 +1981,8 @@ pub fn discover_program_with_options(
             num_slots,
             &entry_to_block,
             &blocks,
-            &is_func_entry,
+            is_fe,
+            is_ft,
             scratch,
         );
         let bhash = if opts.compute_hashes {
@@ -1767,7 +2013,7 @@ pub fn discover_program_with_options(
         let mut scratch = ClosureScratch::new(block_count);
         root_vec
             .iter()
-            .map(|&entry| build_root_fn(entry, &mut scratch))
+            .map(|&entry| build_root_fn(entry, &is_func_entry, &empty_ft_stop, &mut scratch))
             .collect()
     } else {
         let chunk = (root_vec.len() + workers - 1) / workers;
@@ -1775,11 +2021,13 @@ pub fn discover_program_with_options(
             let mut handles = Vec::with_capacity(workers);
             for slice in root_vec.chunks(chunk) {
                 let build_ref = &build_root_fn;
+                let is_fe = &is_func_entry;
+                let is_ft = &empty_ft_stop;
                 handles.push(scope.spawn(move || {
                     let mut scratch = ClosureScratch::new(block_count);
                     let mut out = Vec::with_capacity(slice.len());
                     for &entry in slice {
-                        out.push(build_ref(entry, &mut scratch));
+                        out.push(build_ref(entry, is_fe, is_ft, &mut scratch));
                     }
                     out
                 }));
@@ -1792,6 +2040,340 @@ pub fn discover_program_with_options(
         }
         out
     };
+
+    // Rank 5 dedup pass:
+    // 1. Subsume noisy mid-function `address_taken`/`data_pointer` roots that have an
+    //    unmatched stack-pop return (`POP {..., pc}` without saving `lr`) and whose entire
+    //    block closure is strictly covered by an enclosing function (keeping them dispatchable
+    //    via the enclosing function's resume table with zero body cloning).
+    // 2. Stop fallthrough closure at genuine self-contained function entries (`!unmatched_stack_ret`)
+    //    so multi-entry thunks/veneers emit a direct `b target_fn` tail-call instead of cloning.
+    // 3. Promote self-contained multi-owner shared tails (e.g. tail-called `PUSH {..., lr}`
+    //    functions and large leaf shared tails) above break-even thresholds.
+    let mut is_fallthrough_stop = vec![false; num_slots];
+    let mut dedup_scratch = ClosureScratch::new(block_count);
+    {
+        let n_fns = functions.len();
+        let mut allowed = vec![0u32; block_count];
+        let mut allowed_gen = 0u32;
+        let mut unmatched_stack_ret = vec![false; n_fns];
+        for (fi, f) in functions.iter().enumerate() {
+            unmatched_stack_ret[fi] = function_has_unmatched_stack_return(
+                f.entry,
+                &f.block_ids,
+                &img,
+                &entry_to_block,
+                &blocks,
+                &mut allowed,
+                &mut allowed_gen,
+                &mut dedup_scratch,
+            );
+        }
+
+        // Count external `tail_calls` targeting each root from functions that do NOT own
+        // that root's entry block. Subsuming a root with external branch callers could cause
+        // those callers to clone it, so skip subsumption when such callers exist.
+        let mut block_owners: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+        for (fi, f) in functions.iter().enumerate() {
+            for &bid in &f.block_ids {
+                block_owners[bid].push(fi);
+            }
+        }
+        let mut ext_tail_callers: HashMap<u32, u32> = HashMap::new();
+        for f in &functions {
+            for &(_, tgt) in &f.tail_calls {
+                if let Some(ts) = img.pc_to_slot(tgt) {
+                    let tbid = entry_to_block[ts];
+                    if tbid != u32::MAX && f.block_ids.binary_search(&(tbid as usize)).is_err() {
+                        *ext_tail_callers.entry(tgt).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // Process smallest closures first so transitive subsumption settles cleanly.
+        let mut order: Vec<usize> = (0..n_fns).collect();
+        order.sort_by_key(|&fi| (functions[fi].block_ids.len(), functions[fi].entry));
+
+        let mut subsumed = vec![false; n_fns];
+        let mut removed_entries: BTreeSet<u32> = BTreeSet::new();
+        for fi in order {
+            let f = &functions[fi];
+            if !unmatched_stack_ret[fi]
+                || f.block_ids.is_empty()
+                || !matches!(f.origin, "address_taken" | "data_pointer")
+                || f.entry == text_addr
+                || direct_call_targets.contains(&f.entry)
+                || seed_roots.contains(&f.entry)
+                || thumb_called.contains(&f.entry)
+                || ext_tail_callers.get(&f.entry).copied().unwrap_or(0) > 0
+            {
+                continue;
+            }
+            let Some(es) = img.pc_to_slot(f.entry) else {
+                continue;
+            };
+            let start_bid = entry_to_block[es];
+            if start_bid == u32::MAX {
+                continue;
+            }
+            let mut covered = false;
+            for &oj in &block_owners[start_bid as usize] {
+                if oj == fi || subsumed[oj] {
+                    continue;
+                }
+                let parent = &functions[oj];
+                if f.closed_static_cfg && !parent.closed_static_cfg {
+                    continue;
+                }
+                let parent_strictly_better = parent.block_ids.len() > f.block_ids.len()
+                    || (parent.block_ids.len() == f.block_ids.len()
+                        && (!matches!(parent.origin, "address_taken" | "data_pointer")
+                            || direct_call_targets.contains(&parent.entry)
+                            || parent.entry < f.entry));
+                if parent_strictly_better
+                    && sorted_usize_is_subset(&f.block_ids, &parent.block_ids)
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if covered {
+                subsumed[fi] = true;
+                is_func_entry[es] = false;
+                removed_entries.insert(f.entry);
+            }
+        }
+
+        // Mark self-contained surviving roots as fallthrough-stop boundaries.
+        for (fi, f) in functions.iter().enumerate() {
+            if subsumed[fi] || unmatched_stack_ret[fi] {
+                continue;
+            }
+            if let Some(es) = img.pc_to_slot(f.entry) {
+                is_fallthrough_stop[es] = true;
+            }
+        }
+
+        // Compact non-subsumed functions and re-close only those impacted by removed entries
+        // or newly active fallthrough stops.
+        let mut kept: Vec<AotFunction> = Vec::with_capacity(n_fns);
+        for (fi, mut f) in functions.into_iter().enumerate() {
+            if subsumed[fi] {
+                continue;
+            }
+            let hits_ft_stop = f.block_ids.iter().any(|&bid| {
+                let pc = blocks[bid].pc;
+                pc != f.entry
+                    && img
+                        .pc_to_slot(pc)
+                        .map_or(false, |s| is_fallthrough_stop[s])
+            });
+            let hits_removed = !removed_entries.is_empty()
+                && f.tail_calls.iter().any(|&(_, t)| removed_entries.contains(&t));
+            if hits_ft_stop || hits_removed {
+                let (block_ids, calls, tails, indirect, unresolved, closed) = function_closure(
+                    f.entry,
+                    base,
+                    num_slots,
+                    &entry_to_block,
+                    &blocks,
+                    &is_func_entry,
+                    &is_fallthrough_stop,
+                    &mut dedup_scratch,
+                );
+                f.body_sha256 = if opts.compute_hashes {
+                    body_hash(&block_ids, &blocks)
+                } else {
+                    [0u8; 32]
+                };
+                f.block_ids = block_ids;
+                f.direct_calls = calls;
+                f.tail_calls = tails;
+                f.indirect_sites = indirect;
+                f.unresolved_static_edges = unresolved;
+                f.closed_static_cfg = closed;
+            }
+            kept.push(f);
+        }
+        functions = kept;
+
+        // Pass 3: Shared-tail promotion for self-contained multi-owner join heads.
+        let mut owner_count = vec![0u32; block_count];
+        for f in &functions {
+            for &bid in &f.block_ids {
+                owner_count[bid] = owner_count[bid].saturating_add(1);
+            }
+        }
+        let mut has_fewer_owner_pred = vec![false; block_count];
+        for (pbid, blk) in blocks.iter().enumerate() {
+            let pc_owners = owner_count[pbid];
+            if pc_owners == 0 {
+                continue;
+            }
+            for edge in &blk.successors {
+                if !matches!(edge.kind, "branch" | "fallthrough") {
+                    continue;
+                }
+                let Some(t) = edge.target else { continue };
+                let Some(ts) = img.pc_to_slot(t) else { continue };
+                let tbid = entry_to_block[ts];
+                if tbid != u32::MAX && pc_owners < owner_count[tbid as usize] {
+                    has_fewer_owner_pred[tbid as usize] = true;
+                }
+            }
+        }
+
+        let mut candidates: Vec<(usize, u32, usize)> = Vec::new();
+        let mut cand_vis: Vec<usize> = Vec::with_capacity(64);
+        for bid in 0..block_count {
+            let oc = owner_count[bid] as usize;
+            if oc < 2 || !has_fewer_owner_pred[bid] {
+                continue;
+            }
+            let pc = blocks[bid].pc;
+            let Some(slot) = img.pc_to_slot(pc) else {
+                continue;
+            };
+            if is_func_entry[slot] {
+                continue;
+            }
+            let (tail_insns, reaches_self, unmatched_ret, has_svc) = inspect_shared_tail_candidate(
+                bid,
+                &img,
+                &entry_to_block,
+                &blocks,
+                &is_func_entry,
+                &mut dedup_scratch,
+                &mut cand_vis,
+            );
+            if reaches_self || unmatched_ret {
+                continue;
+            }
+            let is_push_lr = block_starts_with_push_lr(&img, &blocks[bid]);
+            if !is_push_lr && has_svc {
+                continue;
+            }
+            let waste = (oc - 1).saturating_mul(tail_insns);
+            let qualifies = if is_push_lr {
+                tail_insns >= 8 && waste >= 32
+            } else {
+                tail_insns >= 12 && waste >= 64
+            };
+            if qualifies {
+                candidates.push((waste, pc, bid));
+            }
+        }
+
+        if !candidates.is_empty() {
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut covered_promoted = vec![false; block_count];
+            let mut promoted_bids: Vec<(usize, u32)> = Vec::new();
+            let mut is_promoted_bid = vec![false; block_count];
+            for &(_, pc, bid) in &candidates {
+                if covered_promoted[bid] {
+                    continue;
+                }
+                let Some(slot) = img.pc_to_slot(pc) else {
+                    continue;
+                };
+                if is_func_entry[slot] {
+                    continue;
+                }
+                // Re-inspect against already-promoted tails so nested sub-tails are not double-counted.
+                let oc = owner_count[bid] as usize;
+                let (tail_insns, reaches_self, unmatched_ret, has_svc) =
+                    inspect_shared_tail_candidate(
+                        bid,
+                        &img,
+                        &entry_to_block,
+                        &blocks,
+                        &is_func_entry,
+                        &mut dedup_scratch,
+                        &mut cand_vis,
+                    );
+                let is_push_lr = block_starts_with_push_lr(&img, &blocks[bid]);
+                let waste = (oc - 1).saturating_mul(tail_insns);
+                let still_ok = !reaches_self
+                    && !unmatched_ret
+                    && (is_push_lr || !has_svc)
+                    && if is_push_lr {
+                        tail_insns >= 8 && waste >= 32
+                    } else {
+                        tail_insns >= 12 && waste >= 64
+                    };
+                if !still_ok {
+                    continue;
+                }
+                is_func_entry[slot] = true;
+                is_fallthrough_stop[slot] = true;
+                is_promoted_bid[bid] = true;
+                for &vbid in &cand_vis {
+                    covered_promoted[vbid] = true;
+                }
+                promoted_bids.push((bid, pc));
+            }
+
+            if !promoted_bids.is_empty() {
+                for f in &mut functions {
+                    if f.block_ids.iter().any(|&b| is_promoted_bid[b]) {
+                        let (block_ids, calls, tails, indirect, unresolved, closed) =
+                            function_closure(
+                                f.entry,
+                                base,
+                                num_slots,
+                                &entry_to_block,
+                                &blocks,
+                                &is_func_entry,
+                                &is_fallthrough_stop,
+                                &mut dedup_scratch,
+                            );
+                        f.body_sha256 = if opts.compute_hashes {
+                            body_hash(&block_ids, &blocks)
+                        } else {
+                            [0u8; 32]
+                        };
+                        f.block_ids = block_ids;
+                        f.direct_calls = calls;
+                        f.tail_calls = tails;
+                        f.indirect_sites = indirect;
+                        f.unresolved_static_edges = unresolved;
+                        f.closed_static_cfg = closed;
+                    }
+                }
+                for &(_, pc) in &promoted_bids {
+                    let (block_ids, calls, tails, indirect, unresolved, closed) = function_closure(
+                        pc,
+                        base,
+                        num_slots,
+                        &entry_to_block,
+                        &blocks,
+                        &is_func_entry,
+                        &is_fallthrough_stop,
+                        &mut dedup_scratch,
+                    );
+                    let bhash = if opts.compute_hashes {
+                        body_hash(&block_ids, &blocks)
+                    } else {
+                        [0u8; 32]
+                    };
+                    functions.push(AotFunction {
+                        entry: pc,
+                        end: None,
+                        name: format!("shared_tail_{pc:08X}"),
+                        origin: "shared_tail",
+                        block_ids,
+                        direct_calls: calls,
+                        tail_calls: tails,
+                        indirect_sites: indirect,
+                        unresolved_static_edges: unresolved,
+                        closed_static_cfg: closed,
+                        body_sha256: bhash,
+                    });
+                }
+            }
+        }
+    }
 
     let mut claimed = vec![false; block_count];
     for f in &functions {
@@ -1817,6 +2399,7 @@ pub fn discover_program_with_options(
             &entry_to_block,
             &blocks,
             &is_func_entry,
+            &is_fallthrough_stop,
             scratch,
         );
         if block_ids.is_empty() {
