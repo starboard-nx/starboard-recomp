@@ -274,9 +274,11 @@ pub fn plan_function_resources(
         external_access,
         fast_abi,
         false,
+        3,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn plan_function_resources_ex(
     func: &IrFunction,
     uses_flags: bool,
@@ -287,6 +289,7 @@ pub fn plan_function_resources_ex(
     external_access: &HashMap<u32, ExternalAccess>,
     fast_abi: bool,
     allow_borrow_w24: bool,
+    abi_version: u32,
 ) -> FunctionPlan {
     let mut needs_guest = false;
     let mut needs_mem_reads = false;
@@ -1000,18 +1003,22 @@ pub fn plan_function_resources_ex(
     }
 
     let needs_memory = needs_mem_reads || needs_mem_writes;
-    let mut pool: Vec<u8> = Vec::with_capacity(8);
+    let abi_v4 = abi_version >= 4;
+    let mut pool: Vec<u8> = Vec::with_capacity(10);
     if fast_abi {
-        // AY1: Under fast_abi, x19 (flat_read_table), x22 (&mFastPageGroups[0]), and
-        // x23 (frame->guest) are pinned live across all fast-ABI calls. Non-leaf functions
-        // MUST preserve them for callees; leaf functions (`total_call_sites == 0`) may borrow
-        // unused ones last (or borrow `x19` for an overflow GPR if its weight beats `read_weight + 2`),
-        // saved & restored via `saved_regs` before `ret` / tail-calls.
+        // AY1 / ABI-v4 Rank 4: Under fast_abi, x19 (flat_read_table) and x22 (WriteTableBase)
+        // are pinned live across all fast-ABI calls. In ABI-v3, x23 (frame->guest) is also pinned;
+        // in ABI-v4, x21 holds the unified Sm3dlAotRunState so x20 and x23 are free callee-saved
+        // promoted GPRs for ALL functions (expanding the non-leaf pool from 4 to 6 GPRs!).
         if !uses_flags { pool.push(24); }
-        pool.extend_from_slice(&[25, 26, 27, 28]);
+        if abi_v4 {
+            pool.extend_from_slice(&[25, 26, 27, 28, 20, 23]);
+        } else {
+            pool.extend_from_slice(&[25, 26, 27, 28]);
+        }
         if total_call_sites == 0 {
             if !needs_mem_reads { pool.push(19); }
-            if !needs_guest { pool.push(23); }
+            if !abi_v4 && !needs_guest { pool.push(23); }
             if !needs_mem_writes { pool.push(22); }
             // BZ3: In register-starved loop leaves (`total_call_sites == 0 && has_loops`) whose
             // block live-in and return flags are dead, offer `w24` LAST in `pool` (e.g. `#2 0x0010C474`
@@ -1023,7 +1030,12 @@ pub fn plan_function_resources_ex(
         }
     } else {
         pool.push(19);
-        if !needs_guest { pool.push(23); }
+        if abi_v4 {
+            pool.push(20);
+            pool.push(23);
+        } else if !needs_guest {
+            pool.push(23);
+        }
         if !uses_flags { pool.push(24); }
         pool.extend_from_slice(&[25, 26, 27, 28]);
         if !needs_memory { pool.push(22); }

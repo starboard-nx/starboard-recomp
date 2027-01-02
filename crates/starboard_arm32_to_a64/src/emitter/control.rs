@@ -23,11 +23,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         reload_flags: bool,
         pass_native_vfp: bool,
     ) {
+        let abi_v4 = self.is_abi_v4();
+        let greg = self.guest_base_reg();
         let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
         if pass_native_vfp {
             let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
-            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false, greg);
         }
         self.clear_recent();
         if flush_flags && (self.ctx.cfg.block_entry_hooks || self.flags_dirty_in_block) {
@@ -40,29 +42,56 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.x3_gen_valid = false;
         }
         let vfp_mode = self.ctx.cfg.vfp_mode as u32;
-        self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        self.hot().load_u32(0, raw);
-        self.hot().load_u32(1, pc);
-        self.emit_load_frame_ptr(2, false);
-        self.hot().mov_x(3, 20);
-        self.hot().mov_x(4, 21);
-        if pass_native_vfp {
-            self.hot().movz_w(5, vfp_mode, 0);
+        if abi_v4 {
+            self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            self.hot().str_w(4, 9, OFF_CTX_BLOCKS_REM);
+            self.hot().load_u32(0, raw);
+            self.hot().load_u32(1, pc);
+            self.hot().mov_x(2, 21);
+            if pass_native_vfp {
+                self.hot().movz_w(3, vfp_mode, 0);
+            } else {
+                self.emit_csvfp_flush_call_to(false);
+            }
         } else {
-            self.emit_csvfp_flush_call_to(false);
+            self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            self.hot().load_u32(0, raw);
+            self.hot().load_u32(1, pc);
+            self.emit_load_frame_ptr(2, false);
+            self.hot().mov_x(3, 20);
+            self.hot().mov_x(4, 21);
+            if pass_native_vfp {
+                self.hot().movz_w(5, vfp_mode, 0);
+            } else {
+                self.emit_csvfp_flush_call_to(false);
+            }
         }
         let sample_slot = if helper == "sm3dl_asm_exec_vfp" { 14 } else { 9 };
         self.emit_sample_helper_enter(sample_slot);
-        let sym = self.intern_sym(helper);
+        let resolved_helper = if abi_v4 {
+            match helper {
+                "sm3dl_asm_exec_vfp" => "sm3dl_asm_v4_exec_vfp",
+                "sm3dl_asm_exec_misc" => "sm3dl_asm_v4_exec_misc",
+                other => other,
+            }
+        } else {
+            helper
+        };
+        let sym = self.intern_sym(resolved_helper);
         self.hot().bl_sym(sym);
         self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
         self.emit_sample_helper_leave();
-        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        if abi_v4 {
+            self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+        } else {
+            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        }
         let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
         if pass_native_vfp {
             let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true, greg);
         } else {
             self.emit_csvfp_reload_call_to(false);
         }
@@ -253,7 +282,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         if self.plan.needs_guest && self.skipped_prologue_vfp != 0 {
             let v_items = self.flush_promoted_vfp_items(self.skipped_prologue_vfp);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &v_items, true);
+            let greg = self.guest_base_reg();
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &v_items, true, greg);
         }
         if self.main_entry_flags_dead && !self.entry_flags_dead {
             self.emit_reload_flags(true);
@@ -459,7 +489,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 };
                 self.x3_gen_valid = false;
                 if !self.ctx.cfg.lean_stats {
-                    self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+                    if self.is_abi_v4() {
+                        self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                        self.hot().ldr_x(9, 9, OFF_CTX_STATS);
+                    } else {
+                        self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+                    }
                     self.hot().ldr_x(10, 9, OFF_STATS_DIRECT_CALLS);
                     self.hot().add_x_imm(10, 10, 1);
                     self.hot().str_x(10, 9, OFF_STATS_DIRECT_CALLS);
@@ -614,26 +649,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.hot().bl_sym(sym);
                 } else {
-                    self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    if let Some(fn_sym_base) = self.ctx.function_symbols.get(&target) {
-                        let callee = mangle_execute_symbol(fn_sym_base);
-                        let sym = self.intern_sym(&callee);
-                        self.emit_load_frame_ptr(0, false);
-                        self.hot().mov_x(1, 20);
-                        self.hot().mov_x(2, 21);
-                        self.hot().load_u32(3, target);
-                        self.hot().bl_sym(sym);
-                        self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                    if self.is_abi_v4() {
+                        self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                        self.hot().str_w(4, 9, OFF_CTX_BLOCKS_REM);
+                        if let Some(fn_sym_base) = self.ctx.function_symbols.get(&target) {
+                            let callee = mangle_execute_symbol(fn_sym_base);
+                            let sym = self.intern_sym(&callee);
+                            self.hot().mov_x(0, XZR);
+                            self.hot().mov_x(1, 9);
+                            self.hot().mov_x(2, 21);
+                            self.hot().load_u32(3, target);
+                            self.hot().bl_sym(sym);
+                            self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                        } else {
+                            self.emit_sample_helper_enter(12);
+                            let sym = self.intern_sym("sm3dl_asm_v4_call_external");
+                            self.hot().mov_x(0, 21);
+                            self.hot().load_u32(1, target);
+                            self.hot().bl_sym(sym);
+                            self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                            self.emit_sample_helper_leave();
+                        }
                     } else {
-                        self.emit_sample_helper_enter(12);
-                        let sym = self.intern_sym("sm3dl_asm_call_external");
-                        self.hot().mov_x(0, 20);
-                        self.hot().load_u32(1, target);
-                        self.emit_load_frame_ptr(2, false);
-                        self.hot().mov_x(3, 21);
-                        self.hot().bl_sym(sym);
-                        self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
-                        self.emit_sample_helper_leave();
+                        self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                        if let Some(fn_sym_base) = self.ctx.function_symbols.get(&target) {
+                            let callee = mangle_execute_symbol(fn_sym_base);
+                            let sym = self.intern_sym(&callee);
+                            self.emit_load_frame_ptr(0, false);
+                            self.hot().mov_x(1, 20);
+                            self.hot().mov_x(2, 21);
+                            self.hot().load_u32(3, target);
+                            self.hot().bl_sym(sym);
+                            self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                        } else {
+                            self.emit_sample_helper_enter(12);
+                            let sym = self.intern_sym("sm3dl_asm_call_external");
+                            self.hot().mov_x(0, 20);
+                            self.hot().load_u32(1, target);
+                            self.emit_load_frame_ptr(2, false);
+                            self.hot().mov_x(3, 21);
+                            self.hot().bl_sym(sym);
+                            self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                            self.emit_sample_helper_leave();
+                        }
                     }
                 }
 
@@ -679,7 +737,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 };
 
                 if !is_fast_call && self.fast_abi {
-                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    if self.is_abi_v4() {
+                        self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                        self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    } else {
+                        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    }
                 }
                 if skip_ret_pc_check {
                     let tgt = abn_lbl.unwrap_or(self.epi_raw_lbl);
@@ -688,7 +751,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_check_call_return(return_pc, abn_lbl, is_fast_call);
                 }
                 if !self.fast_abi {
-                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    if self.is_abi_v4() {
+                        self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                        self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    } else {
+                        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    }
                 }
                 // BT2: Prune post-call reloads of promoted GPRs/VFP lanes proven dead at `return_pc`.
                 let (live_g, live_v) = self.post_call_live_masks(cond, return_pc);
@@ -720,7 +788,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     match reload_vfp {
                         None => {
                             let items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-                            Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, true);
+                            let greg = self.guest_base_reg();
+                            Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, true, greg);
                             self.clear_recent();
                         }
                         Some(m) if self.has_csvfp && m == csvfp_mask => self.emit_csvfp_reload_call_to(false),
@@ -821,7 +890,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let (word_off, bit_pos) = bit_index_for_pc(target);
                         let hook_hw = self.hook_hw_label(target);
                         let skip_h = self.new_label();
-                        self.scratch.body.ldr_x(9, 20, OFF_CTX_BLOCK_GATE);
+                        if self.is_abi_v4() {
+                            self.scratch.body.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                            self.scratch.body.ldr_x(9, 9, OFF_CTX_BLOCK_GATE);
+                        } else {
+                            self.scratch.body.ldr_x(9, 20, OFF_CTX_BLOCK_GATE);
+                        }
                         self.scratch.body.cbz_lbl(1, 9, body_lbl);
                         self.scratch.body.ldr_x(10, 9, word_off);
                         self.scratch.body.tbz_lbl(10, bit_pos as u32, skip_h);
@@ -1170,10 +1244,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 (self.written_promoted_gprs, self.written_promoted_vfp)
             };
+            let greg = self.guest_base_reg();
             let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs & dirty_g);
             let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp & dirty_v);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
-            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false, greg);
             self.clear_recent();
             // BN4: Skip pre-call flag flush on unconditional `BLX Rm` when neither any indirect
             // callee nor this caller's resume block reads incoming NZCV flags.
@@ -1201,22 +1276,40 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     "sm3dl_asm_call_indirect"
                 };
                 let sym = self.intern_sym(sym_name);
-                self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.hot().mov_w(0, 14);
-                self.emit_load_frame_ptr(1, false);
-                self.hot().mov_x(2, 20);
+                if self.is_abi_v4() {
+                    self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.hot().str_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    self.hot().mov_w(0, 14);
+                    self.hot().mov_x(1, XZR);
+                    self.hot().mov_x(2, 9);
+                } else {
+                    self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    self.hot().mov_w(0, 14);
+                    self.emit_load_frame_ptr(1, false);
+                    self.hot().mov_x(2, 20);
+                }
                 self.hot().mov_x(3, 21);
                 self.hot().bl_sym(sym);
                 self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                 if self.fast_abi {
-                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    if self.is_abi_v4() {
+                        self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                        self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    } else {
+                        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    }
                 }
             }
             if !ind_ret_checked {
                 self.emit_check_call_return(return_pc, None, self.fast_indirect);
             }
             if !self.fast_abi {
-                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if self.is_abi_v4() {
+                    self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                } else {
+                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
             }
             let (mut live_g, mut live_v) = self.post_call_live_masks(cond, return_pc);
             // CY-1: Fast-checked indirect calls returning `w0 == 0` only ran compiled main entries
@@ -1239,7 +1332,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let gpr_r = self.reload_promoted_gpr_items(live_g);
             let vfp_r = self.flush_promoted_vfp_items(live_v);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
-            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true, greg);
             self.clear_recent();
             if cond != 0xF
                 && !self.ctx.cfg.block_entry_hooks
@@ -1462,8 +1555,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if epi == self.epi_lbl {
                 self.emit_materialize_nzcv();
             }
-            self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-            self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+            if self.is_abi_v4() {
+                self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.hot().str_w(4, 9, OFF_CTX_BLOCKS_REM);
+                self.hot().ldr_x(9, 9, OFF_CTX_STATS);
+            } else {
+                self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+            }
             self.hot().ldr_x(10, 9, OFF_STATS_SVC_EXITS);
             self.hot().add_x_imm(10, 10, 1);
             self.hot().str_x(10, 9, OFF_STATS_SVC_EXITS);
@@ -1701,10 +1800,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             (self.written_promoted_gprs, self.written_promoted_vfp)
         };
+        let greg = self.guest_base_reg();
         let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs & dirty_g);
         let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp & dirty_v);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
-        Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+        Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false, greg);
         self.clear_recent();
         // BN4: Skip pre-call flag flush on unconditional indirect calls when neither any indirect
         // callee nor this caller's resume block reads incoming NZCV flags.
@@ -1733,22 +1833,40 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 "sm3dl_asm_call_indirect"
             };
             let sym = self.intern_sym(sym_name);
-            self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-            self.hot().mov_w(0, 14);
-            self.emit_load_frame_ptr(1, false);
-            self.hot().mov_x(2, 20);
+            if self.is_abi_v4() {
+                self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.hot().str_w(4, 9, OFF_CTX_BLOCKS_REM);
+                self.hot().mov_w(0, 14);
+                self.hot().mov_x(1, XZR);
+                self.hot().mov_x(2, 9);
+            } else {
+                self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.hot().mov_w(0, 14);
+                self.emit_load_frame_ptr(1, false);
+                self.hot().mov_x(2, 20);
+            }
             self.hot().mov_x(3, 21);
             self.hot().bl_sym(sym);
             self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
             if self.fast_abi {
-                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if self.is_abi_v4() {
+                    self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                } else {
+                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
             }
         }
         if !ind_ret_checked {
             self.emit_check_call_return(return_pc, None, self.fast_indirect);
         }
         if !self.fast_abi {
-            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            if self.is_abi_v4() {
+                self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+            } else {
+                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
         }
         let (mut live_g, mut live_v) = self.post_call_live_masks(cond, return_pc);
         if ind_ret_checked && cond != 0xF {
@@ -1768,7 +1886,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let gpr_r = self.reload_promoted_gpr_items(live_g);
         let vfp_r = self.flush_promoted_vfp_items(live_v);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
-        Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true, greg);
         self.clear_recent();
         if cond != 0xF
             && !self.ctx.cfg.block_entry_hooks
@@ -1798,7 +1916,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     fn emit_inlined_leaf_bl(&mut self, leaf: &crate::program_info::InlineLeafInfo, return_pc: u32) {
         if !self.ctx.cfg.lean_stats {
-            self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+            if self.is_abi_v4() {
+                self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.hot().ldr_x(9, 9, OFF_CTX_STATS);
+            } else {
+                self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+            }
             self.hot().ldr_x(10, 9, OFF_STATS_DIRECT_CALLS);
             self.hot().add_x_imm(10, 10, 1);
             self.hot().str_x(10, 9, OFF_STATS_DIRECT_CALLS);
@@ -1925,8 +2048,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
                 let fault_epi = self.fault_epilogue_label();
                 self.scratch.cold.bind(inlblim_lbl);
-                self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+                if self.is_abi_v4() {
+                    self.scratch.cold.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.scratch.cold.str_w(WZR, 9, OFF_CTX_BLOCKS_REM);
+                    self.scratch.cold.ldr_x(9, 9, OFF_CTX_STATS);
+                } else {
+                    self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+                    self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+                }
                 self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
                 self.scratch.cold.add_x_imm(10, 10, 1);
                 self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);

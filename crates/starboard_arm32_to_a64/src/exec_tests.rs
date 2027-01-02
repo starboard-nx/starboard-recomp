@@ -14,8 +14,10 @@
 use super::*;
 use crate::program_info::compute_asm_program_info_with_ext;
 use crate::abi::{
-    OFF_CTX_BLOCKS_REM, OFF_CTX_STATS, OFF_GUEST_EXCL_ADDR, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS,
-    OFF_MEM_FLAT_READ, OFF_MEM_RANGE_GEN,
+    OFF_CTX_BLOCK_GATE, OFF_CTX_BLOCKS_REM, OFF_CTX_STATS, OFF_GUEST_EXCL_ADDR, OFF_GUEST_FPSCR,
+    OFF_GUEST_TPIDR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS, OFF_MEM_FLAT_READ, OFF_MEM_RANGE_GEN,
+    OFF_V4_RUNSTATE_CTX, OFF_V4_RUNSTATE_WRITE_TABLE, OFF_V4_STATE_FLAG_N,
+    OFF_V4_STATE_PRESERVED_CPSR,
 };
 use crate::ir::{EdgeKind, IrBlock, IrEdge, IrInsn};
 use starboard_a64_elf::elf64::{STB_GLOBAL, STV_DEFAULT};
@@ -50,10 +52,33 @@ struct CallArgs {
     /// x0 at entry: 1 resumes the function at guest pc `w3` (as the run loop does).
     x0: u64,
     w3: u64,
+    /// Captured post-call `x20` and `x23` (used to assert callee-saved preservation in ABI-v4).
+    out_x20: u64,
+    out_x23: u64,
+}
+
+/// C-ABI call frame for exercising `sm3dl_afast_run_loop` / `sm3dl_afast_call_one`
+/// while verifying caller `x20` and `x23` remain bit-for-bit preserved.
+#[repr(C)]
+struct CAbiCallArgs {
+    target: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    x4: u64,
+    x5: u64,
+    fpcr: u64,
+    poison_x20: u64,
+    poison_x23: u64,
+    out_x0: u64,
+    out_x1: u64,
+    out_x20: u64,
+    out_x23: u64,
 }
 
 macro_rules! trampoline {
-    ($name:literal) => {
+    ($name:literal, $cname:literal) => {
         core::arch::global_asm!(concat!(
             ".text\n.p2align 2\n.globl ", $name, "\n", $name, ":\n",
             "stp x29, x30, [sp, #-112]!\n",
@@ -65,6 +90,7 @@ macro_rules! trampoline {
             "stp x27, x28, [sp, #80]\n",
             "mrs x9, fpcr\n",
             "str x9, [sp, #96]\n",
+            "str x0, [sp, #104]\n",
             "ldr x9, [x0, #56]\n",
             "msr fpcr, x9\n",
             "ldr x16, [x0, #0]\n",
@@ -77,6 +103,43 @@ macro_rules! trampoline {
             "ldr w3, [x0, #72]\n",
             "ldr x0, [x0, #64]\n",
             "blr x16\n",
+            "ldr x10, [sp, #104]\n",
+            "stp x20, x23, [x10, #80]\n",
+            "ldr x9, [sp, #96]\n",
+            "msr fpcr, x9\n",
+            "ldp x19, x20, [sp, #16]\n",
+            "ldp x21, x22, [sp, #32]\n",
+            "ldp x23, x24, [sp, #48]\n",
+            "ldp x25, x26, [sp, #64]\n",
+            "ldp x27, x28, [sp, #80]\n",
+            "ldp x29, x30, [sp], #112\n",
+            "ret\n",
+            ".p2align 2\n.globl ", $cname, "\n", $cname, ":\n",
+            "stp x29, x30, [sp, #-112]!\n",
+            "mov x29, sp\n",
+            "stp x19, x20, [sp, #16]\n",
+            "stp x21, x22, [sp, #32]\n",
+            "stp x23, x24, [sp, #48]\n",
+            "stp x25, x26, [sp, #64]\n",
+            "stp x27, x28, [sp, #80]\n",
+            "mrs x9, fpcr\n",
+            "str x9, [sp, #96]\n",
+            "str x0, [sp, #104]\n",
+            "ldr x9, [x0, #56]\n",
+            "msr fpcr, x9\n",
+            "ldr x16, [x0, #0]\n",
+            "ldr x20, [x0, #64]\n",
+            "ldr x23, [x0, #72]\n",
+            "ldr x1, [x0, #16]\n",
+            "ldr x2, [x0, #24]\n",
+            "ldr x3, [x0, #32]\n",
+            "ldr x4, [x0, #40]\n",
+            "ldr x5, [x0, #48]\n",
+            "ldr x0, [x0, #8]\n",
+            "blr x16\n",
+            "ldr x10, [sp, #104]\n",
+            "stp x0, x1, [x10, #80]\n",
+            "stp x20, x23, [x10, #96]\n",
             "ldr x9, [sp, #96]\n",
             "msr fpcr, x9\n",
             "ldp x19, x20, [sp, #16]\n",
@@ -90,13 +153,17 @@ macro_rules! trampoline {
     };
 }
 #[cfg(target_os = "macos")]
-trampoline!("_sm3dl_vfp_exec_call");
+trampoline!("_sm3dl_vfp_exec_call", "_sm3dl_v4_c_abi_call");
 #[cfg(not(target_os = "macos"))]
-trampoline!("sm3dl_vfp_exec_call");
+trampoline!("sm3dl_vfp_exec_call", "sm3dl_v4_c_abi_call");
 
 extern "C" {
-    fn sm3dl_vfp_exec_call(args: *const CallArgs) -> u64;
+    fn sm3dl_vfp_exec_call(args: *mut CallArgs) -> u64;
+    fn sm3dl_v4_c_abi_call(args: *mut CAbiCallArgs);
 }
+
+const V4_POISON_X20: u64 = 0xDEAD_BEEF_CAFE_2020;
+const V4_POISON_X23: u64 = 0xFEED_FACE_BABE_2323;
 
 static SLOW_CALLS: AtomicU64 = AtomicU64::new(0);
 /// The runtime stubs share counters and the mapped region: one execution test at a time.
@@ -148,6 +215,73 @@ extern "C" fn exec_misc_stub(raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *
     SKIPPED_WORK.fetch_add(1, Ordering::Relaxed);
     MISC_LAST_RAW.store(raw as u64, Ordering::Relaxed);
     Flow { kind_and_pc: 0, detail: 0 }
+}
+
+// ABI-v4 dedicated runtime import stubs & telemetry (verifying exact Sm3dlAotRunState* args).
+static V4_LAST_RUN_STATE: AtomicU64 = AtomicU64::new(0);
+static V4_LAST_VFP_MODE: AtomicU64 = AtomicU64::new(0);
+static V4_EXT_CALLS: AtomicU64 = AtomicU64::new(0);
+static V4_EXT_LAST_TARGET: AtomicU64 = AtomicU64::new(0);
+static V4_HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+static V4_HOOK_LAST_PC: AtomicU64 = AtomicU64::new(0);
+static V4_STUB_MODE_LIVE: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn exec_vfp_v4_stub(raw: u32, _pc: u32, run_state: *mut u8, mode: u32) -> Flow {
+    V4_LAST_RUN_STATE.store(run_state as usize as u64, Ordering::Relaxed);
+    V4_LAST_VFP_MODE.store(mode as u64, Ordering::Relaxed);
+    MISC_LAST_RAW.store(raw as u64, Ordering::Relaxed);
+    if V4_STUB_MODE_LIVE.load(Ordering::Relaxed) == 0 {
+        SLOW_CALLS.fetch_add(1, Ordering::Relaxed);
+        SKIPPED_WORK.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // Live ABI-v4 test mode: add +100 to guest r0 via run_state so caller observes live update.
+        unsafe {
+            let r0 = run_state as *mut u32;
+            *r0 = (*r0).wrapping_add(100);
+        }
+    }
+    Flow { kind_and_pc: 0, detail: 0 }
+}
+
+extern "C" fn exec_misc_v4_stub(raw: u32, _pc: u32, run_state: *mut u8) -> Flow {
+    V4_LAST_RUN_STATE.store(run_state as usize as u64, Ordering::Relaxed);
+    MISC_LAST_RAW.store(raw as u64, Ordering::Relaxed);
+    if V4_STUB_MODE_LIVE.load(Ordering::Relaxed) == 0 {
+        MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+        SKIPPED_WORK.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // Live ABI-v4 test mode: write sentinel 0x1234_5678 into guest r1 via run_state.
+        unsafe {
+            let r1 = (run_state as *mut u32).add(1);
+            *r1 = 0x1234_5678;
+        }
+    }
+    Flow { kind_and_pc: 0, detail: 0 }
+}
+
+extern "C" fn call_external_v4_stub(run_state: *mut u8, target: u32) -> Flow {
+    V4_LAST_RUN_STATE.store(run_state as usize as u64, Ordering::Relaxed);
+    V4_EXT_CALLS.fetch_add(1, Ordering::Relaxed);
+    V4_EXT_LAST_TARGET.store(target as u64, Ordering::Relaxed);
+    if V4_STUB_MODE_LIVE.load(Ordering::Relaxed) == 0 {
+        MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+        SKIPPED_WORK.fetch_add(1, Ordering::Relaxed);
+        Flow { kind_and_pc: 0, detail: 0 }
+    } else {
+        // Live ABI-v4 external call: add +7 to guest r0 and return to guest LR (kind=0, pc=r[14]).
+        let ret_pc = unsafe {
+            let regs = run_state as *mut u32;
+            *regs = (*regs).wrapping_add(7);
+            *regs.add(14)
+        };
+        Flow { kind_and_pc: (ret_pc as u64) << 32, detail: 0 }
+    }
+}
+
+extern "C" fn run_block_hook_v4_stub(run_state: *mut u8, pc: u32) {
+    V4_LAST_RUN_STATE.store(run_state as usize as u64, Ordering::Relaxed);
+    V4_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    V4_HOOK_LAST_PC.store(pc as u64, Ordering::Relaxed);
 }
 
 // The guest region the load/store test maps (`[REGION_GUEST, +REGION_LEN)` at host
@@ -361,6 +495,14 @@ fn load_et_dyn(img: &[u8], data_import: u64) -> Option<HashMap<String, u64>> {
             exec_vfp_stub as *const () as usize as u64
         } else if n == "sm3dl_asm_exec_misc" {
             exec_misc_stub as *const () as usize as u64
+        } else if n == "sm3dl_asm_v4_exec_vfp" {
+            exec_vfp_v4_stub as *const () as usize as u64
+        } else if n == "sm3dl_asm_v4_exec_misc" {
+            exec_misc_v4_stub as *const () as usize as u64
+        } else if n == "sm3dl_asm_v4_call_external" {
+            call_external_v4_stub as *const () as usize as u64
+        } else if n == "sm3dl_asm_v4_run_block_hook" {
+            run_block_hook_v4_stub as *const () as usize as u64
         } else if let Some(f) = match n {
             "sm3dl_asm_read8" => Some(read8_stub as *const ()),
             "sm3dl_asm_read16" => Some(read16_stub as *const ()),
@@ -485,12 +627,14 @@ fn looped(entry: u32, raw: u32) -> IrFunction {
 
 /// Translated functions, loaded, with the guest structures the fast ABI points at.
 struct Machine {
+    abi_version: u32,
     exports: HashMap<String, u64>,
     /// `(start, end, entry)` of every block: the function that resumes a guest pc.
     owners: Vec<(u32, u32, u32)>,
     /// `(guest pc, owner entry, host entry)` for indirect calls through the dispatcher.
     dispatch_entries: Vec<(u32, u32, u64)>,
     guest: Vec<u64>,
+    /// In ABI-v3: `Sm3dlAotArchitecturalState`. In ABI-v4: unified 256-byte `Sm3dlAotRunState`.
     state: Vec<u64>,
     ctx: Vec<u64>,
     stats: Vec<u64>,
@@ -503,30 +647,43 @@ struct Machine {
 
 impl Machine {
     fn new(funcs: &[IrFunction], za_outline: bool) -> Option<Self> {
-        Self::new_with_code(funcs, za_outline, None)
+        Self::new_with_code_and_abi(funcs, za_outline, None, 3, &HashSet::new(), false)
     }
 
     /// As `new`, with the program bytes at `code.0` for folding PC-relative literals.
     fn new_with_code(funcs: &[IrFunction], za_outline: bool, code: Option<(u32, &[u8])>) -> Option<Self> {
+        Self::new_with_code_and_abi(funcs, za_outline, code, 3, &HashSet::new(), false)
+    }
+
+    fn new_with_code_and_abi(
+        funcs: &[IrFunction],
+        za_outline: bool,
+        code: Option<(u32, &[u8])>,
+        abi_version: u32,
+        external_entries: &HashSet<u32>,
+        block_entry_hooks: bool,
+    ) -> Option<Self> {
         let literals = code.map(|(base, bytes)| crate::ir::LiteralImage::new(base, bytes));
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
         let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
-        let ext_set = HashSet::new();
         let ext_access = HashMap::new();
         // The harness calls the program's entry from outside, as the runtime calls an entry
         // point: what it returns is live, whatever the program's own indirect call sites need.
-        let called_from_outside: HashSet<u32> =
+        let mut called_from_outside: HashSet<u32> =
             if code.is_some() { [PROGRAM_BASE].into_iter().collect() } else { HashSet::new() };
-        let cf = compute_interprocedural_flags_with_ext(funcs, &called_from_outside, &ext_access, false);
+        called_from_outside.extend(external_entries.iter().copied());
+        let cf = compute_interprocedural_flags_with_ext(funcs, &called_from_outside, &ext_access, block_entry_hooks);
         let pinfo = compute_asm_program_info_with_ext(funcs, &called_from_outside, &ext_access, fn_entries.clone());
         let mut cfg = EmitConfig::default();
-        cfg.omit_cpp_wrapper = true;
+        cfg.abi_version = abi_version;
+        cfg.block_entry_hooks = block_entry_hooks;
+        cfg.omit_cpp_wrapper = !block_entry_hooks;
         cfg.enable_za_outline = za_outline;
         let ctx = ShardContext {
             cfg,
             function_symbols: &fn_syms,
             function_entries: &fn_entries,
-            external_entries: &ext_set,
+            external_entries,
             external_access: &ext_access,
             literal_image: literals.as_ref(),
             callee_flags: Some(&cf),
@@ -539,9 +696,10 @@ impl Machine {
             funcs,
             &pinfo.indirect_reject_entries,
         );
-        let (mut unit, _) = compile_shard_to_unit(0, funcs, &indices, 0, &ctx, true, Some(&dispatch)).unwrap();
+        let emit_fast = !block_entry_hooks;
+        let (mut unit, _) = compile_shard_to_unit(0, funcs, &indices, 0, &ctx, emit_fast, Some(&dispatch)).unwrap();
         for s in &mut unit.symbols {
-            if s.name.starts_with("sm3dl_afast_") && s.sec_idx.is_some() {
+            if (s.name.starts_with("sm3dl_afast_") || s.name.contains("ExecuteFunction_")) && s.sec_idx.is_some() {
                 s.binding = STB_GLOBAL;
                 s.visibility = STV_DEFAULT;
             }
@@ -574,7 +732,9 @@ impl Machine {
                     .map(|&e| (pc, dispatch.effective_owner(pc, owner), e))
             })
             .collect();
+        let flat_init = if abi_version >= 4 { 1u64 } else { 0u64 };
         let mut m = Machine {
+            abi_version,
             dispatch_entries,
             exports,
             owners,
@@ -582,7 +742,7 @@ impl Machine {
             state: vec![0; 32],
             ctx: vec![0; 32],
             memory: vec![0; 11 + 4096 + 8],
-            flat: vec![0; 1 << 20],
+            flat: vec![flat_init; 1 << 20],
             stats: vec![0; 64],
             last_flow: 0,
             _data: data,
@@ -592,11 +752,42 @@ impl Machine {
         // The block-limit exit counts itself in the stats block.
         m.ctx[(OFF_CTX_STATS / 8) as usize] = m.stats.as_ptr() as u64;
         m.memory[(OFF_MEM_FLAT_READ / 8) as usize] = m.flat.as_ptr() as u64;
+        if abi_version >= 4 {
+            m.state[(OFF_V4_RUNSTATE_CTX / 8) as usize] = m.ctx.as_ptr() as u64;
+            m.state[(OFF_V4_RUNSTATE_WRITE_TABLE / 8) as usize] = memory_ptr + OFF_MEM_FAST_GROUPS as u64;
+        }
         Some(m)
     }
 
     fn guest_words(&mut self) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.guest.as_mut_ptr() as *mut u32, self.guest.len() * 2) }
+        let buf = if self.abi_version >= 4 { &mut self.state } else { &mut self.guest };
+        unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u32, buf.len() * 2) }
+    }
+
+    /// Re-tags a range of pages `[first_page .. first_page + count)` in `self.flat` according to
+    /// ABI-v4 Rank 3 rules (`1` = unmapped/slow, `biased` = interior contiguous with `p+1`,
+    /// `biased | 1` = valid boundary page). No-op in ABI-v3.
+    fn retag_v4_flat_range(&mut self, first_page: usize, count: usize) {
+        if self.abi_version < 4 || count == 0 {
+            return;
+        }
+        let lo = first_page.saturating_sub(1);
+        let hi = (first_page + count).min(1 << 20);
+        for p in lo..hi {
+            let cur = self.flat[p];
+            if cur <= 1 {
+                self.flat[p] = 1;
+                continue;
+            }
+            let cur_bias = cur & !1u64;
+            let next_contiguous = if p + 1 < (1 << 20) {
+                let nxt = self.flat[p + 1];
+                nxt > 1 && (nxt & !1u64) == cur_bias
+            } else {
+                false
+            };
+            self.flat[p] = if next_contiguous { cur_bias } else { cur_bias | 1 };
+        }
     }
 
     /// Calls `entry` with guest FPSCR `fpscr` (its DN/FZ/RMode also in FPCR) and
@@ -626,19 +817,25 @@ impl Machine {
                 break;
             };
             unsafe { std::slice::from_raw_parts_mut(self.ctx.as_mut_ptr() as *mut u32, 64)[blocks_rem] = budget };
-            let args = CallArgs {
+            let mut args = CallArgs {
                 target,
                 x19: self.flat.as_ptr() as u64,
-                x20: self.ctx.as_ptr() as u64,
+                x20: if self.abi_version >= 4 { V4_POISON_X20 } else { self.ctx.as_ptr() as u64 },
                 x21: self.state.as_ptr() as u64,
                 x22: self.memory.as_ptr() as u64 + OFF_MEM_FAST_GROUPS as u64,
-                x23: self.guest.as_ptr() as u64,
+                x23: if self.abi_version >= 4 { V4_POISON_X23 } else { self.guest.as_ptr() as u64 },
                 w4: budget as u64,
                 fpcr: (fpscr & 0x03C0_0000) as u64,
                 x0: resume,
                 w3: pc as u64,
+                out_x20: 0,
+                out_x23: 0,
             };
-            flow = unsafe { sm3dl_vfp_exec_call(&args) };
+            flow = unsafe { sm3dl_vfp_exec_call(&mut args) };
+            if self.abi_version >= 4 {
+                assert_eq!(args.out_x20, V4_POISON_X20, "ABI-v4 callee clobbered caller x20 at {func:#x}");
+                assert_eq!(args.out_x23, V4_POISON_X23, "ABI-v4 callee clobbered caller x23 at {func:#x}");
+            }
             pc = (flow >> 32) as u32;
             let kind = flow & 0xFF;
             if kind == 0 && pc == 0 {
@@ -698,12 +895,14 @@ impl Machine {
         assert!(guest & 0xFFF == 0 && host.len() % 4096 == 0 && (guest as usize & 0xFFFFF) + host.len() <= 1 << 20);
         pages.clear();
         pages.resize(256, [0; 4]);
-        for i in 0..host.len() / 4096 {
+        let n_pages = host.len() / 4096;
+        for i in 0..n_pages {
             let page = (guest >> 12) as usize + i;
             let h = host.as_mut_ptr() as u64 + 4096 * i as u64;
             self.flat[page] = h.wrapping_sub((page as u64) << 12);
             pages[page & 0xFF] = [h, h, 0, h];
         }
+        self.retag_v4_flat_range((guest >> 12) as usize, n_pages);
         self.memory[(OFF_MEM_FAST_GROUPS / 8) as usize + (guest >> 20) as usize] = pages.as_ptr() as u64;
         REGION_GUEST.store(guest as u64, Ordering::Relaxed);
         REGION_HOST.store(host.as_ptr() as u64, Ordering::Relaxed);
@@ -714,13 +913,16 @@ impl Machine {
     /// (write) or trapped (read and write) pages: bit i of `slow_write` / `slow_read` is the
     /// region's page i, and the translated code then calls the runtime's helpers for them.
     fn set_slow_pages(&mut self, guest: u32, host: &mut [u8], pages: &mut [[u64; 4]], slow_read: u32, slow_write: u32) {
-        for i in 0..host.len() / 4096 {
+        let n_pages = host.len() / 4096;
+        let sentinel = if self.abi_version >= 4 { 1u64 } else { 0u64 };
+        for i in 0..n_pages {
             let page = (guest >> 12) as usize + i;
             let h = host.as_mut_ptr() as u64 + 4096 * i as u64;
             let (read, write) = (slow_read & (1 << i) == 0, slow_write & (1 << i) == 0);
-            self.flat[page] = if read { h.wrapping_sub((page as u64) << 12) } else { 0 };
+            self.flat[page] = if read { h.wrapping_sub((page as u64) << 12) } else { sentinel };
             pages[page & 0xFF] = [if read { h } else { 0 }, if write { h } else { 0 }, 0, h];
         }
+        self.retag_v4_flat_range((guest >> 12) as usize, n_pages);
     }
 
     /// Maps guest `[guest, guest + host.len())` for fast reads only (the program's code,
@@ -729,12 +931,14 @@ impl Machine {
         assert!(guest & 0xFFF == 0 && host.len() % 4096 == 0 && (guest as usize & 0xFFFFF) + host.len() <= 1 << 20);
         pages.clear();
         pages.resize(256, [0; 4]);
-        for i in 0..host.len() / 4096 {
+        let n_pages = host.len() / 4096;
+        for i in 0..n_pages {
             let page = (guest >> 12) as usize + i;
             let h = host.as_mut_ptr() as u64 + 4096 * i as u64;
             self.flat[page] = h.wrapping_sub((page as u64) << 12);
             pages[page & 0xFF] = [h, 0, 0, h];
         }
+        self.retag_v4_flat_range((guest >> 12) as usize, n_pages);
         self.memory[(OFF_MEM_FAST_GROUPS / 8) as usize + (guest >> 20) as usize] = pages.as_ptr() as u64;
     }
 
@@ -745,15 +949,17 @@ impl Machine {
     fn set_start(&mut self, r: &[u32; 16], flags: [bool; 4], s: &[u32; 32]) {
         let s32 = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64) };
         s32[..16].copy_from_slice(r);
+        let flag_off = if self.abi_version >= 4 { OFF_V4_STATE_FLAG_N as usize } else { 60usize };
         let fb = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u8, 256) };
         for (j, &f) in flags.iter().enumerate() {
-            fb[60 + j] = f as u8;
+            fb[flag_off + j] = f as u8;
         }
         for (i, &v) in s.iter().enumerate() {
             self.set_s(i, v);
         }
         // No LDREX monitor from an earlier run: address, token, size and valid.
-        let excl = unsafe { std::slice::from_raw_parts_mut(self.guest.as_mut_ptr() as *mut u8, 256) };
+        let excl_buf = if self.abi_version >= 4 { &mut self.state } else { &mut self.guest };
+        let excl = unsafe { std::slice::from_raw_parts_mut(excl_buf.as_mut_ptr() as *mut u8, 256) };
         excl[OFF_GUEST_EXCL_ADDR as usize..OFF_GUEST_EXCL_ADDR as usize + 14].fill(0);
     }
     /// s0-s15 after a run that differ from `want`, as text. FPSCR.NZCV is not
@@ -6528,4 +6734,692 @@ fn translated_phase1_chunked_hot_cold_multi_fn_and_omit_fp_lr_cold() {
     let got3 = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
     // 10 + 1 + 2 + 3 + 4 + 5 + 6 = 31
     assert_eq!(got3[0], 31, "f_res chunked cold resume switch result mismatch");
+}
+
+#[test]
+fn translated_abi_v4_random_programs_match_an_arm_interpreter() {
+    let _exclusive = exclusive();
+    V4_STUB_MODE_LIVE.store(0, Ordering::Relaxed);
+    use starboard_ctr_discover::discover::discover_program;
+    let mut rng = Rng(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xA4B4_C4D4_1234_5678));
+    let (mut checked, mut programs, mut bad) = (0usize, 0usize, Vec::<String>::new());
+    let mut checked_f64 = 0usize;
+    let mut checked_slow = 0usize;
+    let accesses_before = REGION_ACCESSES.load(Ordering::Relaxed);
+    let (mut skipped_model, mut skipped_runtime) = (0usize, 0usize);
+    let empty_ext = HashSet::new();
+    for _ in 0..std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(160) {
+        let code = random_program(&mut rng);
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&((bytes.len() as u32).div_ceil(4096)).to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let Ok((program, _)) = discover_program(&bytes, &exheader, "title") else {
+            continue;
+        };
+        let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &empty_ext);
+        if !funcs.iter().any(|f| f.entry == PROGRAM_BASE) || bytes.len() > 4096 {
+            continue;
+        }
+        let Some(mut m) = Machine::new_with_code_and_abi(&funcs, true, Some((PROGRAM_BASE, &bytes)), 4, &empty_ext, false) else {
+            return;
+        };
+        programs += 1;
+        let mut host = vec![0u8; 0x8000];
+        let mut pages = Vec::new();
+        m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+        let (mut code_page, mut code_pages) = (vec![0u8; 4096], Vec::new());
+        code_page[..bytes.len()].copy_from_slice(&bytes);
+        m.map_read_only(PROGRAM_BASE, &mut code_page, &mut code_pages);
+        for run in 0..6 {
+            let x = rng.next();
+            for (j, byte) in host.iter_mut().enumerate() {
+                *byte = (x.rotate_left(j as u32 % 59) as u8) ^ (j as u8).wrapping_mul(13);
+            }
+            let mut r = [0u32; 16];
+            for (j, v) in r.iter_mut().enumerate().take(13) {
+                *v = match (rng.next() % 4, j) {
+                    (0, _) => [0, 1, 31, 32, 0x8000_0000, 0xFFFF_FFFF][rng.below(6) as usize],
+                    _ => rng.next() as u32,
+                };
+            }
+            r[9] = FUZZ_GUEST;
+            r[13] = FUZZ_GUEST + 0x7F00;
+            r[14] = RETURN_PC;
+            let mut flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            let start = r;
+            let start_flags = flags;
+            let mut vfp = start_vfp(&mut rng);
+            let start_s = vfp.s;
+            let mut want_mem = host.clone();
+            let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem, &bytes), &mut vfp);
+            if ok.is_none() {
+                skipped_model += 1;
+                continue;
+            }
+            m.set_start(&start, start_flags, &start_s);
+            let (slow_read, slow_write) = if rng.below(3) == 0 {
+                let w = 1 + rng.below(255);
+                (w & rng.below(256), w)
+            } else {
+                (0, 0)
+            };
+            m.set_slow_pages(FUZZ_GUEST, &mut host, &mut pages, slow_read, slow_write);
+            let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            let wild_before = wild_mark();
+            let budget = if run % 2 == 1 { 1 + rng.below(5) } else { 1_000_000 };
+            let fast = m.run_with_budget(PROGRAM_BASE, FZ, budget);
+            if let Some(wild) = went_wild(wild_before) {
+                if bad.len() < 6 {
+                    bad.push(format!(
+                        "v4 program {programs} run {run} code {code:08x?}: native code accessed {wild:#010x}, outside the region"
+                    ));
+                }
+                continue;
+            }
+            if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                skipped_runtime += 1;
+                continue;
+            }
+            checked += 1;
+            checked_slow += usize::from(slow_write != 0);
+            checked_f64 += usize::from(
+                code.iter().any(|&w| w & 0x0C00_0F00 == 0x0C00_0B00 && !matches!(w, 0xED2D_8B04 | 0xECBD_8B04)),
+            );
+            let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
+            let vfp_diff = m.vfp_differences(&vfp);
+            if (got[..] != r[..15] || host != want_mem || !vfp_diff.is_empty()) && bad.len() < 6 {
+                let first_diff = host.iter().zip(&want_mem).position(|(a, b)| a != b);
+                bad.push(format!(
+                    "v4 program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?} slow r{slow_read:02x} w{slow_write:02x}\n  native    {got:08x?}\n  reference {:08x?} memory differs at {first_diff:?} vfp {vfp_diff}",
+                    &r[..15]
+                ));
+            }
+        }
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+    eprintln!(
+        "exec_tests (ABI-v4): {checked} random-program runs checked over {programs} programs ({checked_f64} f64, {checked_slow} slow pages, {} runtime mem accesses; skipped: {skipped_model} model, {skipped_runtime} runtime)",
+        REGION_ACCESSES.load(Ordering::Relaxed) - accesses_before
+    );
+    assert!(bad.is_empty(), "ABI-v4 translated random programs differ from interpreter:\n{}", bad.join("\n"));
+    assert!(programs > 100 && checked > programs * 3, "too few ABI-v4 random programs ran");
+}
+
+#[test]
+fn translated_abi_v4_rank3_flat_read_boundaries_and_nzcv() {
+    let _exclusive = exclusive();
+    V4_STUB_MODE_LIVE.store(0, Ordering::Relaxed);
+
+    // Function 1: Tests 1/2/4/8-byte reads + HW NZCV preservation across CMP; LDR*; B.cond!
+    // Inputs: r0 = ptr, r1 = cmp_lhs, r2 = cmp_rhs.
+    // Outputs: r3 = byte, r4 = half, r5 = word, r6/r7 = dword, r8 = (cmp_lhs < cmp_rhs ? 1 : 0)
+    // checked AFTER every load without re-comparing!
+    let f1_pc = 0x0019_0000u32;
+    let f1 = IrFunction {
+        name: "fn_v4_r3_loads_nzcv".into(),
+        symbol: "ExecuteFunction_00190000".into(),
+        entry: f1_pc,
+        blocks: vec![
+            IrBlock {
+                pc: f1_pc,
+                end_pc: f1_pc + 0x1C,
+                insns: vec![
+                    IrInsn { pc: f1_pc + 0x00, raw: 0xE151_0002 }, // cmp r1, r2
+                    IrInsn { pc: f1_pc + 0x04, raw: 0xE5D0_3000 }, // ldrb r3, [r0, #0]
+                    IrInsn { pc: f1_pc + 0x08, raw: 0xE1D0_40B0 }, // ldrh r4, [r0, #0]
+                    IrInsn { pc: f1_pc + 0x0C, raw: 0xE590_5000 }, // ldr r5, [r0, #0]
+                    IrInsn { pc: f1_pc + 0x10, raw: 0xE1C0_60D0 }, // ldrd r6, r7, [r0, #0]
+                    IrInsn { pc: f1_pc + 0x14, raw: 0xE3A0_8000 }, // mov r8, #0
+                    IrInsn { pc: f1_pc + 0x18, raw: 0xBA00_0000 }, // blt +0 (f1_pc + 0x20)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: f1_pc + 0x18, target: Some(f1_pc + 0x20), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: f1_pc + 0x18, target: Some(f1_pc + 0x1C), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: f1_pc + 0x1C,
+                end_pc: f1_pc + 0x20,
+                insns: vec![IrInsn { pc: f1_pc + 0x1C, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 0x1C, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: f1_pc + 0x20,
+                end_pc: f1_pc + 0x28,
+                insns: vec![
+                    IrInsn { pc: f1_pc + 0x20, raw: 0xE3A0_8001 }, // mov r8, #1
+                    IrInsn { pc: f1_pc + 0x24, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 0x24, target: None, has_cond: false }],
+            },
+        ],
+        dispatch_entries: vec![f1_pc],
+        resume_entries: vec![],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    };
+
+    // Function 2: LDMIA + VLDMIA (POP / VPOP style) on boundary page (0x0FFFF000 stack top!).
+    let f2_pc = 0x0019_0100u32;
+    let f2 = leaf(
+        f2_pc,
+        &[
+            0xE890_00F0, // ldmia r0, {r4, r5, r6, r7} (16 bytes)
+            0xEC91_0A04, // vldmia r1, {s0-s3} (16 bytes)
+        ],
+    );
+
+    let funcs = vec![f1, f2];
+    let empty_ext = HashSet::new();
+    let Some(mut m) = Machine::new_with_code_and_abi(&funcs, true, None, 4, &empty_ext, false) else {
+        return;
+    };
+
+    // Map 2-page primary stack ending at 0x0FFF_FFFF (page 0x0FFFE = interior `biased`,
+    // page 0x0FFFF = boundary `biased | 1`, page 0x10000 = unmapped sentinel `1`).
+    let stack_base = 0x0FFE_0000u32 + 0x1E000; // 0x0FFE_E000? Wait: 0x0FFE0000 + 0x1E000 = 0x0FFE_E000? No: 0x0FFE_0000 + 0x1E000 = 0x0FFF_E000!
+    assert_eq!(stack_base, 0x0FFF_E000);
+    let mut stack_mem = vec![0u8; 0x2000];
+    for (i, b) in stack_mem.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37)) ^ (i >> 4) ^ 0x5A) as u8;
+    }
+    let mut stack_pages = Vec::new();
+    m.map_region(stack_base, &mut stack_mem, &mut stack_pages);
+
+    // Verify exact Rank 3 flat table tagging!
+    assert_eq!(m.flat[0x0FFFE] & 1, 0, "interior page 0x0FFFE000 must have bit 0 == 0");
+    assert!(m.flat[0x0FFFE] > 1);
+    assert_eq!(m.flat[0x0FFFF] & 1, 1, "boundary page 0x0FFFF000 must have bit 0 == 1");
+    assert!(m.flat[0x0FFFF] > 1, "boundary page 0x0FFFF000 must not be sentinel 1");
+    assert_eq!(m.flat[0x10000], 1, "unmapped page 0x10000000 must be sentinel 1");
+
+    // Map 1-page TLS at 0x1E80_0000 (isolated 1-page region -> bit 0 == 1!).
+    let tls_base = 0x1E80_0000u32;
+    let mut tls_mem = vec![0u8; 0x1000];
+    for (i, b) in tls_mem.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(19)) ^ 0xA3) as u8;
+    }
+    let mut tls_pages = Vec::new();
+    m.map_read_only(tls_base, &mut tls_mem, &mut tls_pages);
+    assert_eq!(m.flat[(tls_base >> 12) as usize] & 1, 1, "1-page TLS must be tagged boundary (bit 0 == 1)");
+
+    let read_le = |buf: &[u8], off: usize, n: usize| -> u64 {
+        let mut v = 0u64;
+        for i in 0..n {
+            v |= (buf[off + i] as u64) << (8 * i);
+        }
+        v
+    };
+
+    // Test interior aligned, boundary valid page (0x0FFFF000, 0x0FFFFF80, 0x0FFFFF83 unaligned,
+    // 0x0FFFFFF8), and 1-page TLS (0x1E800000, 0x1E800FF8): ALL must hit zero-frame leaf fast
+    // paths with ZERO C++ runtime calls (`REGION_ACCESSES` unchanged) AND exact HW NZCV preservation!
+    let zero_cpp_cases: &[(u32, &[u8], usize, u32, u32, u32)] = &[
+        (0x0FFF_E010, &stack_mem, 0x0010, 5, 10, 1),          // interior aligned, 5 < 10 -> 1
+        (0x0FFF_F000, &stack_mem, 0x1000, 3, 9, 1),           // boundary page start (bit-0 tagged!)
+        (0x0FFF_FF80, &stack_mem, 0x1F80, 9, 3, 0),           // boundary page near top
+        (0x0FFF_FF83, &stack_mem, 0x1F83, 1, 2, 1),           // boundary page unaligned
+        (0x0FFF_FFF8, &stack_mem, 0x1FF8, 2, 2, 0),           // boundary page last 8 bytes (off = 0xFF8!)
+        (0x1E80_0000, &tls_mem, 0x0000, 0x8000_0000, 0, 1),   // 1-page TLS start
+        (0x1E80_0FF8, &tls_mem, 0x0FF8, 0, 0x8000_0000, 0),   // 1-page TLS last 8 bytes
+    ];
+    let acc_before = REGION_ACCESSES.load(Ordering::Relaxed);
+    for &(addr, buf, off, lhs, rhs, want_lt) in zero_cpp_cases {
+        let mut r = [0u32; 16];
+        r[0] = addr;
+        r[1] = lhs;
+        r[2] = rhs;
+        r[14] = 0x00C0_FFEE;
+        m.set_start(&r, [false; 4], &[0u32; 32]);
+        assert!(m.run(f1_pc, FZ), "v4 Rank 3 load at {addr:#x} left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[3], read_le(buf, off, 1) as u32, "ldrb mismatch at {addr:#x}");
+        assert_eq!(got[4], read_le(buf, off, 2) as u32, "ldrh mismatch at {addr:#x}");
+        assert_eq!(got[5], read_le(buf, off, 4) as u32, "ldr mismatch at {addr:#x}");
+        let want64 = read_le(buf, off, 8);
+        assert_eq!(got[6], want64 as u32, "ldrd lo mismatch at {addr:#x}");
+        assert_eq!(got[7], (want64 >> 32) as u32, "ldrd hi mismatch at {addr:#x}");
+        assert_eq!(got[8], want_lt, "HW NZCV not preserved across loads at {addr:#x}");
+    }
+    assert_eq!(
+        REGION_ACCESSES.load(Ordering::Relaxed),
+        acc_before,
+        "All interior AND single-page boundary reads (including 0x0FFFF000 & TLS) must hit zero-frame leaf fast path with 0 C++ calls!"
+    );
+
+    // Test LDMIA + VLDMIA on boundary page 0x0FFFF000 (zero C++ calls via p0_only fast path!)
+    // AND straddling interior->boundary at 0x0FFFEFF8 (zero C++ calls via two-page leaf!).
+    for &(gpr_addr, gpr_off, vfp_addr, vfp_off) in &[
+        (0x0FFF_FFF0u32, 0x1FF0usize, 0x0FFF_FFE0u32, 0x1FE0usize),
+        (0x0FFF_EFF8u32, 0x0FF8usize, 0x0FFF_EFFCu32, 0x0FFCusize),
+    ] {
+        let mut r = [0u32; 16];
+        r[0] = gpr_addr;
+        r[1] = vfp_addr;
+        r[14] = 0x00C0_FFEE;
+        m.set_start(&r, [false; 4], &[0u32; 32]);
+        assert!(m.run(f2_pc, FZ));
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        for k in 0..4 {
+            assert_eq!(got[4 + k], read_le(&stack_mem, gpr_off + k * 4, 4) as u32, "ldmia r{} at {gpr_addr:#x}", 4 + k);
+            assert_eq!(m.s(k), read_le(&stack_mem, vfp_off + k * 4, 4) as u32, "vldmia s{k} at {vfp_addr:#x}");
+        }
+    }
+    assert_eq!(
+        REGION_ACCESSES.load(Ordering::Relaxed),
+        acc_before,
+        "Boundary LDMIA/VLDMIA (0x0FFFF000) & interior straddle must stay in zero-frame leaf helpers"
+    );
+
+    // Test interior->interior cross-page straddle (0x0FFFEFFC, 0x0FFFEFFF) where rcache-reused
+    // loads cross from page 0x0FFFE into 0x0FFFF: exact values + HW NZCV preservation!
+    for &(addr, off, lhs, rhs, want_lt) in &[
+        (0x0FFF_EFFCu32, 0x0FFCusize, 10u32, 5u32, 0u32),
+        (0x0FFF_EFFFu32, 0x0FFFusize, 0xFFFF_FFFEu32, 1u32, 1u32),
+    ] {
+        let mut r = [0u32; 16];
+        r[0] = addr;
+        r[1] = lhs;
+        r[2] = rhs;
+        r[14] = 0x00C0_FFEE;
+        m.set_start(&r, [false; 4], &[0u32; 32]);
+        assert!(m.run(f1_pc, FZ), "v4 Rank 3 cross-page load at {addr:#x} left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[3], read_le(&stack_mem, off, 1) as u32);
+        assert_eq!(got[4], read_le(&stack_mem, off, 2) as u32);
+        assert_eq!(got[5], read_le(&stack_mem, off, 4) as u32);
+        let want64 = read_le(&stack_mem, off, 8);
+        assert_eq!(got[6], want64 as u32);
+        assert_eq!(got[7], (want64 >> 32) as u32);
+        assert_eq!(got[8], want_lt, "HW NZCV not preserved across cross-page loads at {addr:#x}");
+    }
+
+    // Test sentinel `1` unmapped address (0x1000_0000) MUST route cleanly to C++ slow path!
+    let wild_before = REGION_WILD.load(Ordering::Relaxed);
+    let mut r_unmap = [0u32; 16];
+    r_unmap[0] = 0x1000_0000;
+    r_unmap[1] = 1;
+    r_unmap[2] = 2;
+    r_unmap[14] = 0x00C0_FFEE;
+    m.set_start(&r_unmap, [false; 4], &[0u32; 32]);
+    let _ = m.run(f1_pc, FZ);
+    assert!(
+        REGION_WILD.load(Ordering::Relaxed) > wild_before,
+        "Unmapped sentinel `1` at 0x1000_0000 must take slow path"
+    );
+    assert_eq!(REGION_WILD_ADDRESS.load(Ordering::Relaxed) as u32, 0x1000_0000);
+    REGION_LEN.store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn translated_abi_v4_rank4_runstate_vfp_aliasing_calls_hooks_and_run_loop() {
+    let _exclusive = exclusive();
+    V4_STUB_MODE_LIVE.store(1, Ordering::Relaxed);
+    V4_EXT_CALLS.store(0, Ordering::Relaxed);
+    V4_HOOK_CALLS.store(0, Ordering::Relaxed);
+
+    let ext_pc = 0x0026_0000u32;
+    let main_pc = 0x001A_0000u32;
+    let child_pc = 0x001A_0200u32;
+    let alias_pc = 0x001A_0400u32;
+    let bl_off = |from: u32, to: u32| -> u32 {
+        let disp = ((to as i64 - (from as i64 + 8)) >> 2) as u32;
+        0xEB00_0000 | (disp & 0x00FF_FFFF)
+    };
+
+    // Function 1 (main): Deep non-leaf promoting x20 & x23 across BL child, BL external,
+    // QADD (PreservedCpsr at +232), MRC TPIDRURW (+72), LDREX/STREX, VFP slow (exec_vfp),
+    // and misc (exec_misc). Each BL terminates its IrBlock properly and lr is pushed/popped.
+    let f_main = IrFunction {
+        name: "fn_v4_r4_main".into(),
+        symbol: "ExecuteFunction_001A0000".into(),
+        entry: main_pc,
+        blocks: vec![
+            IrBlock {
+                pc: main_pc,
+                end_pc: main_pc + 0x28,
+                insns: vec![
+                    IrInsn { pc: main_pc + 0x00, raw: 0xE92D_4000 }, // push {lr}
+                    IrInsn { pc: main_pc + 0x04, raw: 0xE593_4000 }, // ldr r4, [r3, #0]
+                    IrInsn { pc: main_pc + 0x08, raw: 0xE593_5004 }, // ldr r5, [r3, #4]
+                    IrInsn { pc: main_pc + 0x0C, raw: 0xE593_6008 }, // ldr r6, [r3, #8]
+                    IrInsn { pc: main_pc + 0x10, raw: 0xE593_700C }, // ldr r7, [r3, #12]
+                    IrInsn { pc: main_pc + 0x14, raw: 0xE593_8010 }, // ldr r8, [r3, #16]
+                    IrInsn { pc: main_pc + 0x18, raw: 0xE593_9014 }, // ldr r9, [r3, #20]
+                    IrInsn { pc: main_pc + 0x1C, raw: 0xE593_A018 }, // ldr r10, [r3, #24]
+                    IrInsn { pc: main_pc + 0x20, raw: 0xE593_B01C }, // ldr r11, [r3, #28]
+                    IrInsn { pc: main_pc + 0x24, raw: bl_off(main_pc + 0x24, child_pc) },
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::DirectCall, site: main_pc + 0x24, target: Some(child_pc), has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: main_pc + 0x24, target: Some(main_pc + 0x28), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: main_pc + 0x28,
+                end_pc: main_pc + 0x2C,
+                insns: vec![
+                    IrInsn { pc: main_pc + 0x28, raw: bl_off(main_pc + 0x28, ext_pc) }, // sm3dl_asm_v4_call_external (+7 to r0)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::DirectCall, site: main_pc + 0x28, target: Some(ext_pc), has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: main_pc + 0x28, target: Some(main_pc + 0x2C), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: main_pc + 0x2C,
+                end_pc: main_pc + 0x64,
+                insns: vec![
+                    // Saturating QADD r12, r4, r4 (sets Q bit in PreservedCpsr at [x21, #232] when r4=0x60000000)
+                    IrInsn { pc: main_pc + 0x2C, raw: 0xE104_C054 }, // qadd r12, r4, r4
+                    // MRC p15, 0, r2, c13, c0, 3 (TPIDRURO at [x21, #72])
+                    IrInsn { pc: main_pc + 0x30, raw: 0xEE1D_2F70 },
+                    // LDREX r1, [r3] ; STREX r1, r0, [r3] (tests [x21, #204..217] exclusive monitor)
+                    IrInsn { pc: main_pc + 0x34, raw: 0xE193_1F9F }, // ldrex r1, [r3]
+                    IrInsn { pc: main_pc + 0x38, raw: 0xE183_1F90 }, // strex r1, r0, [r3]
+                    // Misc helper call (MRS r1, CPSR -> sm3dl_asm_v4_exec_misc sets r1=0x12345678)
+                    IrInsn { pc: main_pc + 0x3C, raw: 0xE10F_1000 },
+                    // Combine promoted r5..r11 + tpidr(r2) into r0
+                    IrInsn { pc: main_pc + 0x40, raw: 0xE080_0005 }, // add r0, r0, r5
+                    IrInsn { pc: main_pc + 0x44, raw: 0xE080_0006 }, // add r0, r0, r6
+                    IrInsn { pc: main_pc + 0x48, raw: 0xE080_0007 }, // add r0, r0, r7
+                    IrInsn { pc: main_pc + 0x4C, raw: 0xE080_0008 }, // add r0, r0, r8
+                    IrInsn { pc: main_pc + 0x50, raw: 0xE080_0009 }, // add r0, r0, r9
+                    IrInsn { pc: main_pc + 0x54, raw: 0xE080_000A }, // add r0, r0, r10
+                    IrInsn { pc: main_pc + 0x58, raw: 0xE080_000B }, // add r0, r0, r11
+                    IrInsn { pc: main_pc + 0x5C, raw: 0xE080_0002 }, // add r0, r0, r2 (tpidrurw)
+                    IrInsn { pc: main_pc + 0x60, raw: 0xE8BD_8000 }, // pop {pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: main_pc + 0x60, target: None, has_cond: false }],
+            },
+        ],
+        dispatch_entries: vec![main_pc],
+        resume_entries: vec![main_pc + 0x28, main_pc + 0x2C],
+        direct_calls: vec![(main_pc + 0x24, child_pc), (main_pc + 0x28, ext_pc)],
+        can_be_indirect_target: true,
+    };
+
+    // Function 2 (child): Also uses r4..r11 (promotes x20/x23!) and pushes/pops + triggers VFP slow path!
+    let f_child = leaf(
+        child_pc,
+        &[
+            0xE92D_0FF0, // push {r4-r11}
+            0xE3A0_4001, // mov r4, #1
+            0xE3A0_5002, // mov r5, #2
+            0xE3A0_6003, // mov r6, #3
+            0xE3A0_7004, // mov r7, #4
+            0xE3A0_8005, // mov r8, #5
+            0xE3A0_9006, // mov r9, #6
+            0xE3A0_A007, // mov r10, #7
+            0xE3A0_B008, // mov r11, #8
+            0xE080_0004, // add r0, r0, r4
+            0xE080_000B, // add r0, r0, r11
+            // Non-native VFP op -> routes to sm3dl_asm_v4_exec_vfp (adds +100 to r0 in live stub)
+            0xEEB2_0A40, // vcvtb.f32.f16 s0, s0 (routes to sm3dl_asm_v4_exec_vfp!)
+            0xE8BD_0FF0, // pop {r4-r11}
+        ],
+    );
+
+    // Function 3 (alias): `recent_vfp` aliasing torture test via [x21, #76..203]!
+    // Loads s0, s1 from memory (`recent_vfp`), then overwrites s0 via `VMOV s0, r0` (STR W [x21,#76]),
+    // adds s2 = s0 + s1, then overwrites d0=(s0,s1) via `VMOV d0, r1, r2` (STP W [x21,#76]),
+    // adds s3 = s0 + s1, then copies d0 = d2 via `VMOV.F64 d0, d2` (STUR X [x21,#76]),
+    // adds s4 = s0 + s1, and stores s2, s3, s4 to [r3, #0..12].
+    let f_alias = leaf(
+        alias_pc,
+        &[
+            0xED93_0A00, // vldr s0, [r3, #0]
+            0xED93_0A01, // vldr s1, [r3, #4]  (wait: s1 is D=1,Vd=0 -> 0xEDD3_0A01)
+            0xEE00_0A10, // vmov s0, r0        (STR W [x21, #76] -> MUST invalidate recent_vfp[0]!)
+            0xEE30_1A20, // vadd.f32 s2, s0, s1 (s0=r0, s1=[r3+4])
+            0xEC42_1B10, // vmov d0, r1, r2    (STP W [x21, #76] -> MUST invalidate recent_vfp[0..1]!)
+            0xEE70_1A20, // vadd.f32 s3, s0, s1 (s0=r1, s1=r2)
+            0xEEB0_0B42, // vmov.f64 d0, d2    (STUR X [x21, #76] -> MUST invalidate recent_vfp[0..1]!)
+            0xEE30_2A20, // vadd.f32 s4, s0, s1 (s0=s4_in? no d2 = (s4, s5)!)
+            0xED83_1A04, // vstr s2, [r3, #16]
+            0xEDC3_1A05, // vstr s3, [r3, #20]
+            0xED83_2A06, // vstr s4, [r3, #24]
+        ],
+    );
+    // Fix encoding of `vldr s1, [r3, #4]` (D=1 -> bit 22 = 1 -> 0xEDD3_0A01) and `vmov.f64 d0, d2` (d2=s4,s5).
+    let mut f_alias = f_alias;
+    f_alias.blocks[0].insns[1].raw = 0xEDD3_0A01; // vldr s1, [r3, #4]
+    f_alias.blocks[0].insns[6].raw = 0xEEB0_0B43; // vmov.f64 d0, d3 (d3 = (s6, s7))
+
+    let funcs = vec![f_main, f_child, f_alias];
+    let mut ext_set = HashSet::new();
+    ext_set.insert(ext_pc);
+    let Some(mut m) = Machine::new_with_code_and_abi(&funcs, true, None, 4, &ext_set, false) else {
+        V4_STUB_MODE_LIVE.store(0, Ordering::Relaxed);
+        return;
+    };
+
+    let base = 0x0800_0000u32;
+    let mut mem = vec![0u8; 0x4000];
+    let mut pages = Vec::new();
+    m.map_region(base, &mut mem, &mut pages);
+
+    // Populate [r3, #0..32] for f_main: r4=0x60000000 (triggers QADD saturation!), r5..r11 = 10..70
+    let vals: [u32; 8] = [0x6000_0000, 10, 20, 30, 40, 50, 60, 70];
+    for (i, &v) in vals.iter().enumerate() {
+        mem[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let run_state_addr = m.state.as_ptr() as u64;
+    let tpidr_val = 0x0000_1111u32;
+    m.guest_words()[(OFF_GUEST_TPIDR / 4) as usize] = tpidr_val;
+    m.guest_words()[(OFF_V4_STATE_PRESERVED_CPSR / 4) as usize] = 0;
+
+    // 1. Run f_main via direct fast-ABI call (checks x20/x23 preservation + all Rank 4 paths).
+    let mut r = [0u32; 16];
+    r[0] = 5;
+    r[3] = base;
+    r[13] = base + 0x3F00;
+    r[14] = 0x00C0_FFEE;
+    m.set_start(&r, [false; 4], &[0u32; 32]);
+    assert!(m.run(main_pc, FZ));
+    let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 64) };
+    // Expected r0: 5 + (1 + 8 + 100 from child) + (7 from ext) + (10+20+30+40+50+60+70=280) + tpidr(0x1111)
+    let want_r0 = 5u32 + 109 + 7 + 280 + tpidr_val;
+    assert_eq!(got[0], want_r0, "f_main v4 Rank 4 r0 mismatch");
+    assert_eq!(got[1], 0x1234_5678, "sm3dl_asm_v4_exec_misc must update r1");
+    assert_eq!(got[12], 0x7FFF_FFFF, "QADD must saturate to 0x7FFFFFFF");
+    assert_eq!(
+        got[(OFF_V4_STATE_PRESERVED_CPSR / 4) as usize] & (1 << 27),
+        1 << 27,
+        "QADD must set Q bit in v4 PreservedCpsr at [x21, #232]"
+    );
+    assert_eq!(V4_EXT_CALLS.load(Ordering::Relaxed), 1, "sm3dl_asm_v4_call_external must fire once");
+    assert_eq!(V4_EXT_LAST_TARGET.load(Ordering::Relaxed) as u32, ext_pc);
+    assert_eq!(V4_LAST_RUN_STATE.load(Ordering::Relaxed), run_state_addr, "v4 stubs must receive exact RunState*");
+    assert_eq!(V4_LAST_VFP_MODE.load(Ordering::Relaxed), 2, "sm3dl_asm_v4_exec_vfp must pass vfp_mode=2");
+    // STREX succeeded (wrote pre-add r0 = 5+109+7 = 121 into [base])!
+    assert_eq!(u32::from_le_bytes(mem[0..4].try_into().unwrap()), 121, "STREX must commit 121 to [r3]");
+
+    // 2. Run `recent_vfp` aliasing torture test (f_alias).
+    mem[0..4].copy_from_slice(&100.0f32.to_bits().to_le_bytes()); // initial s0 = 100.0
+    mem[4..8].copy_from_slice(&2.0f32.to_bits().to_le_bytes());   // initial s1 = 2.0
+    let mut ra = [0u32; 16];
+    ra[0] = 5.0f32.to_bits();  // VMOV s0, r0 -> s0 = 5.0 -> s2 = 5.0 + 2.0 = 7.0
+    ra[1] = 10.0f32.to_bits(); // VMOV d0, r1, r2 -> s0 = 10.0, s1 = 20.0 -> s3 = 30.0
+    ra[2] = 20.0f32.to_bits();
+    ra[3] = base;
+    ra[13] = base + 0x3F00;
+    ra[14] = 0x00C0_FFEE;
+    let mut sa = [0u32; 32];
+    sa[6] = 40.0f32.to_bits(); // d3 = (40.0, 50.0) -> VMOV.F64 d0, d3 -> s4 = 90.0
+    sa[7] = 50.0f32.to_bits();
+    m.set_start(&ra, [false; 4], &sa);
+    assert!(m.run(alias_pc, FZ));
+    let out_s2 = f32::from_bits(u32::from_le_bytes(mem[16..20].try_into().unwrap()));
+    let out_s3 = f32::from_bits(u32::from_le_bytes(mem[20..24].try_into().unwrap()));
+    let out_s4 = f32::from_bits(u32::from_le_bytes(mem[24..28].try_into().unwrap()));
+    assert_eq!(out_s2, 7.0, "recent_vfp stale after STR W [x21,#76] (VMOV s0, r0)!");
+    assert_eq!(out_s3, 30.0, "recent_vfp stale after STP W [x21,#76] (VMOV d0, r1, r2)!");
+    assert_eq!(out_s4, 90.0, "recent_vfp stale after STUR X [x21,#76] (VMOV.F64 d0, d3)!");
+
+    // 3. Live execution of `sm3dl_afast_run_loop` and `sm3dl_afast_call_one` in ABI-v4
+    // verifying caller `x20` and `x23` remain untouched!
+    let run_loop_fn = *m.exports.get("sm3dl_afast_run_loop").expect("missing sm3dl_afast_run_loop");
+    let call_one_fn = *m.exports.get("sm3dl_afast_call_one").expect("missing sm3dl_afast_call_one");
+    let alias_host = *m.exports.get(&format!("sm3dl_afast_{alias_pc:08x}")).unwrap();
+    #[repr(C)]
+    struct TestDispatchEntry {
+        pc: u32,
+        owner: u32,
+        execute: u64,
+    }
+    let init_ent = TestDispatchEntry { pc: alias_pc, owner: alias_pc, execute: alias_host };
+    let blocks_rem = (OFF_CTX_BLOCKS_REM / 4) as usize;
+    unsafe { std::slice::from_raw_parts_mut(m.ctx.as_mut_ptr() as *mut u32, 64)[blocks_rem] = 1000 };
+    m.set_start(&ra, [false; 4], &sa);
+    let mut c_args = CAbiCallArgs {
+        target: run_loop_fn,
+        x0: 0,
+        x1: 0,
+        x2: m.state.as_ptr() as u64,
+        x3: alias_pc as u64,
+        x4: 0x00C0_FFEE,
+        x5: &init_ent as *const TestDispatchEntry as u64,
+        fpcr: FZ as u64,
+        poison_x20: V4_POISON_X20,
+        poison_x23: V4_POISON_X23,
+        out_x0: 0,
+        out_x1: 0,
+        out_x20: 0,
+        out_x23: 0,
+    };
+    unsafe { sm3dl_v4_c_abi_call(&mut c_args) };
+    assert_eq!(c_args.out_x20, V4_POISON_X20, "v4 sm3dl_afast_run_loop clobbered caller x20");
+    assert_eq!(c_args.out_x23, V4_POISON_X23, "v4 sm3dl_afast_run_loop clobbered caller x23");
+    assert_eq!(c_args.out_x0 & 0xFF, 0, "v4 run_loop must return Returned kind");
+    assert_eq!((c_args.out_x0 >> 32) as u32, 0x00C0_FFEE, "v4 run_loop must stop at stopPc");
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(m.ctx.as_ptr() as *const u32, 64)[blocks_rem] },
+        999,
+        "v4 run_loop must write back decremented BlocksRemaining via [x21, #240]"
+    );
+
+    unsafe { std::slice::from_raw_parts_mut(m.ctx.as_mut_ptr() as *mut u32, 64)[blocks_rem] = 500 };
+    m.set_start(&ra, [false; 4], &sa);
+    let mut co_args = CAbiCallArgs {
+        target: call_one_fn,
+        x0: 0,
+        x1: 0,
+        x2: m.state.as_ptr() as u64,
+        x3: alias_pc as u64,
+        x4: &init_ent as *const TestDispatchEntry as u64,
+        x5: 0,
+        fpcr: FZ as u64,
+        poison_x20: V4_POISON_X20,
+        poison_x23: V4_POISON_X23,
+        out_x0: 0,
+        out_x1: 0,
+        out_x20: 0,
+        out_x23: 0,
+    };
+    unsafe { sm3dl_v4_c_abi_call(&mut co_args) };
+    assert_eq!(co_args.out_x20, V4_POISON_X20, "v4 sm3dl_afast_call_one clobbered caller x20");
+    assert_eq!(co_args.out_x23, V4_POISON_X23, "v4 sm3dl_afast_call_one clobbered caller x23");
+    assert_eq!(co_args.out_x0 & 0xFF, 0);
+    assert_eq!((co_args.out_x0 >> 32) as u32, 0x00C0_FFEE);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(m.ctx.as_ptr() as *const u32, 64)[blocks_rem] },
+        499,
+        "v4 call_one must write back BlocksRemaining"
+    );
+
+    // 4. Block entry hooks in ABI-v4 (`sm3dl_asm_v4_run_block_hook(x0=RunState*, w1=pc)`).
+    // Test BOTH frameless-leaf hook (`f_hook_leaf`) AND non-leaf/multi-block hook (`f_hook_loop`)!
+    let hook_pc = 0x001B_0000u32;
+    let f_hook_leaf = leaf(hook_pc, &[0xE280_002A]); // add r0, r0, #42
+    let hook_loop_pc = 0x001B_0100u32;
+    let f_hook_loop = looped(hook_loop_pc, 0xE281_1001); // add r1, r1, #1; subs r0, r0, #1; bne
+    let Some(mut mh) = Machine::new_with_code_and_abi(&[f_hook_leaf, f_hook_loop], true, None, 4, &HashSet::new(), true) else {
+        V4_STUB_MODE_LIVE.store(0, Ordering::Relaxed);
+        return;
+    };
+    let hook_target = *mh
+        .exports
+        .iter()
+        .find(|(k, _)| k.contains("ExecuteFunction_001B0000"))
+        .expect("missing frameless hook function export")
+        .1;
+    let hook_loop_target = *mh
+        .exports
+        .iter()
+        .find(|(k, _)| k.contains("ExecuteFunction_001B0100"))
+        .expect("missing multi-block hook function export")
+        .1;
+    let mut gate = vec![0u64; 64];
+    for &gpc in &[hook_pc, hook_loop_pc] {
+        let (word_off, bit_pos) = crate::abi::bit_index_for_pc(gpc);
+        gate[(word_off / 8) as usize] |= 1u64 << bit_pos;
+    }
+    mh.ctx[(OFF_CTX_BLOCK_GATE / 8) as usize] = gate.as_ptr() as u64;
+    unsafe { std::slice::from_raw_parts_mut(mh.ctx.as_mut_ptr() as *mut u32, 64)[blocks_rem] = 100 };
+    let mut rh = [0u32; 16];
+    rh[0] = 100;
+    rh[14] = 0x00C0_FFEE;
+    mh.set_start(&rh, [false; 4], &[0u32; 32]);
+    V4_HOOK_CALLS.store(0, Ordering::Relaxed);
+    let mut hk_args = CAbiCallArgs {
+        target: hook_target,
+        x0: 0,
+        x1: mh.ctx.as_ptr() as u64,
+        x2: mh.state.as_ptr() as u64,
+        x3: hook_pc as u64,
+        x4: 0,
+        x5: 0,
+        fpcr: FZ as u64,
+        poison_x20: V4_POISON_X20,
+        poison_x23: V4_POISON_X23,
+        out_x0: 0,
+        out_x1: 0,
+        out_x20: 0,
+        out_x23: 0,
+    };
+    unsafe { sm3dl_v4_c_abi_call(&mut hk_args) };
+    assert_eq!(hk_args.out_x20, V4_POISON_X20, "v4 frameless block-hook fn clobbered caller x20");
+    assert_eq!(hk_args.out_x23, V4_POISON_X23, "v4 frameless block-hook fn clobbered caller x23");
+    assert_eq!(V4_HOOK_CALLS.load(Ordering::Relaxed), 1, "sm3dl_asm_v4_run_block_hook must fire once for leaf");
+    assert_eq!(V4_HOOK_LAST_PC.load(Ordering::Relaxed) as u32, hook_pc);
+    assert_eq!(V4_LAST_RUN_STATE.load(Ordering::Relaxed), mh.state.as_ptr() as u64);
+    let goth = unsafe { std::slice::from_raw_parts(mh.state.as_ptr() as *const u32, 16) };
+    assert_eq!(goth[0], 142, "v4 frameless block hook must preserve guest regs");
+
+    // Multi-block loop hook (3 iterations -> fires 3 times on hook_loop_pc!).
+    rh[0] = 3;
+    rh[1] = 10;
+    mh.set_start(&rh, [false; 4], &[0u32; 32]);
+    V4_HOOK_CALLS.store(0, Ordering::Relaxed);
+    let mut hk2_args = CAbiCallArgs {
+        target: hook_loop_target,
+        x0: 0,
+        x1: mh.ctx.as_ptr() as u64,
+        x2: mh.state.as_ptr() as u64,
+        x3: hook_loop_pc as u64,
+        x4: 0,
+        x5: 0,
+        fpcr: FZ as u64,
+        poison_x20: V4_POISON_X20,
+        poison_x23: V4_POISON_X23,
+        out_x0: 0,
+        out_x1: 0,
+        out_x20: 0,
+        out_x23: 0,
+    };
+    unsafe { sm3dl_v4_c_abi_call(&mut hk2_args) };
+    assert_eq!(hk2_args.out_x20, V4_POISON_X20, "v4 multi-block hook fn clobbered caller x20");
+    assert_eq!(hk2_args.out_x23, V4_POISON_X23, "v4 multi-block hook fn clobbered caller x23");
+    assert_eq!(V4_HOOK_CALLS.load(Ordering::Relaxed), 3, "sm3dl_asm_v4_run_block_hook must fire 3 times in loop");
+    assert_eq!(V4_HOOK_LAST_PC.load(Ordering::Relaxed) as u32, hook_loop_pc);
+    assert_eq!(V4_LAST_RUN_STATE.load(Ordering::Relaxed), mh.state.as_ptr() as u64);
+    let goth2 = unsafe { std::slice::from_raw_parts(mh.state.as_ptr() as *const u32, 16) };
+    assert_eq!(goth2[0], 0);
+    assert_eq!(goth2[1], 13, "v4 multi-block hook must preserve loop state");
+
+    V4_STUB_MODE_LIVE.store(0, Ordering::Relaxed);
+    REGION_LEN.store(0, Ordering::Relaxed);
 }

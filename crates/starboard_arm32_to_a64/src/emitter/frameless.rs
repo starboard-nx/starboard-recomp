@@ -521,14 +521,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             di += 1;
         }
 
+        let abi_v4 = self.is_abi_v4();
         let pinned_fast = self.omit_cpp_wrapper;
-        let guest_reg: u32 = if pinned_fast { 23 } else { 8 };
+        let guest_reg: u32 = if abi_v4 {
+            if pinned_fast { 21 } else { 2 }
+        } else if pinned_fast {
+            23
+        } else {
+            8
+        };
         let fgroups_reg: u32 = if pinned_fast { 22 } else { 6 };
-        // AZ2: Under `pinned_fast`, `x0` is NOT a frame pointer (`x23` already holds `&Guest`),
-        // so `x0` never needs to be preserved across the leaf (even for DirectTail / TailIndirect / VFP).
-        let preserve_x0 = !pinned_fast && (!matches!(term, LeafTerm::RetLr) || has_vfp);
+        // AZ2 + ABI-v4: Under `pinned_fast`, `x0` is NOT a frame pointer (`x23` in v3 / `x21` in v4
+        // already holds `&Guest`), and in ABI-v4 `!pinned_fast`, `x2` is `&runState` containing
+        // `Guest` at `+0`, so `x0` never needs to be preserved for VFP!
+        let preserve_x0 = !pinned_fast && (!matches!(term, LeafTerm::RetLr) || (!abi_v4 && has_vfp));
         let mut leaf_pool: Vec<u8> = vec![15, 16, 17, 3];
-        if pinned_fast || !has_vfp {
+        if pinned_fast || abi_v4 || !has_vfp {
             leaf_pool.push(8);
         }
         if pinned_fast || !has_mem_write {
@@ -958,32 +966,57 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let hook_lbl = self.obj.new_label();
             let hook_done = self.obj.new_label();
             let (word_off, bit_pos) = bit_index_for_pc(fn_entry);
-            self.obj.ldr_x(9, ctx_reg, OFF_CTX_BLOCK_GATE);
+            if self.omit_cpp_wrapper && abi_v4 {
+                self.obj.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.obj.ldr_x(9, 9, OFF_CTX_BLOCK_GATE);
+            } else {
+                self.obj.ldr_x(9, ctx_reg, OFF_CTX_BLOCK_GATE);
+            }
             self.obj.cbz_lbl(1, 9, hook_done);
             self.obj.ldr_x(10, 9, word_off);
             self.obj.tbz_lbl(10, bit_pos as u32, hook_done);
             self.obj.b_lbl(hook_lbl);
             self.obj.bind(hook_done);
 
-            let run_hook = self.scratch.intern_sym(self.obj, "sm3dl_asm_run_block_hook");
+            let run_hook = self.scratch.intern_sym(
+                self.obj,
+                if abi_v4 { "sm3dl_asm_v4_run_block_hook" } else { "sm3dl_asm_run_block_hook" },
+            );
             self.scratch.cold.bind(hook_lbl);
             self.scratch.cold.cfi_remember_state();
             if self.omit_cpp_wrapper {
-                self.scratch.cold.stp_x_pre(FP, LR, SP, -32);
-                self.scratch.cold.cfi_def_cfa_offset(32);
-                self.scratch.cold.cfi_offset(29, -32);
-                self.scratch.cold.cfi_offset(30, -24);
-                self.scratch.cold.mov_sp(FP, SP);
-                self.scratch.cold.str_x(23, SP, 16);
-                self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.add_x_imm(1, SP, 16);
-                self.scratch.cold.mov_x(0, 20);
-                self.scratch.cold.mov_x(2, 21);
-                self.scratch.cold.load_u32(3, fn_entry);
-                self.scratch.cold.bl_sym(run_hook);
-                self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.ldp_x_post(FP, LR, SP, 32);
-                self.scratch.cold.cfi_def_cfa_offset(0);
+                if abi_v4 {
+                    self.scratch.cold.stp_x_pre(FP, LR, SP, -16);
+                    self.scratch.cold.cfi_def_cfa_offset(16);
+                    self.scratch.cold.cfi_offset(29, -16);
+                    self.scratch.cold.cfi_offset(30, -8);
+                    self.scratch.cold.mov_sp(FP, SP);
+                    self.scratch.cold.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.scratch.cold.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    self.scratch.cold.mov_x(0, 21);
+                    self.scratch.cold.load_u32(1, fn_entry);
+                    self.scratch.cold.bl_sym(run_hook);
+                    self.scratch.cold.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.scratch.cold.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    self.scratch.cold.ldp_x_post(FP, LR, SP, 16);
+                    self.scratch.cold.cfi_def_cfa_offset(0);
+                } else {
+                    self.scratch.cold.stp_x_pre(FP, LR, SP, -32);
+                    self.scratch.cold.cfi_def_cfa_offset(32);
+                    self.scratch.cold.cfi_offset(29, -32);
+                    self.scratch.cold.cfi_offset(30, -24);
+                    self.scratch.cold.mov_sp(FP, SP);
+                    self.scratch.cold.str_x(23, SP, 16);
+                    self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    self.scratch.cold.add_x_imm(1, SP, 16);
+                    self.scratch.cold.mov_x(0, 20);
+                    self.scratch.cold.mov_x(2, 21);
+                    self.scratch.cold.load_u32(3, fn_entry);
+                    self.scratch.cold.bl_sym(run_hook);
+                    self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    self.scratch.cold.ldp_x_post(FP, LR, SP, 32);
+                    self.scratch.cold.cfi_def_cfa_offset(0);
+                }
             } else {
                 self.scratch.cold.stp_x_pre(FP, LR, SP, -48);
                 self.scratch.cold.cfi_def_cfa_offset(48);
@@ -993,10 +1026,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.stp_x(0, 1, SP, 16);
                 self.scratch.cold.str_x(2, SP, 32);
                 self.scratch.cold.str_w(4, 1, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.mov_x(9, 0);
-                self.scratch.cold.mov_x(0, 1);
-                self.scratch.cold.mov_x(1, 9);
-                self.scratch.cold.load_u32(3, fn_entry);
+                if abi_v4 {
+                    self.scratch.cold.mov_x(0, 2);
+                    self.scratch.cold.load_u32(1, fn_entry);
+                } else {
+                    self.scratch.cold.mov_x(9, 0);
+                    self.scratch.cold.mov_x(0, 1);
+                    self.scratch.cold.mov_x(1, 9);
+                    self.scratch.cold.load_u32(3, fn_entry);
+                }
                 self.scratch.cold.bl_sym(run_hook);
                 self.scratch.cold.ldp_x(0, 1, SP, 16);
                 self.scratch.cold.ldr_x(2, SP, 32);
@@ -1009,12 +1047,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         if !pinned_fast {
-            if has_vfp {
+            if has_vfp && !abi_v4 {
                 self.obj.ldr_x(8, 0, 0);
             }
             if has_mem_write {
                 self.obj.ldr_x(5, ctx_reg, OFF_CTX_MEMORY);
-                self.obj.add_x_imm(6, 5, OFF_MEM_FAST_GROUPS as u32);
+                if abi_v4 {
+                    self.obj.ldr_x(6, state_reg, OFF_V4_RUNSTATE_WRITE_TABLE);
+                } else {
+                    self.obj.add_x_imm(6, 5, OFF_MEM_FAST_GROUPS as u32);
+                }
             } else if has_mem_read {
                 self.obj.ldr_x(5, ctx_reg, OFF_CTX_MEMORY);
                 self.obj.ldr_x(5, 5, OFF_MEM_FLAT_READ as u32);
@@ -1063,10 +1105,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         LeafOp::Vload { off, .. } => (4u8, false, *off, true, false),
                         _ => unreachable!(),
                     };
-                    let sh = match size {
-                        1 => ShardHelper::Rd8,
-                        2 => ShardHelper::Rd16,
-                        _ => ShardHelper::Rd32,
+                    let sh = if abi_v4 {
+                        match (size, pinned_fast) {
+                            (1, true) => ShardHelper::TryRd8Fast,
+                            (2, true) => ShardHelper::TryRd16Fast,
+                            (_, true) => ShardHelper::TryRd32Fast,
+                            (1, false) => ShardHelper::TryRd8,
+                            (2, false) => ShardHelper::TryRd16,
+                            (_, false) => ShardHelper::TryRd32,
+                        }
+                    } else {
+                        match size {
+                            1 => ShardHelper::Rd8,
+                            2 => ShardHelper::Rd16,
+                            _ => ShardHelper::Rd32,
+                        }
                     };
                     let rmw = rmw_roles[op_idx];
                     let slow_lbl = match rmw {
@@ -1126,7 +1179,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         };
                         cold_addr_w = addr_w;
 
-                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, size as u32, slow_lbl);
+                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, size as u32, slow_lbl, abi_v4);
                         if is_vfp_ld {
                             self.obj.ldr_w_uxtw(9, 11, addr_w);
                             self.obj.str_w(9, guest_reg, OFF_GUEST_VFP + (*rd as u32) * 4);
@@ -1189,7 +1242,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         else { self.scratch.cold.sxth_w(0, 0); }
                     }
                     if is_vfp_ld {
-                        if !pinned_fast {
+                        if !pinned_fast && !abi_v4 {
                             self.scratch.cold.ldr_x(8, 10, 0);
                         }
                         self.scratch.cold.str_w(0, guest_reg, OFF_GUEST_VFP + (*rd as u32) * 4);
@@ -1209,7 +1262,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     emit_leaf_cold_reload(
                         &mut self.scratch.cold, pinned_fast, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
-                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask, abi_v4,
                     );
                     emit_rmw_cold_continue(
                         &mut self.scratch.cold,
@@ -1259,7 +1312,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         else { rn_s };
                         cold_addr_w = addr_w;
 
-                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, 8, slow_lbl);
+                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, 8, slow_lbl, abi_v4);
                         self.obj.ldr_x_uxtw(9, 11, addr_w);
                     }
                     if *is_vfp {
@@ -1299,7 +1352,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.mov_x(1, 9);
                     }
                     if *is_vfp {
-                        if !pinned_fast {
+                        if !pinned_fast && !abi_v4 {
                             self.scratch.cold.ldr_x(8, 10, 0);
                         }
                         self.scratch.cold.stur_x(0, guest_reg, (OFF_GUEST_VFP + (*rd_or_lane as u32) * 4) as i32);
@@ -1311,7 +1364,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if preserve_x0 { self.scratch.cold.mov_x(0, 10); }
                     emit_leaf_cold_reload(
                         &mut self.scratch.cold, pinned_fast, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
-                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask, abi_v4,
                     );
                     emit_rmw_cold_continue(
                         &mut self.scratch.cold,
@@ -1439,7 +1492,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if rmw.is_some() {
                         emit_leaf_cold_rn_addr(&mut self.scratch.cold, *rn, off);
                         if is_vfp_st {
-                            if pinned_fast {
+                            if abi_v4 {
+                                self.scratch.cold.ldr_w(2, 21, OFF_GUEST_VFP + (*rd as u32) * 4);
+                            } else if pinned_fast {
                                 self.scratch.cold.ldr_w(2, 23, OFF_GUEST_VFP + (*rd as u32) * 4);
                             } else {
                                 self.scratch.cold.ldr_x(9, SP, x0_spill_off);
@@ -1473,7 +1528,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     emit_leaf_cold_reload(
                         &mut self.scratch.cold, pinned_fast, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
-                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask, abi_v4,
                     );
                     emit_rmw_cold_continue(
                         &mut self.scratch.cold,
@@ -1555,7 +1610,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         emit_leaf_cold_rn_addr(&mut self.scratch.cold, *rn, *off);
                         if *is_vfp {
                             let voff = (OFF_GUEST_VFP + (*rd_or_lane as u32) * 4) as i32;
-                            if pinned_fast {
+                            if abi_v4 {
+                                self.scratch.cold.ldur_x(2, 21, voff);
+                            } else if pinned_fast {
                                 self.scratch.cold.ldur_x(2, 23, voff);
                             } else {
                                 self.scratch.cold.ldr_x(9, SP, x0_spill_off);
@@ -1585,7 +1642,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if preserve_x0 { self.scratch.cold.mov_x(0, 10); }
                     emit_leaf_cold_reload(
                         &mut self.scratch.cold, pinned_fast, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
-                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask, abi_v4,
                     );
                     emit_rmw_cold_continue(
                         &mut self.scratch.cold,
@@ -1637,7 +1694,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 rn_s
                             };
                             post_addr_w = addr_w;
-                            emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, *span, slow_lbl);
+                            emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, *span, slow_lbl, abi_v4);
                             self.obj.add_x_uxtw(12, 11, addr_w, 0);
                             *min_off
                         }
@@ -1718,10 +1775,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             if off_k > 0 { self.scratch.cold.add_w_imm(1, 1, off_k as u32); }
                             else if off_k < 0 { self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32); }
                         }
-                        self.emit_leaf_shard_mem_call(ShardHelper::Rd32, pc_k);
+                        let cld_sh = if abi_v4 {
+                            if pinned_fast { ShardHelper::TryRd32Fast } else { ShardHelper::TryRd32 }
+                        } else {
+                            ShardHelper::Rd32
+                        };
+                        self.emit_leaf_shard_mem_call(cld_sh, pc_k);
                         self.scratch.cold.cbnz_lbl(0, 12, loop_done_lbl);
                         if *is_vfp {
-                            if pinned_fast {
+                            if abi_v4 {
+                                self.scratch.cold.str_w(0, 21, OFF_GUEST_VFP + (reg_k as u32) * 4);
+                            } else if pinned_fast {
                                 self.scratch.cold.str_w(0, 23, OFF_GUEST_VFP + (reg_k as u32) * 4);
                             } else {
                                 self.scratch.cold.ldr_x(9, SP, x0_spill_off);
@@ -1754,7 +1818,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     emit_leaf_cold_reload(
                         &mut self.scratch.cold, pinned_fast, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
-                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask, abi_v4,
                     );
                     emit_rmw_cold_continue(
                         &mut self.scratch.cold,
@@ -1893,7 +1957,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             else if off_k < 0 { self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32); }
                         }
                         if *is_vfp {
-                            if pinned_fast {
+                            if abi_v4 {
+                                self.scratch.cold.ldr_w(2, 21, OFF_GUEST_VFP + (reg_k as u32) * 4);
+                            } else if pinned_fast {
                                 self.scratch.cold.ldr_w(2, 23, OFF_GUEST_VFP + (reg_k as u32) * 4);
                             } else {
                                 self.scratch.cold.ldr_x(9, SP, x0_spill_off);
@@ -1928,7 +1994,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     emit_leaf_cold_reload(
                         &mut self.scratch.cold, pinned_fast, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
-                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask, abi_v4,
                     );
                     emit_rmw_cold_continue(
                         &mut self.scratch.cold,
@@ -2041,23 +2107,44 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if self.omit_cpp_wrapper {
                     let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
                     leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
-                    self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    self.obj.stp_x_pre(FP, LR, SP, -32);
-                    self.obj.cfi_def_cfa_offset(32);
-                    self.obj.cfi_offset(29, -32);
-                    self.obj.cfi_offset(30, -24);
-                    self.obj.mov_sp(FP, SP);
-                    self.obj.str_x(23, SP, 16);
-                    self.obj.add_x_imm(1, SP, 16);
-                    self.obj.mov_x(3, 21);
-                    self.obj.mov_x(2, 20);
-                    self.obj.mov_w(0, 9);
-                    self.obj.bl_sym(tgt);
-                    self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
-                    self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    self.obj.ldp_x_post(FP, LR, SP, 32);
-                    self.obj.cfi_def_cfa_offset(0);
-                    self.obj.ret();
+                    if abi_v4 {
+                        self.obj.ldr_x(10, 21, OFF_V4_RUNSTATE_CTX);
+                        self.obj.str_w(4, 10, OFF_CTX_BLOCKS_REM);
+                        self.obj.stp_x_pre(FP, LR, SP, -16);
+                        self.obj.cfi_def_cfa_offset(16);
+                        self.obj.cfi_offset(29, -16);
+                        self.obj.cfi_offset(30, -8);
+                        self.obj.mov_sp(FP, SP);
+                        self.obj.mov_x(1, XZR);
+                        self.obj.mov_x(2, 10);
+                        self.obj.mov_x(3, 21);
+                        self.obj.mov_w(0, 9);
+                        self.obj.bl_sym(tgt);
+                        self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                        self.obj.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                        self.obj.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                        self.obj.ldp_x_post(FP, LR, SP, 16);
+                        self.obj.cfi_def_cfa_offset(0);
+                        self.obj.ret();
+                    } else {
+                        self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                        self.obj.stp_x_pre(FP, LR, SP, -32);
+                        self.obj.cfi_def_cfa_offset(32);
+                        self.obj.cfi_offset(29, -32);
+                        self.obj.cfi_offset(30, -24);
+                        self.obj.mov_sp(FP, SP);
+                        self.obj.str_x(23, SP, 16);
+                        self.obj.add_x_imm(1, SP, 16);
+                        self.obj.mov_x(3, 21);
+                        self.obj.mov_x(2, 20);
+                        self.obj.mov_w(0, 9);
+                        self.obj.bl_sym(tgt);
+                        self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+                        self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                        self.obj.ldp_x_post(FP, LR, SP, 32);
+                        self.obj.cfi_def_cfa_offset(0);
+                        self.obj.ret();
+                    }
                 } else {
                     let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
                     leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
@@ -2077,7 +2164,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.align(4);
             let fsym = self.obj.define_func_sym(&fast_sym_name, true);
             self.obj.cfi_startproc();
-            if matches!(term, LeafTerm::RetLr) && !has_vfp && !self.ctx.cfg.block_entry_hooks {
+            if abi_v4 {
+                if matches!(term, LeafTerm::RetLr) && !self.ctx.cfg.block_entry_hooks {
+                    self.obj.ldr_x(1, 21, OFF_V4_RUNSTATE_CTX);
+                    self.obj.mov_x(2, 21);
+                    self.obj.b_lbl(blk_lbl);
+                } else {
+                    self.obj.stp_x_pre(FP, LR, SP, -16);
+                    self.obj.cfi_def_cfa_offset(16);
+                    self.obj.cfi_offset(29, -16);
+                    self.obj.cfi_offset(30, -8);
+                    self.obj.mov_sp(FP, SP);
+                    self.obj.mov_x(0, XZR);
+                    self.obj.ldr_x(1, 21, OFF_V4_RUNSTATE_CTX);
+                    self.obj.mov_x(2, 21);
+                    self.obj.bl_lbl(blk_lbl);
+                    self.obj.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.obj.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                    self.obj.ldp_x_post(FP, LR, SP, 16);
+                    self.obj.cfi_def_cfa_offset(0);
+                    self.obj.ret();
+                }
+            } else if matches!(term, LeafTerm::RetLr) && !has_vfp && !self.ctx.cfg.block_entry_hooks {
                 self.obj.mov_x(1, 20);
                 self.obj.mov_x(2, 21);
                 self.obj.b_lbl(blk_lbl);
@@ -2303,7 +2411,22 @@ fn emit_frameless_read_check<E: EmitA64 + ?Sized>(
     addr_w: u32,
     span: u32,
     slow_lbl: LabelId,
+    abi_v4: bool,
 ) {
+    if abi_v4 {
+        if !pinned_fast && has_mem_write {
+            out.ldr_x(7, 5, OFF_MEM_FLAT_READ as u32);
+            out.lsr_w_imm(10, addr_w, 12);
+            out.ldr_x_reg_lsl3(11, 7, 10);
+        } else {
+            let rtab = if pinned_fast { 19 } else { 5 };
+            out.lsr_w_imm(10, addr_w, 12);
+            out.ldr_x_reg_lsl3(11, rtab, 10);
+        }
+        out.and_x_imm(10, 11, 1);
+        out.cbnz_lbl(1, 10, slow_lbl);
+        return;
+    }
     if span == 1 {
         if !pinned_fast && has_mem_write {
             out.ldr_x(7, 5, OFF_MEM_FLAT_READ as u32);
@@ -2409,6 +2532,7 @@ fn emit_leaf_cold_leave<E: EmitA64 + ?Sized>(out: &mut E, cfs: i32, save_x20_x21
     out.cfi_def_cfa_offset(0);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_leaf_cold_reload<E: EmitA64 + ?Sized>(
     out: &mut E,
     pinned_fast: bool,
@@ -2421,18 +2545,23 @@ fn emit_leaf_cold_reload<E: EmitA64 + ?Sized>(
     has_vfp: bool,
     cache_map: &[Option<u8>; 15],
     all_cached_mask: u16,
+    abi_v4: bool,
 ) {
     if !pinned_fast {
         if last_mem_idx.map_or(false, |l| op_idx < l) {
             if has_mem_write {
                 out.ldr_x(5, ctx_reg, OFF_CTX_MEMORY);
-                out.add_x_imm(6, 5, OFF_MEM_FAST_GROUPS as u32);
+                if abi_v4 {
+                    out.ldr_x(6, state_reg, OFF_V4_RUNSTATE_WRITE_TABLE);
+                } else {
+                    out.add_x_imm(6, 5, OFF_MEM_FAST_GROUPS as u32);
+                }
             } else {
                 out.ldr_x(5, ctx_reg, OFF_CTX_MEMORY);
                 out.ldr_x(5, 5, OFF_MEM_FLAT_READ as u32);
             }
         }
-        if has_vfp && last_vfp_idx.map_or(false, |l| op_idx < l) {
+        if has_vfp && !abi_v4 && last_vfp_idx.map_or(false, |l| op_idx < l) {
             out.ldr_x(8, 0, 0);
         }
     }

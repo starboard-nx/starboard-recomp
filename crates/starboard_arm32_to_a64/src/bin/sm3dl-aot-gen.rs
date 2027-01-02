@@ -61,6 +61,7 @@ fn print_usage() {
          \x20 --shards N                  Number of output shards (default: 16)\n\
          \x20 --jobs N                    Parallel worker threads (default: available CPUs)\n\
          \x20 --vfp-mode 0|1|2            ELF64 .o VFP mode: 0=soft, 1=native, 2=native+zero-aware (default: 2)\n\
+         \x20 --abi-version 3|4           AArch64 AOT ABI version: 3=legacy v3 (default), 4=Phase-2A v4\n\
          \x20 --native-vfp-aarch64        In --emit-cpp mode, emit AArch64 native VFP fast paths\n\
          \x20 --vfp-zero-aware            In --emit-cpp mode, guard native VFP ops on +/-0.0\n\
          \x20 --no-tail-calls             In --emit-cpp mode, disable direct tail calls\n\
@@ -155,6 +156,25 @@ fn run() -> Result<(), String> {
                 }
                 opts.emit.vfp_mode = m;
             }
+            "--abi-version" => {
+                let v = next(&mut i, a)?
+                    .parse::<u32>()
+                    .map_err(|e| format!("bad --abi-version: {e}"))?;
+                if v != 3 && v != 4 {
+                    return Err(format!("--abi-version must be 3 or 4 (got {v})"));
+                }
+                opts.emit.abi_version = v;
+            }
+            s if s.starts_with("--abi-version=") => {
+                let val = &s["--abi-version=".len()..];
+                let v = val
+                    .parse::<u32>()
+                    .map_err(|e| format!("bad --abi-version: {e}"))?;
+                if v != 3 && v != 4 {
+                    return Err(format!("--abi-version must be 3 or 4 (got {v})"));
+                }
+                opts.emit.abi_version = v;
+            }
             "--native-vfp-aarch64" => cpp_opts.native_vfp_aarch64 = true,
             "--vfp-zero-aware" => cpp_opts.vfp_zero_aware = true,
             "--no-tail-calls" => cpp_opts.allow_tail_calls = false,
@@ -212,6 +232,9 @@ fn run() -> Result<(), String> {
     }
     if switch_plugin_out.is_some() && emit_cpp {
         return Err("--emit-switch-plugin cannot be combined with --emit-cpp".into());
+    }
+    if emit_cpp && opts.emit.abi_version != 3 {
+        return Err("--abi-version 4 cannot be combined with --emit-cpp".into());
     }
     let t0 = Instant::now();
 
@@ -365,11 +388,12 @@ fn run() -> Result<(), String> {
         )?;
         let t_total = t0.elapsed();
         eprintln!(
-            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ({:.2} MB ET_DYN, rx={:.2} MB, rw={:.2} KB mem, {} imports, {} relocs, {} folded literals, sample_profile={}) in {:.3}s (load/discover={:.3}s, codegen+link={:.3}s)",
+            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ({:.2} MB ET_DYN, abi=v{}, rx={:.2} MB, rw={:.2} KB mem, {} imports, {} relocs, {} folded literals, sample_profile={}) in {:.3}s (load/discover={:.3}s, codegen+link={:.3}s)",
             result.total_functions,
             result.total_instructions,
             result.output_path.display(),
             result.elf_stats.total_bytes as f64 / (1024.0 * 1024.0),
+            opts.emit.abi_version,
             result.elf_stats.rx_bytes as f64 / (1024.0 * 1024.0),
             result.elf_stats.rw_mem_bytes as f64 / 1024.0,
             result.elf_stats.import_count,
@@ -418,11 +442,12 @@ fn run() -> Result<(), String> {
         let t_total = t0.elapsed();
 
         eprintln!(
-            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ELF64 .o shards ({:.2} MB, {} folded literals, fast_dispatch={}, wcache={}, za_outline={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
+            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ELF64 .o shards ({:.2} MB, abi=v{}, {} folded literals, fast_dispatch={}, wcache={}, za_outline={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
             result.total_functions,
             result.total_instructions,
             result.shard_files.len(),
             result.total_elf_bytes as f64 / (1024.0 * 1024.0),
+            opts.emit.abi_version,
             result.folded_literals,
             result.fast_dispatch,
             opts.emit.enable_wcache,

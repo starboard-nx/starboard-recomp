@@ -731,13 +731,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
             let src_s = self.vfp_or_load(0, src);
+            let greg = self.guest_base_reg();
             if let Some(dp) = self.plan.vfp_map[dst as usize] {
                 self.hot().fcsel_s(dp as u32, src_s, dp as u32, a64_cond);
             } else {
                 let dst_off = OFF_GUEST_VFP + (dst as u32) * 4;
-                self.hot().ldr_s(1, 23, dst_off);
+                self.hot().ldr_s(1, greg, dst_off);
                 self.hot().fcsel_s(1, src_s, 1, a64_cond);
-                self.hot().str_s(1, 23, dst_off);
+                self.hot().str_s(1, greg, dst_off);
             }
             return true;
         }
@@ -754,12 +755,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
             debug_assert!(self.plan.vfp_map[d_src * 2].is_none() && self.plan.vfp_map[d_src * 2 + 1].is_none());
             let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+            let greg = self.guest_base_reg();
             let src_off = (OFF_GUEST_VFP + (d_src as u32) * 8) as i32;
             let dst_off = (OFF_GUEST_VFP + (d_dst as u32) * 8) as i32;
-            self.hot().ldur_x(9, 23, src_off);
-            self.hot().ldur_x(10, 23, dst_off);
+            self.hot().ldur_x(9, greg, src_off);
+            self.hot().ldur_x(10, greg, dst_off);
             self.hot().csel_x(10, 9, 10, a64_cond);
-            self.hot().stur_x(10, 23, dst_off);
+            self.hot().stur_x(10, greg, dst_off);
             return true;
         }
         // AQ3: Predicated VMOV{cond} Sn, Rt -> branch-free fcsel/csel
@@ -769,14 +771,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as u8;
                 let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
                 let src_w = self.reg_or_load(9, core, pc);
+                let greg = self.guest_base_reg();
                 if let Some(sp) = self.plan.vfp_map[lane as usize] {
                     self.hot().fmov_s_w(0, src_w);
                     self.hot().fcsel_s(sp as u32, 0, sp as u32, a64_cond);
                 } else {
                     let dst_off = OFF_GUEST_VFP + (lane as u32) * 4;
-                    self.hot().ldr_w(10, 23, dst_off);
+                    self.hot().ldr_w(10, greg, dst_off);
                     self.hot().csel_w(10, src_w, 10, a64_cond);
-                    self.hot().str_w(10, 23, dst_off);
+                    self.hot().str_w(10, greg, dst_off);
                 }
                 return true;
             }
@@ -788,10 +791,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.invalidate_rcache_reg(core);
                 let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as u8;
                 let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+                let greg = self.guest_base_reg();
                 if let Some(sp) = self.plan.vfp_map[lane as usize] {
                     self.hot().fmov_w_s(9, sp as u32);
                 } else {
-                    self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                    self.hot().ldr_w(9, greg, OFF_GUEST_VFP + (lane as u32) * 4);
                 }
                 if let Some(wp) = self.plan.reg_map[core as usize] {
                     let wp = wp as u32;
@@ -2130,10 +2134,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn emit_non_control(&mut self, raw: u32, pc: u32) {
         if raw >= 0xF000_0000 {
             if raw == 0xF57F_F01F {
-                self.hot().str_w(WZR, 23, OFF_GUEST_EXCL_ADDR);
-                self.hot().str_x(XZR, 23, OFF_GUEST_EXCL_TOKEN);
-                self.hot().strb(WZR, 23, OFF_GUEST_EXCL_SIZE);
-                self.hot().strb(WZR, 23, OFF_GUEST_EXCL_VALID);
+                let greg = self.guest_base_reg();
+                self.hot().str_w(WZR, greg, OFF_GUEST_EXCL_ADDR);
+                self.hot().str_x(XZR, greg, OFF_GUEST_EXCL_TOKEN);
+                self.hot().strb(WZR, greg, OFF_GUEST_EXCL_SIZE);
+                self.hot().strb(WZR, greg, OFF_GUEST_EXCL_VALID);
                 return;
             }
             if is_prefetch(raw)
@@ -2231,6 +2236,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     // an unrelated page do not break the exclusive reservation.
                     let base_x: u32 = if self.plan.needs_mem_writes {
                         22
+                    } else if self.is_abi_v4() {
+                        self.hot().ldr_x(12, 21, OFF_V4_RUNSTATE_WRITE_TABLE);
+                        12
                     } else {
                         self.hot().ldr_x(12, 20, OFF_CTX_MEMORY);
                         self.hot().add_x_imm(12, 12, OFF_MEM_FAST_GROUPS as u32);
@@ -2238,6 +2246,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     };
                     let fb_lbl = self.new_label();
                     let sub_lbl = self.new_label();
+                    let greg = self.guest_base_reg();
                     self.hot().ldur_b(10, base_x, OFF_MEM_REL_VERSIONS_VALID);
                     self.hot().cbz_lbl(0, 10, fb_lbl);
                     self.hot().lsr_w_imm(10, 14, 20);
@@ -2253,10 +2262,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().ldp_x(9, 10, base_x, OFF_MEM_REL_RANGE_GEN);
                     self.hot().bind(sub_lbl);
                     self.hot().sub_x(9, 9, 10);
-                    self.hot().str_w(14, 23, OFF_GUEST_EXCL_ADDR);
-                    self.hot().str_x(9, 23, OFF_GUEST_EXCL_TOKEN);
+                    self.hot().str_w(14, greg, OFF_GUEST_EXCL_ADDR);
+                    self.hot().str_x(9, greg, OFF_GUEST_EXCL_TOKEN);
                     self.hot().movz_w(9, 0x0100 | ex_size, 0);
-                    self.hot().strh(9, 23, OFF_GUEST_EXCL_SIZE);
+                    self.hot().strh(9, greg, OFF_GUEST_EXCL_SIZE);
                 } else {
                     let rn = ((raw >> 16) & 0xF) as u8;
                     let rd = ((raw >> 12) & 0xF) as u8;
@@ -2274,6 +2283,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     debug_assert!(self.plan.needs_mem_writes);
                     let fb_lbl = self.new_label();
                     let sub_lbl = self.new_label();
+                    let greg = self.guest_base_reg();
                     self.hot().ldur_b(10, 22, OFF_MEM_REL_VERSIONS_VALID);
                     self.hot().cbz_lbl(0, 10, fb_lbl);
                     self.hot().lsr_w_imm(10, 13, 20);
@@ -2289,9 +2299,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().ldp_x(0, 10, 22, OFF_MEM_REL_RANGE_GEN);
                     self.hot().bind(sub_lbl);
                     self.hot().sub_x(0, 0, 10);
-                    self.hot().ldrh(9, 23, OFF_GUEST_EXCL_SIZE);
-                    self.hot().ldr_w(10, 23, OFF_GUEST_EXCL_ADDR);
-                    self.hot().ldr_x(11, 23, OFF_GUEST_EXCL_TOKEN);
+                    self.hot().ldrh(9, greg, OFF_GUEST_EXCL_SIZE);
+                    self.hot().ldr_w(10, greg, OFF_GUEST_EXCL_ADDR);
+                    self.hot().ldr_x(11, greg, OFF_GUEST_EXCL_TOKEN);
                     self.hot().cmp_w_imm(9, 0x0100 | ex_size);
                     self.hot().ccmp_w_reg(10, 13, 0, CC_EQ);
                     self.hot().ccmp_x_reg(11, 0, 0, CC_EQ);
@@ -2305,9 +2315,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().movz_w(9, 1, 0);
                     self.hot().bind(done_lbl);
                     self.x3_gen_valid = if self.hoist_x3_gen { pre_x3 } else { false };
-                    self.hot().str_w(WZR, 23, OFF_GUEST_EXCL_ADDR);
-                    self.hot().str_x(XZR, 23, OFF_GUEST_EXCL_TOKEN);
-                    self.hot().strh(WZR, 23, OFF_GUEST_EXCL_SIZE);
+                    self.hot().str_w(WZR, greg, OFF_GUEST_EXCL_ADDR);
+                    self.hot().str_x(XZR, greg, OFF_GUEST_EXCL_TOKEN);
+                    self.hot().strh(WZR, greg, OFF_GUEST_EXCL_SIZE);
                     self.emit_store_guest_reg(9, rd);
                 }
             } else if (raw & 0x0FBF_0FFF) == 0x010F_0000 {
@@ -2335,9 +2345,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.asr_w_imm(12, 12, 31);
                     self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
                     // BC2: Use w13 (not w14!) for sat1 Q-flag update so rm_w == w14 survives to adds/subs!
-                    self.scratch.cold.ldr_w(13, 21, OFF_STATE_PRESERVED_CPSR);
+                    let cpsr_off = self.preserved_cpsr_off();
+                    self.scratch.cold.ldr_w(13, 21, cpsr_off);
                     self.scratch.cold.orr_w_imm(13, 13, 0x0800_0000);
-                    self.scratch.cold.str_w(13, 21, OFF_STATE_PRESERVED_CPSR);
+                    self.scratch.cold.str_w(13, 21, cpsr_off);
                     self.scratch.cold.b_lbl(ok1);
                     if subtract {
                         self.hot().subs_w(dst_w, rm_w, 12);
@@ -2359,9 +2370,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.bind(sat2);
                 self.scratch.cold.asr_w_imm(dst_w, dst_w, 31);
                 self.scratch.cold.eor_w_imm(dst_w, dst_w, 0x8000_0000);
-                self.scratch.cold.ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                let cpsr_off = self.preserved_cpsr_off();
+                self.scratch.cold.ldr_w(14, 21, cpsr_off);
                 self.scratch.cold.orr_w_imm(14, 14, 0x0800_0000);
-                self.scratch.cold.str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                self.scratch.cold.str_w(14, 21, cpsr_off);
                 self.scratch.cold.b_lbl(ok2);
             } else if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
                 let rd = ((raw >> 12) & 0xF) as u8;
@@ -2850,9 +2862,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.hot().orr_w_imm(11, WZR, high_u32);
                                 self.hot().eor_w_sh(dst_w, 11, src_w, ShiftKind::Asr, 31);
                             }
-                            self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            let cpsr_off = self.preserved_cpsr_off();
+                            self.hot().ldr_w(14, 21, cpsr_off);
                             self.hot().orr_w_imm(14, 14, 0x0800_0000);
-                            self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().str_w(14, 21, cpsr_off);
                             self.hot().bind(done);
                             self.commit_dst(dst_w, rd);
                         } else {
@@ -2867,9 +2880,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.hot().b_cond_lbl(CC_EQ, done);
                             self.hot().orr_w_imm(11, WZR, high_u32);
                             self.hot().bic_w_sh(dst_w, 11, src_w, ShiftKind::Asr, 31);
-                            self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            let cpsr_off = self.preserved_cpsr_off();
+                            self.hot().ldr_w(14, 21, cpsr_off);
                             self.hot().orr_w_imm(14, 14, 0x0800_0000);
-                            self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().str_w(14, 21, cpsr_off);
                             self.hot().bind(done);
                             self.commit_dst(dst_w, rd);
                         }
@@ -2917,10 +2931,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.hot().orr_w_lsl(dst_w, 12, 13, 16);
                             self.commit_dst(dst_w, rd);
                             let done_q = self.new_label();
+                            let cpsr_off = self.preserved_cpsr_off();
                             self.hot().cbz_lbl(0, 10, done_q);
-                            self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().ldr_w(14, 21, cpsr_off);
                             self.hot().orr_w_imm(14, 14, 0x0800_0000);
-                            self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().str_w(14, 21, cpsr_off);
                             self.hot().bind(done_q);
                         }
                     } else if (raw & 0x0F80_0010) == 0x0600_0010 {
@@ -3024,10 +3039,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.hot().movz_w(13, 0xC, 16);
                             self.hot().csel_w(10, 13, WZR, CC_GE);
                             self.hot().orr_w(9, 9, 10);
-                            self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            let cpsr_off = self.preserved_cpsr_off();
+                            self.hot().ldr_w(14, 21, cpsr_off);
                             self.hot().bic_w_imm(14, 14, 0x000F_0000);
                             self.hot().orr_w(14, 14, 9);
-                            self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().str_w(14, 21, cpsr_off);
                             self.hot().and_w_imm(11, 11, 0xFFFF);
                             let dst_w = self.dst_reg(10, rd);
                             self.hot().orr_w_lsl(dst_w, 11, 12, 16);
@@ -3067,7 +3083,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if sys_form == 0x0E1D_0F70 {
             let rt = ((raw >> 12) & 0xF) as u8;
             let dst_w = self.dst_reg(9, rt);
-            self.hot().ldr_w(dst_w, 23, OFF_GUEST_TPIDR);
+            let greg = self.guest_base_reg();
+            self.hot().ldr_w(dst_w, greg, OFF_GUEST_TPIDR);
             self.commit_dst(dst_w, rt);
         } else if matches!(sys_form, 0x0E07_0F9A | 0x0E07_0FBA) {
             self.hot().dmb_ish();

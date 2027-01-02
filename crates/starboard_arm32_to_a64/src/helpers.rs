@@ -161,10 +161,17 @@ impl ShardHelperTable {
     /// Emit all referenced shard-local helpers directly into the current `.text` section,
     /// giving every helper and hi16 trampoline a local `STT_FUNC` ELF symbol so `objdump`
     /// and sample profilers attribute helper calls cleanly instead of blaming the last function.
-    pub fn emit_all(&mut self, b: &mut A64ObjectBuilder, shard_idx: usize, sample_profile: bool) {
+    pub fn emit_all(
+        &mut self,
+        b: &mut A64ObjectBuilder,
+        shard_idx: usize,
+        sample_profile: bool,
+        abi_version: u32,
+    ) {
         if self.labels.is_empty() {
             return;
         }
+        let abi_v4 = abi_version >= 4;
         b.align(4);
 
         let sp = if sample_profile {
@@ -200,65 +207,65 @@ impl ShardHelperTable {
                 h.short_name()
             ));
             match h {
-                ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1, false, sp),
-                ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2, false, sp),
-                ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4, false, sp),
-                ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8, false, sp),
-                ShardHelper::RcRd8Fast => emit_rc_rd(b, lbl, 1, true, sp),
-                ShardHelper::RcRd16Fast => emit_rc_rd(b, lbl, 2, true, sp),
-                ShardHelper::RcRd32Fast => emit_rc_rd(b, lbl, 4, true, sp),
-                ShardHelper::RcRd64Fast => emit_rc_rd(b, lbl, 8, true, sp),
-                ShardHelper::TryRd8 => emit_try_rd(b, lbl, 1, false, self.labels[&ShardHelper::Rd8]),
-                ShardHelper::TryRd16 => emit_try_rd(b, lbl, 2, false, self.labels[&ShardHelper::Rd16]),
-                ShardHelper::TryRd32 => emit_try_rd(b, lbl, 4, false, self.labels[&ShardHelper::Rd32]),
-                ShardHelper::TryRd8Fast => emit_try_rd(b, lbl, 1, true, self.labels[&ShardHelper::Rd8]),
-                ShardHelper::TryRd16Fast => emit_try_rd(b, lbl, 2, true, self.labels[&ShardHelper::Rd16]),
-                ShardHelper::TryRd32Fast => emit_try_rd(b, lbl, 4, true, self.labels[&ShardHelper::Rd32]),
+                ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1, false, sp, abi_v4),
+                ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2, false, sp, abi_v4),
+                ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4, false, sp, abi_v4),
+                ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8, false, sp, abi_v4),
+                ShardHelper::RcRd8Fast => emit_rc_rd(b, lbl, 1, true, sp, abi_v4),
+                ShardHelper::RcRd16Fast => emit_rc_rd(b, lbl, 2, true, sp, abi_v4),
+                ShardHelper::RcRd32Fast => emit_rc_rd(b, lbl, 4, true, sp, abi_v4),
+                ShardHelper::RcRd64Fast => emit_rc_rd(b, lbl, 8, true, sp, abi_v4),
+                ShardHelper::TryRd8 => emit_try_rd(b, lbl, 1, false, self.labels[&ShardHelper::Rd8], abi_v4),
+                ShardHelper::TryRd16 => emit_try_rd(b, lbl, 2, false, self.labels[&ShardHelper::Rd16], abi_v4),
+                ShardHelper::TryRd32 => emit_try_rd(b, lbl, 4, false, self.labels[&ShardHelper::Rd32], abi_v4),
+                ShardHelper::TryRd8Fast => emit_try_rd(b, lbl, 1, true, self.labels[&ShardHelper::Rd8], abi_v4),
+                ShardHelper::TryRd16Fast => emit_try_rd(b, lbl, 2, true, self.labels[&ShardHelper::Rd16], abi_v4),
+                ShardHelper::TryRd32Fast => emit_try_rd(b, lbl, 4, true, self.labels[&ShardHelper::Rd32], abi_v4),
                 ShardHelper::TryWr8 => emit_try_wr(b, lbl, 1, self.labels[&ShardHelper::Wr8]),
                 ShardHelper::TryWr16 => emit_try_wr(b, lbl, 2, self.labels[&ShardHelper::Wr16]),
                 ShardHelper::TryWr32 => emit_try_wr(b, lbl, 4, self.labels[&ShardHelper::Wr32]),
                 ShardHelper::Rd8 => {
                     let s = self.sym(b, "sm3dl_asm_read8");
-                    emit_rd_n(b, lbl, s, sp);
+                    emit_rd_n(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Rd16 => {
                     let s = self.sym(b, "sm3dl_asm_read16");
-                    emit_rd_n(b, lbl, s, sp);
+                    emit_rd_n(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Rd32 => {
                     let s = self.sym(b, "sm3dl_asm_read32");
-                    emit_rd_n(b, lbl, s, sp);
+                    emit_rd_n(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Rd64 => {
                     let s = self.sym(b, "sm3dl_asm_read64");
-                    emit_rd64(b, lbl, s, sp);
+                    emit_rd64(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Wr8 => {
                     let s = self.sym(b, "sm3dl_asm_write8");
-                    emit_wr_n(b, lbl, s, sp);
+                    emit_wr_n(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Wr16 => {
                     let s = self.sym(b, "sm3dl_asm_write16");
-                    emit_wr_n(b, lbl, s, sp);
+                    emit_wr_n(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Wr32 => {
                     let s = self.sym(b, "sm3dl_asm_write32");
-                    emit_wr_n(b, lbl, s, sp);
+                    emit_wr_n(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Wr64 => {
                     let s = self.sym(b, "sm3dl_asm_write64");
-                    emit_wr64(b, lbl, s, sp);
+                    emit_wr64(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Ldm => {
                     let s = self.sym(b, "sm3dl_asm_ldm");
-                    emit_ldm(b, lbl, s, sp);
+                    emit_ldm(b, lbl, s, sp, abi_v4);
                 }
                 ShardHelper::Stm => {
                     let s = self.sym(b, "sm3dl_asm_stm");
-                    emit_stm(b, lbl, s, sp);
+                    emit_stm(b, lbl, s, sp, abi_v4);
                 }
-                ShardHelper::Vldm => emit_vldm_fast(b, lbl),
-                ShardHelper::Vstm => emit_vstm_fast(b, lbl),
+                ShardHelper::Vldm => emit_vldm_fast(b, lbl, abi_v4),
+                ShardHelper::Vstm => emit_vstm_fast(b, lbl, abi_v4),
                 ShardHelper::ZaSqrt => emit_za_sqrt(b, lbl, sp),
                 ShardHelper::ZaMul => emit_za_mul(b, lbl, sp),
                 ShardHelper::ZaAdd => emit_za_add_sub(b, lbl, true, sp),
@@ -267,18 +274,18 @@ impl ShardHelperTable {
                 ShardHelper::ZaVmla => emit_za_vmla_vmls(b, lbl, true, sp),
                 ShardHelper::ZaVmls => emit_za_vmla_vmls(b, lbl, false, sp),
                 ShardHelper::Vfp0 => {
-                    let s = self.sym(b, "sm3dl_asm_exec_vfp");
-                    emit_vfp_helper(b, lbl, s, 0, sp);
+                    let s = self.sym(b, if abi_v4 { "sm3dl_asm_v4_exec_vfp" } else { "sm3dl_asm_exec_vfp" });
+                    emit_vfp_helper(b, lbl, s, 0, sp, abi_v4);
                 }
                 ShardHelper::Vfp1 => {
-                    let s = self.sym(b, "sm3dl_asm_exec_vfp");
-                    emit_vfp_helper(b, lbl, s, 1, sp);
+                    let s = self.sym(b, if abi_v4 { "sm3dl_asm_v4_exec_vfp" } else { "sm3dl_asm_exec_vfp" });
+                    emit_vfp_helper(b, lbl, s, 1, sp, abi_v4);
                 }
                 ShardHelper::Vfp2 => {
-                    let s = self.sym(b, "sm3dl_asm_exec_vfp");
-                    emit_vfp_helper(b, lbl, s, 2, sp);
+                    let s = self.sym(b, if abi_v4 { "sm3dl_asm_v4_exec_vfp" } else { "sm3dl_asm_exec_vfp" });
+                    emit_vfp_helper(b, lbl, s, 2, sp, abi_v4);
                 }
-                ShardHelper::Blim => emit_blim_helper(b, lbl),
+                ShardHelper::Blim => emit_blim_helper(b, lbl, abi_v4),
                 ShardHelper::WtlbResolve => emit_wtlb_resolve(b, lbl),
                 ShardHelper::WtlbResolveStamp => emit_wtlb_resolve_stamp(b, lbl),
             }
@@ -360,13 +367,20 @@ fn emit_sp_leave(b: &mut A64ObjectBuilder, sp: Option<SampleSyms>, save_off: u32
 }
 
 /// CL-1b: Shared per-shard BlockLimit exit helper.
-/// Input: `x20 = ctx`, `w3 = bpc`. Output: `x0 = 3 | (bpc << 32)`, `x1 = 0`,
-/// `ctx->blocks_rem = 0`, `ctx->stats->block_limit_exits += 1`. Preserves all callee-saved regs.
-fn emit_blim_helper(b: &mut A64ObjectBuilder, lbl: LabelId) {
+/// Input: `x20 = ctx` (v3) or `[x21, #OFF_V4_RUNSTATE_CTX]` (v4), `w3 = bpc`.
+/// Output: `x0 = 3 | (bpc << 32)`, `x1 = 0`, `ctx->blocks_rem = 0`,
+/// `ctx->stats->block_limit_exits += 1`. Preserves all callee-saved regs.
+fn emit_blim_helper(b: &mut A64ObjectBuilder, lbl: LabelId, abi_v4: bool) {
     b.bind(lbl);
     b.cfi_startproc();
-    b.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-    b.ldr_x(9, 20, OFF_CTX_STATS);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(WZR, 9, OFF_CTX_BLOCKS_REM);
+        b.ldr_x(9, 9, OFF_CTX_STATS);
+    } else {
+        b.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+        b.ldr_x(9, 20, OFF_CTX_STATS);
+    }
     b.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
     b.add_x_imm(10, 10, 1);
     b.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
@@ -431,19 +445,51 @@ fn emit_wtlb_resolve_stamp(b: &mut A64ObjectBuilder, lbl: LabelId) {
 /// When `fast_rtab` is true (`fast_abi && rtab_reg == Some(19) && needs_mem_writes`),
 /// reads `mFlatRead` directly from pinned `x19` and `mRangeGeneration` from `[x22, #OFF_MEM_REL_RANGE_GEN]`.
 /// Preserves w1/w3/w4/w14 untouched when tail-branching to the C++ Rd* helper.
-fn emit_try_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fast_rtab: bool, fallback_lbl: LabelId) {
+fn emit_try_rd(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    size: u32,
+    fast_rtab: bool,
+    fallback_lbl: LabelId,
+    abi_v4: bool,
+) {
     b.bind(lbl);
     b.cfi_startproc();
     let rtab = if fast_rtab {
         b.lsr_w_imm(10, 1, 12);
         19u32
     } else {
-        b.ldr_x(13, 20, OFF_CTX_MEMORY);
+        if abi_v4 {
+            b.ldr_x(13, 21, OFF_V4_RUNSTATE_CTX);
+            b.ldr_x(13, 13, OFF_CTX_MEMORY);
+        } else {
+            b.ldr_x(13, 20, OFF_CTX_MEMORY);
+        }
         b.lsr_w_imm(10, 1, 12);
         b.ldr_x(9, 13, OFF_MEM_FLAT_READ as u32);
         9u32
     };
-    if size == 1 {
+    if abi_v4 {
+        if size == 1 {
+            b.ldr_x_reg_lsl3(11, rtab, 10);
+            b.cmp_x_imm(11, 1);
+            b.b_cond_lbl(CC_LS, fallback_lbl);
+            b.bic_x_imm(11, 11, 1);
+            b.ldrb_uxtw(0, 11, 1);
+        } else {
+            b.and_w_imm(12, 1, 0xFFF);
+            b.ldr_x_reg_lsl3(11, rtab, 10);
+            b.cmp_w_imm(12, 4096 - size);
+            b.ccmp_x_imm(11, 1, 4, CC_LS);
+            b.b_cond_lbl(CC_LS, fallback_lbl);
+            b.bic_x_imm(11, 11, 1);
+            match size {
+                2 => b.ldrh_uxtw(0, 11, 1),
+                4 => b.ldr_w_uxtw(0, 11, 1),
+                _ => unreachable!(),
+            }
+        }
+    } else if size == 1 {
         b.ldr_x_reg_lsl3(11, rtab, 10);
         b.cbz_lbl(1, 11, fallback_lbl);
         b.ldrb_uxtw(0, 11, 1);
@@ -511,7 +557,14 @@ fn emit_try_wr(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: 
     b.cfi_endproc();
 }
 
-fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fast_rtab: bool, sp: Option<SampleSyms>) {
+fn emit_rc_rd(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    size: u32,
+    fast_rtab: bool,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let miss = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
@@ -526,12 +579,38 @@ fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fast_rtab: bool
         b.lsr_w_imm(10, 1, 12);
         19u32
     } else {
-        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+        if abi_v4 {
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.ldr_x(9, 9, OFF_CTX_MEMORY);
+        } else {
+            b.ldr_x(9, 20, OFF_CTX_MEMORY);
+        }
         b.lsr_w_imm(10, 1, 12);
         b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
         9u32
     };
-    if size == 1 {
+    if abi_v4 {
+        if size == 1 {
+            b.ldr_x_reg_lsl3(11, rtab, 10);
+            b.cmp_x_imm(11, 1);
+            b.b_cond_lbl(CC_LS, miss);
+            b.bic_x_imm(11, 11, 1);
+            b.ldrb_uxtw(0, 11, 1);
+        } else {
+            b.and_w_imm(12, 1, 0xFFF);
+            b.ldr_x_reg_lsl3(11, rtab, 10);
+            b.cmp_w_imm(12, 4096 - size);
+            b.ccmp_x_imm(11, 1, 4, CC_LS);
+            b.b_cond_lbl(CC_LS, miss);
+            b.bic_x_imm(11, 11, 1);
+            match size {
+                2 => b.ldrh_uxtw(0, 11, 1),
+                4 => b.ldr_w_uxtw(0, 11, 1),
+                8 => b.ldr_x_uxtw(0, 11, 1),
+                _ => unreachable!(),
+            }
+        }
+    } else if size == 1 {
         b.ldr_x_reg_lsl3(11, rtab, 10);
         b.cbz_lbl(1, 11, miss);
         b.ldrb_uxtw(0, 11, 1);
@@ -556,8 +635,13 @@ fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fast_rtab: bool
     b.cfi_endproc();
 }
 
-fn emit_fault_epilogue_block(b: &mut A64ObjectBuilder, done_lbl: LabelId) {
-    b.ldr_x(9, 20, OFF_CTX_STATS);
+fn emit_fault_epilogue_block(b: &mut A64ObjectBuilder, done_lbl: LabelId, abi_v4: bool) {
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_STATS);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_STATS);
+    }
     b.ldr_x(10, 9, OFF_STATS_MEMORY_FAULTS);
     b.add_x_imm(10, 10, 1);
     b.str_x(10, 9, OFF_STATS_MEMORY_FAULTS);
@@ -568,7 +652,13 @@ fn emit_fault_epilogue_block(b: &mut A64ObjectBuilder, done_lbl: LabelId) {
     b.b_lbl(done_lbl);
 }
 
-fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+fn emit_rd_n(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
@@ -582,16 +672,31 @@ fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     emit_sp_enter(b, sp, 2, Some(0), 32);
     b.stp_w(14, 4, SP, 16);
     b.stp_w(1, 3, SP, 24);
-    b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(0, 0, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    }
     b.bl_sym(c_sym);
     b.tbnz_lbl(0, 32, ok);
     b.ldr_w(4, SP, 20);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+    } else {
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    }
     b.ldp_w(2, 1, SP, 24);
-    emit_fault_epilogue_block(b, done);
+    emit_fault_epilogue_block(b, done, abi_v4);
     b.bind(ok);
     b.ldp_w(14, 4, SP, 16);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
@@ -604,12 +709,39 @@ fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.cfi_endproc();
 }
 
-fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+fn emit_rd64(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
+    if abi_v4 {
+        // ABI-v4 Rank 3 zero-frame boundary-page fast path (handles 64-bit loads on
+        // 0x0FFFF000 stack top / primary_tls with zero C++ call!). Preserves w1/w3/w4/w14.
+        let cpp = b.new_label();
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(13, 9, OFF_CTX_MEMORY);
+        b.lsr_w_imm(10, 1, 12);
+        b.ldr_x(9, 13, OFF_MEM_FLAT_READ as u32);
+        b.and_w_imm(12, 1, 0xFFF);
+        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.cmp_w_imm(12, 4096 - 8);
+        b.ccmp_x_imm(11, 1, 4, CC_LS);
+        b.b_cond_lbl(CC_LS, cpp);
+        b.bic_x_imm(11, 11, 1);
+        b.ldr_x_uxtw(0, 11, 1);
+        b.ldr_x(3, 13, OFF_MEM_RANGE_GEN as u32);
+        b.mov_w(12, WZR);
+        b.movz_w(16, 0x2000, 0);
+        b.ret();
+        b.bind(cpp);
+    }
     b.stp_x_pre(FP, LR, SP, -sh_fs);
     b.cfi_def_cfa_offset(sh_fs as u32);
     b.cfi_offset(FP, -sh_fs);
@@ -618,18 +750,33 @@ fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     emit_sp_enter(b, sp, 2, Some(0), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
-    b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(0, 0, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    }
     b.bl_sym(c_sym);
     b.cbnz_lbl(0, 1, ok);
     b.lsr_x_imm(2, 1, 32);
     b.ldr_w(4, SP, 24);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+    } else {
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    }
     b.ldr_w(1, SP, 20);
-    emit_fault_epilogue_block(b, done);
+    emit_fault_epilogue_block(b, done, abi_v4);
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
@@ -642,7 +789,13 @@ fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.cfi_endproc();
 }
 
-fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+fn emit_wr_n(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
@@ -656,16 +809,31 @@ fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     emit_sp_enter(b, sp, 3, Some(1), 32);
     b.stp_w(14, 4, SP, 16);
     b.stp_w(1, 3, SP, 24);
-    b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(0, 0, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    }
     b.bl_sym(c_sym);
     b.cbnz_lbl(0, 0, ok);
     b.ldr_w(4, SP, 20);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+    } else {
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    }
     b.ldp_w(2, 1, SP, 24);
-    emit_fault_epilogue_block(b, done);
+    emit_fault_epilogue_block(b, done, abi_v4);
     b.bind(ok);
     b.ldp_w(14, 4, SP, 16);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_x(11, XZR);
     b.mov_w(12, WZR);
@@ -679,7 +847,13 @@ fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.cfi_endproc();
 }
 
-fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+fn emit_wr64(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
@@ -693,18 +867,33 @@ fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     emit_sp_enter(b, sp, 3, Some(1), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
-    b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(0, 0, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    }
     b.bl_sym(c_sym);
     b.tbnz_lbl(0, 32, ok);
     b.mov_w(2, 0);
     b.ldr_w(4, SP, 24);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+    } else {
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    }
     b.ldr_w(1, SP, 20);
-    emit_fault_epilogue_block(b, done);
+    emit_fault_epilogue_block(b, done, abi_v4);
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
@@ -717,7 +906,13 @@ fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.cfi_endproc();
 }
 
-fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+fn emit_ldm(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let cpp = b.new_label();
     let loop_lbl = b.new_label();
@@ -735,13 +930,46 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     b.lsr_w_imm(10, 1, 12);
     b.add_w_imm(11, 10, 1);
     b.tbnz_lbl(11, 20, cpp); // p0 == 0xFFFFF => p1 out of bounds / 32-bit wrap
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
-    b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
-    b.ldr_x_reg_lsl3(12, 9, 10);
-    b.cbz_lbl(1, 12, cpp);
-    b.ldr_x_reg_lsl3(13, 9, 11);
-    b.cbz_lbl(1, 13, cpp);
-    // Both p0 and p1 are fast-readable; zero faults possible.
+    if abi_v4 {
+        let p0_only = b.new_label();
+        let cnt_loop = b.new_label();
+        let pages_ok = b.new_label();
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+        b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
+        b.ldr_x_reg_lsl3(12, 9, 10);
+        b.cmp_x_imm(12, 1);
+        b.b_cond_lbl(CC_LS, cpp);
+        b.ldr_x_reg_lsl3(13, 9, 11);
+        b.cmp_x_imm(13, 1);
+        b.b_cond_lbl(CC_LS, p0_only);
+        b.bic_x_imm(13, 13, 1);
+        b.b_lbl(pages_ok);
+        // Single-page boundary LDM (e.g. POP on 0x0FFFF000 stack top where p1 is unmapped):
+        // verify `(w1 & 0xfff) + popcount(w2) * 4 <= 4096` before mutating [x21].
+        b.bind(p0_only);
+        b.mov_w(13, WZR);
+        b.mov_w(16, 2);
+        b.bind(cnt_loop);
+        b.add_w_imm(13, 13, 4);
+        b.sub_w_imm(9, 16, 1);
+        b.and_w(16, 16, 9);
+        b.cbnz_lbl(0, 16, cnt_loop);
+        b.and_w_imm(9, 1, 0xFFF);
+        b.add_w(9, 9, 13);
+        b.cmp_w_imm(9, 4096);
+        b.b_cond_lbl(CC_HI, cpp);
+        b.bind(pages_ok);
+        b.bic_x_imm(12, 12, 1);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+        b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
+        b.ldr_x_reg_lsl3(12, 9, 10);
+        b.cbz_lbl(1, 12, cpp);
+        b.ldr_x_reg_lsl3(13, 9, 11);
+        b.cbz_lbl(1, 13, cpp);
+    }
+    // Both p0 and p1 are fast-readable (or LDM stays strictly inside p0); zero faults possible.
     b.lsl_w_imm(11, 11, 12); // w11 = page1_va
     b.mov_w(15, 1);          // w15 = cur_va
     b.mov_w(16, 2);          // w16 = remaining regMask
@@ -763,7 +991,12 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     b.sub_w_imm(9, 16, 1);
     b.and_w(16, 16, 9);
     b.cbnz_lbl(0, 16, loop_lbl);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
@@ -778,19 +1011,34 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     emit_sp_enter(b, sp, 5, Some(2), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
-    b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(0, 0, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    }
     b.mov_x(3, 21);
     b.bl_sym(c_sym);
     b.tbnz_lbl(0, 32, ok);
     b.mov_w(2, 0);
     b.ldr_w(4, SP, 24);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+    } else {
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    }
     b.ldr_w(1, SP, 20);
-    emit_fault_epilogue_block(b, done);
+    emit_fault_epilogue_block(b, done, abi_v4);
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
@@ -803,7 +1051,13 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     b.cfi_endproc();
 }
 
-fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+fn emit_stm(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    sp: Option<SampleSyms>,
+    abi_v4: bool,
+) {
     let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let cpp = b.new_label();
     let loop_lbl = b.new_label();
@@ -903,20 +1157,35 @@ fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     emit_sp_enter(b, sp, 6, Some(3), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
-    b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(0, 0, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(0, 20, OFF_CTX_MEMORY);
+    }
     b.add_w_imm(3, 3, 8);
     b.mov_x(4, 21);
     b.bl_sym(c_sym);
     b.tbnz_lbl(0, 32, ok);
     b.mov_w(2, 0);
     b.ldr_w(4, SP, 24);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+    } else {
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+    }
     b.ldr_w(1, SP, 20);
-    emit_fault_epilogue_block(b, done);
+    emit_fault_epilogue_block(b, done, abi_v4);
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
@@ -935,10 +1204,11 @@ fn emit_vfp_helper(
     c_sym: SymId,
     mode: u32,
     sp: Option<SampleSyms>,
+    abi_v4: bool,
 ) {
     // AZ2 + BH2: Allocate 96 bytes:
     //   [sp, #0..16]  = saved FP/LR
-    //   [sp, #16..24] = temporary Sm3dlWholeAotFrame{Guest = x23}
+    //   [sp, #16..24] = temporary Sm3dlWholeAotFrame{Guest = x23} (v3 only)
     //   [sp, #24..32] = optional sampler previous-PC slot
     //   [sp, #32..96] = saved caller-saved cache regs (x5, x6, x7, x8, x15, x16, x17) + raw insn (x0)
     // VFP Data Processing (`(raw & 0x0F00_0E10) == 0x0E00_0A00 && (raw >> 28) != 0xF`) never
@@ -959,19 +1229,35 @@ fn emit_vfp_helper(
     b.stp_x(15, 16, SP, 64);
     b.stp_x(17, 0, SP, 80);
     emit_sp_enter(b, sp, 0, Some(4), 24);
-    b.str_x(23, SP, 16);
-    b.add_x_imm(2, SP, 16);
-    b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-    b.mov_x(3, 20);
-    b.mov_x(4, 21);
-    if mode == 0 {
-        b.mov_w(5, WZR);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+        b.mov_x(2, 21);
+        if mode == 0 {
+            b.mov_w(3, WZR);
+        } else {
+            b.movz_w(3, mode, 0);
+        }
     } else {
-        b.movz_w(5, mode, 0);
+        b.str_x(23, SP, 16);
+        b.add_x_imm(2, SP, 16);
+        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+        b.mov_x(3, 20);
+        b.mov_x(4, 21);
+        if mode == 0 {
+            b.mov_w(5, WZR);
+        } else {
+            b.movz_w(5, mode, 0);
+        }
     }
     b.bl_sym(c_sym);
     b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    if abi_v4 {
+        b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(9, 9, OFF_CTX_MEMORY);
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    }
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.ldp_x(5, 6, SP, 32);
     b.ldp_x(7, 8, SP, 48);
@@ -1000,10 +1286,10 @@ fn emit_vfp_helper(
 
 /// AI2: Aligned two-page VLDM/VPOP leaf fast path (zero stack frame, zero C++ call).
 /// Inputs: `w1` = guest addr, `w2` = word count (1..=32), `w10` = `OFF_GUEST_VFP + first*4`,
-/// `x20` = context, `x23` = GuestState.
+/// v3: `x20` = context, `x23` = GuestState; v4: `x21` = Sm3dlAotRunState.
 /// Preserves `x3, w4, w14, x20..x24, s0..s31`. Returns `w12 = 0` on success, `1` on bailout
 /// (with zero GuestState modifications on bailout).
-fn emit_vldm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
+fn emit_vldm_fast(b: &mut A64ObjectBuilder, lbl: LabelId, abi_v4: bool) {
     let bail = b.new_label();
     let loop_lbl = b.new_label();
     b.bind(lbl);
@@ -1013,16 +1299,40 @@ fn emit_vldm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
     b.lsr_w_imm(9, 1, 12);
     b.add_w_imm(11, 9, 1);
     b.tbnz_lbl(11, 20, bail); // p0 == 0xFFFFF => wrap/OOB
-    b.ldr_x(15, 20, OFF_CTX_MEMORY);
-    b.ldr_x(16, 15, OFF_MEM_FLAT_READ as u32);
-    b.ldr_x_reg_lsl3(12, 16, 9);
-    b.cbz_lbl(1, 12, bail);
-    b.ldr_x_reg_lsl3(13, 16, 11);
-    b.cbz_lbl(1, 13, bail);
-    // Both p0 and p1 are fast-readable; zero faults possible.
-    b.lsl_w_imm(11, 11, 12);      // w11 = page1_va
-    b.add_x_uxtw(16, 23, 10, 0);  // x16 = &GuestState.vfp[first]
-    b.mov_w(10, 1);               // w10 = cur_va
+    if abi_v4 {
+        let p0_only = b.new_label();
+        let pages_ok = b.new_label();
+        b.ldr_x(15, 21, OFF_V4_RUNSTATE_CTX);
+        b.ldr_x(15, 15, OFF_CTX_MEMORY);
+        b.ldr_x(16, 15, OFF_MEM_FLAT_READ as u32);
+        b.ldr_x_reg_lsl3(12, 16, 9);
+        b.cmp_x_imm(12, 1);
+        b.b_cond_lbl(CC_LS, bail);
+        b.ldr_x_reg_lsl3(13, 16, 11);
+        b.cmp_x_imm(13, 1);
+        b.b_cond_lbl(CC_LS, p0_only);
+        b.bic_x_imm(13, 13, 1);
+        b.b_lbl(pages_ok);
+        // Single-page boundary VLDM/VPOP (e.g. 0x0FFFF000 stack top where p1 is unmapped).
+        b.bind(p0_only);
+        b.and_w_imm(9, 1, 0xFFF);
+        b.add_w_sh(9, 9, 2, ShiftKind::Lsl, 2);
+        b.cmp_w_imm(9, 4096);
+        b.b_cond_lbl(CC_HI, bail);
+        b.bind(pages_ok);
+        b.bic_x_imm(12, 12, 1);
+    } else {
+        b.ldr_x(15, 20, OFF_CTX_MEMORY);
+        b.ldr_x(16, 15, OFF_MEM_FLAT_READ as u32);
+        b.ldr_x_reg_lsl3(12, 16, 9);
+        b.cbz_lbl(1, 12, bail);
+        b.ldr_x_reg_lsl3(13, 16, 11);
+        b.cbz_lbl(1, 13, bail);
+    }
+    // Both p0 and p1 are fast-readable (or VLDM stays inside p0); zero faults possible.
+    b.lsl_w_imm(11, 11, 12);                              // w11 = page1_va
+    b.add_x_uxtw(16, if abi_v4 { 21 } else { 23 }, 10, 0); // x16 = &GuestState.vfp[first]
+    b.mov_w(10, 1);                                       // w10 = cur_va
     b.bind(loop_lbl);
     b.cmp_w(10, 11);
     b.csel_x(9, 12, 13, CC_LO);
@@ -1044,11 +1354,11 @@ fn emit_vldm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
 
 /// AI2: Aligned two-page VSTM/VPUSH leaf fast path (zero stack frame, zero C++ call).
 /// Inputs: `w1` = guest addr, `w2` = word count (1..=32), `w10` = `OFF_GUEST_VFP + first*4`,
-/// `x22` = `&mFastPageGroups[0]`, `x23` = GuestState (promoted lanes in range already flushed).
+/// `x22` = `&mFastPageGroups[0]`, v3: `x23` = GuestState, v4: `x21` = Sm3dlAotRunState.
 /// Preserves `w4, w14, x20..x24, s0..s31` (and `x3` on bailout; updates `mRangeGeneration`
 /// + per-page `WriteGeneration` and restores hoisted `x3` on success).
 /// Returns `w12 = 0` on success, `1` on bailout (zero guest memory written on bailout).
-fn emit_vstm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
+fn emit_vstm_fast(b: &mut A64ObjectBuilder, lbl: LabelId, abi_v4: bool) {
     let bail = b.new_label();
     let loop_lbl = b.new_label();
     let p1_lbl = b.new_label();
@@ -1085,7 +1395,7 @@ fn emit_vstm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
     b.movz_w(11, 4096, 0);
     b.sub_w(11, 11, 9);
     b.lsr_w_imm(11, 11, 2);      // w11 = words remaining on p0 (1..1024)
-    b.add_x_uxtw(1, 23, 10, 0);  // x1 = &GuestState.vfp[first]
+    b.add_x_uxtw(1, if abi_v4 { 21 } else { 23 }, 10, 0); // x1 = &GuestState.vfp[first]
     b.mov_w(0, WZR);             // x0 = k1 words written to p0
     b.mov_w(10, WZR);            // x10 = k2 words written to p1
     b.bind(loop_lbl);
@@ -1273,10 +1583,15 @@ fn emit_za_vmla_vmls(b: &mut A64ObjectBuilder, lbl: LabelId, is_vmla: bool, sp: 
 
 /// Emit shard-0 fast-ABI indirect dispatch & outer-loop helpers:
 /// `sm3dl_afast_indirect`, `sm3dl_afast_tail_indirect`, `sm3dl_afast_run_loop`, `sm3dl_afast_call_one`.
-pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool) {
+pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool, abi_version: u32) {
+    let abi_v4 = abi_version >= 4;
     let sym_fcache = b.intern_sym("gSm3dlAotFastEntryCache");
     let sym_find = b.intern_sym("sm3dl_afast_find_entry");
-    let sym_ext = b.intern_sym("sm3dl_asm_call_external");
+    let sym_ext = b.intern_sym(if abi_v4 {
+        "sm3dl_asm_v4_call_external"
+    } else {
+        "sm3dl_asm_call_external"
+    });
     let sp = if sample_profile {
         Some(SampleSyms {
             pc: b.intern_sym("gSm3dlAotSamplePc"),
@@ -1366,18 +1681,30 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cfi_offset(LR, -(ext_fs - 8));
         b.mov_sp(FP, SP);
         emit_sp_enter(b, sp, 12, None, 24);
-        b.str_x(23, SP, 16);
-        b.add_x_imm(2, SP, 16);
-        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.mov_w(1, 3);
-        b.mov_x(0, 20);
-        b.mov_x(3, 21);
+        if abi_v4 {
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+            b.mov_w(1, 3);
+            b.mov_x(0, 21);
+        } else {
+            b.str_x(23, SP, 16);
+            b.add_x_imm(2, SP, 16);
+            b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            b.mov_w(1, 3);
+            b.mov_x(0, 20);
+            b.mov_x(3, 21);
+        }
         b.bl_sym(sym_ext);
         b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
         b.cbnz_lbl(0, 0, ext_done);
         b.orr_x_imm(0, 0, 1);
         b.bind(ext_done);
-        b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        if abi_v4 {
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+        } else {
+            b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        }
         emit_sp_leave(b, sp, 24);
         b.ldp_x_post(FP, LR, SP, ext_fs);
         b.cfi_def_cfa_offset(0);
@@ -1464,31 +1791,58 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_run_loop", true);
         b.cfi_startproc();
-        // AY1/AZ2: Pin x19 = flat_read_table, x22 = memory + OFF_MEM_FAST_GROUPS, x23 = frame->guest
-        // once at outer entry; hold stop_pc in w26 across loop iterations (no frame register needed!).
-        b.stp_x_pre(FP, LR, SP, -96);
-        b.cfi_def_cfa_offset(96);
-        b.cfi_offset(FP, -96);
-        b.cfi_offset(LR, -88);
-        b.mov_sp(FP, SP);
-        b.stp_x(19, 20, SP, 16);
-        b.cfi_offset(19, -80);
-        b.cfi_offset(20, -72);
-        b.stp_x(21, 22, SP, 32);
-        b.cfi_offset(21, -64);
-        b.cfi_offset(22, -56);
-        b.stp_x(23, 26, SP, 48);
-        b.cfi_offset(23, -48);
-        b.cfi_offset(26, -40);
-        b.mov_x(20, 1);
-        b.mov_x(21, 2);
-        b.mov_w(26, 4);
-        b.mov_x(11, 5);
-        b.ldr_x(23, 0, 0);
-        b.ldr_x(9, 20, OFF_CTX_MEMORY);
-        b.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
-        b.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
-        b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        let (rl_fs, miss_x0_off, miss_w3_off) = if abi_v4 {
+            // ABI-v4 Rank 4: x20 and x23 are free callee-saved GPRs (not clobbered here).
+            // Pin x19 = flat_read_table, x21 = &runState, x22 = runState->WriteTableBase,
+            // hold stop_pc in w26 across loop iterations.
+            b.stp_x_pre(FP, LR, SP, -80);
+            b.cfi_def_cfa_offset(80);
+            b.cfi_offset(FP, -80);
+            b.cfi_offset(LR, -72);
+            b.mov_sp(FP, SP);
+            b.stp_x(19, 21, SP, 16);
+            b.cfi_offset(19, -64);
+            b.cfi_offset(21, -56);
+            b.stp_x(22, 26, SP, 32);
+            b.cfi_offset(22, -48);
+            b.cfi_offset(26, -40);
+            b.mov_x(21, 2);
+            b.mov_w(26, 4);
+            b.mov_x(11, 5);
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.ldr_x(10, 9, OFF_CTX_MEMORY);
+            b.ldr_x(19, 10, OFF_MEM_FLAT_READ as u32);
+            b.ldr_x(22, 21, OFF_V4_RUNSTATE_WRITE_TABLE);
+            b.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+            (80i32, 48i32, 64i32)
+        } else {
+            // AY1/AZ2: Pin x19 = flat_read_table, x22 = memory + OFF_MEM_FAST_GROUPS, x23 = frame->guest
+            // once at outer entry; hold stop_pc in w26 across loop iterations (no frame register needed!).
+            b.stp_x_pre(FP, LR, SP, -96);
+            b.cfi_def_cfa_offset(96);
+            b.cfi_offset(FP, -96);
+            b.cfi_offset(LR, -88);
+            b.mov_sp(FP, SP);
+            b.stp_x(19, 20, SP, 16);
+            b.cfi_offset(19, -80);
+            b.cfi_offset(20, -72);
+            b.stp_x(21, 22, SP, 32);
+            b.cfi_offset(21, -64);
+            b.cfi_offset(22, -56);
+            b.stp_x(23, 26, SP, 48);
+            b.cfi_offset(23, -48);
+            b.cfi_offset(26, -40);
+            b.mov_x(20, 1);
+            b.mov_x(21, 2);
+            b.mov_w(26, 4);
+            b.mov_x(11, 5);
+            b.ldr_x(23, 0, 0);
+            b.ldr_x(9, 20, OFF_CTX_MEMORY);
+            b.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
+            b.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
+            b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            (96i32, 64i32, 80i32)
+        };
         b.bind(run_call_entry);
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
@@ -1529,13 +1883,13 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_EQ, done_zero_x1);
         b.bind(miss);
-        b.stp_x(0, 1, SP, 64);
-        b.stp_w(3, 4, SP, 80);
+        b.stp_x(0, 1, SP, miss_x0_off);
+        b.stp_w(3, 4, SP, miss_w3_off);
         b.mov_w(0, 3);
         b.bl_sym(sym_find);
         b.mov_x(11, 0);
-        b.ldp_x(0, 1, SP, 64);
-        b.ldp_w(3, 4, SP, 80);
+        b.ldp_x(0, 1, SP, miss_x0_off);
+        b.ldp_w(3, 4, SP, miss_w3_off);
         b.cbnz_lbl(1, 11, run_call_entry);
         b.bind(done_zero_x1);
         b.mov_x(1, XZR);
@@ -1545,11 +1899,18 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
             b.add_lo12_sym(9, 9, s.pc);
             b.str_w(WZR, 9, 0);
         }
-        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.ldp_x(23, 26, SP, 48);
-        b.ldp_x(21, 22, SP, 32);
-        b.ldp_x(19, 20, SP, 16);
-        b.ldp_x_post(FP, LR, SP, 96);
+        if abi_v4 {
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+            b.ldp_x(22, 26, SP, 32);
+            b.ldp_x(19, 21, SP, 16);
+        } else {
+            b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            b.ldp_x(23, 26, SP, 48);
+            b.ldp_x(21, 22, SP, 32);
+            b.ldp_x(19, 20, SP, 16);
+        }
+        b.ldp_x_post(FP, LR, SP, rl_fs);
         b.cfi_def_cfa_offset(0);
         b.ret();
         b.cfi_endproc();
@@ -1561,30 +1922,55 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_call_one", true);
         b.cfi_startproc();
-        b.stp_x_pre(FP, LR, SP, -64);
-        b.cfi_def_cfa_offset(64);
-        b.cfi_offset(FP, -64);
-        b.cfi_offset(LR, -56);
-        b.mov_sp(FP, SP);
-        b.stp_x(19, 20, SP, 16);
-        b.cfi_offset(19, -48);
-        b.cfi_offset(20, -40);
-        b.stp_x(21, 22, SP, 32);
-        b.cfi_offset(21, -32);
-        b.cfi_offset(22, -24);
-        b.str_x(23, SP, 48);
-        b.cfi_offset(23, -16);
-        b.mov_x(20, 1);
-        b.mov_x(21, 2);
-        b.ldr_x(23, 0, 0);
-        b.ldr_x(9, 20, OFF_CTX_MEMORY);
-        b.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
-        b.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
-        b.ldr_w(12, 4, 4);
-        b.ldr_x(16, 4, 8);
-        b.cmp_w(12, 3);
-        b.cset_w(0, CC_NE);
-        b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        let co_fs = if abi_v4 {
+            b.stp_x_pre(FP, LR, SP, -48);
+            b.cfi_def_cfa_offset(48);
+            b.cfi_offset(FP, -48);
+            b.cfi_offset(LR, -40);
+            b.mov_sp(FP, SP);
+            b.stp_x(19, 21, SP, 16);
+            b.cfi_offset(19, -32);
+            b.cfi_offset(21, -24);
+            b.str_x(22, SP, 32);
+            b.cfi_offset(22, -16);
+            b.mov_x(21, 2);
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.ldr_x(10, 9, OFF_CTX_MEMORY);
+            b.ldr_x(19, 10, OFF_MEM_FLAT_READ as u32);
+            b.ldr_x(22, 21, OFF_V4_RUNSTATE_WRITE_TABLE);
+            b.ldr_w(12, 4, 4);
+            b.ldr_x(16, 4, 8);
+            b.cmp_w(12, 3);
+            b.cset_w(0, CC_NE);
+            b.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+            48i32
+        } else {
+            b.stp_x_pre(FP, LR, SP, -64);
+            b.cfi_def_cfa_offset(64);
+            b.cfi_offset(FP, -64);
+            b.cfi_offset(LR, -56);
+            b.mov_sp(FP, SP);
+            b.stp_x(19, 20, SP, 16);
+            b.cfi_offset(19, -48);
+            b.cfi_offset(20, -40);
+            b.stp_x(21, 22, SP, 32);
+            b.cfi_offset(21, -32);
+            b.cfi_offset(22, -24);
+            b.str_x(23, SP, 48);
+            b.cfi_offset(23, -16);
+            b.mov_x(20, 1);
+            b.mov_x(21, 2);
+            b.ldr_x(23, 0, 0);
+            b.ldr_x(9, 20, OFF_CTX_MEMORY);
+            b.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
+            b.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
+            b.ldr_w(12, 4, 4);
+            b.ldr_x(16, 4, 8);
+            b.cmp_w(12, 3);
+            b.cset_w(0, CC_NE);
+            b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            64i32
+        };
         b.blr(16);
         // CH1: Expand compact `x0 == 0` normal leaf return and zero `x1` for `kind <= 1`.
         let got_x0 = b.new_label();
@@ -1595,11 +1981,18 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.and_w_imm(9, 0, 0xFF);
         b.cmp_w_imm(9, 1);
         b.csel_x(1, XZR, 1, CC_LS);
-        b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.ldr_x(23, SP, 48);
-        b.ldp_x(21, 22, SP, 32);
-        b.ldp_x(19, 20, SP, 16);
-        b.ldp_x_post(FP, LR, SP, 64);
+        if abi_v4 {
+            b.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            b.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+            b.ldr_x(22, SP, 32);
+            b.ldp_x(19, 21, SP, 16);
+        } else {
+            b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            b.ldr_x(23, SP, 48);
+            b.ldp_x(21, 22, SP, 32);
+            b.ldp_x(19, 20, SP, 16);
+        }
+        b.ldp_x_post(FP, LR, SP, co_fs);
         b.cfi_def_cfa_offset(0);
         b.ret();
         b.cfi_endproc();

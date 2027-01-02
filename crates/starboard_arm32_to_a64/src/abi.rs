@@ -22,6 +22,23 @@ pub const OFF_STATE_FLAG_C: u32 = 62;
 pub const OFF_STATE_FLAG_V: u32 = 63;
 pub const OFF_STATE_PRESERVED_CPSR: u32 = 72;
 
+// ABI-v4 unified Sm3dlAotRunState offsets (x21 base, sizeof == 256).
+// GuestState occupies +0..+223 (exact same offsets as v3 [x23, #off] for r[0..14],
+// fpscr, tpidr, vfp[0..31], exclusive_*).
+pub const OFF_V4_STATE_FLAG_N: u32 = 224;
+pub const OFF_V4_STATE_FLAG_Z: u32 = 225;
+pub const OFF_V4_STATE_FLAG_C: u32 = 226;
+pub const OFF_V4_STATE_FLAG_V: u32 = 227;
+pub const OFF_V4_STATE_PRESERVED_CPSR: u32 = 232;
+pub const OFF_V4_RUNSTATE_CTX: u32 = 240;
+pub const OFF_V4_RUNSTATE_WRITE_TABLE: u32 = 248;
+
+// Sm3dlRustAotPluginV1::Flags capability bits.
+pub const RUST_AOT_FLAG_NATIVE_VFP: u32 = 1 << 0;
+pub const RUST_AOT_FLAG_SAMPLE_PROFILE: u32 = 1 << 1;
+pub const RUST_AOT_FLAG_NO_ENTRY_POINTS_ARRAY: u32 = 1 << 2;
+pub const RUST_AOT_FLAG_FLAT_WRITE_1G: u32 = 1 << 3;
+
 pub const OFF_CTX_MEMORY: u32 = 0;
 pub const OFF_CTX_STATS: u32 = 16;
 pub const OFF_STATS_DIRECT_CALLS: u32 = 8;

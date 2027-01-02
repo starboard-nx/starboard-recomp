@@ -608,6 +608,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn and_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 0, rd, rn, imm as u64).unwrap()); }
     #[inline] fn bic_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.and_w_imm(rd, rn, !imm); }
     #[inline] fn and_x_imm(&mut self, rd: u32, rn: u32, imm: u64) { self.word(enc_logical_imm(1, 0, rd, rn, imm).unwrap()); }
+    #[inline] fn bic_x_imm(&mut self, rd: u32, rn: u32, imm: u64) { self.and_x_imm(rd, rn, !imm); }
     #[inline] fn orr_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 1, rd, rn, imm as u64).unwrap()); }
     #[inline] fn orr_x_imm(&mut self, rd: u32, rn: u32, imm: u64) { self.word(enc_logical_imm(1, 1, rd, rn, imm).unwrap()); }
     #[inline] fn eor_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 2, rd, rn, imm as u64).unwrap()); }

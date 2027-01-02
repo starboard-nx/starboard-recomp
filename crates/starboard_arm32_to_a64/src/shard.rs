@@ -15,7 +15,10 @@ use starboard_a64_elf::et_dyn::{link_aarch64_et_dyn, LinkedEtDynStats};
 use starboard_a64_elf::fxhash::{fx_map_cap, fx_set, FxHashMap, FxHashSet};
 use starboard_arm32::sha256::sha256_hex;
 
-use crate::abi::{fast_execute_symbol, ExternalAccess};
+use crate::abi::{
+    fast_execute_symbol, ExternalAccess, RUST_AOT_FLAG_NATIVE_VFP,
+    RUST_AOT_FLAG_NO_ENTRY_POINTS_ARRAY, RUST_AOT_FLAG_SAMPLE_PROFILE,
+};
 use crate::emit_ops::{A64EmitExt, CC_NE, XZR};
 use crate::emitter::{EmitConfig, FnEmitter, ShardContext, ShardScratch};
 use crate::helpers::emit_fast_dispatch_helpers;
@@ -141,6 +144,13 @@ pub struct SwitchPluginOutput {
     pub elf_stats: LinkedEtDynStats,
 }
 
+fn validate_abi_version(abi_version: u32) -> Result<(), String> {
+    if abi_version != 3 && abi_version != 4 {
+        return Err(format!("unsupported AOT ABI version {abi_version} (expected 3 or 4)"));
+    }
+    Ok(())
+}
+
 /// Compile a single shard of functions into an in-memory `CompiledObjectUnit`.
 fn compile_shard_to_unit(
     shard_idx: usize,
@@ -151,6 +161,7 @@ fn compile_shard_to_unit(
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
 ) -> Result<(CompiledObjectUnit, FxHashSet<u32>), String> {
+    validate_abi_version(ctx.cfg.abi_version)?;
     let mut obj = A64ObjectBuilder::with_capacity_hint(estimated_insns, indices.len());
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
@@ -165,7 +176,7 @@ fn compile_shard_to_unit(
     scratch.flush_cold_chunk(&mut obj);
 
     // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
-    scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
+    scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile, ctx.cfg.abi_version);
 
     // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled,
     // plus optional binary dispatch tables (.data.rel.ro + .rodata) for `.o` builds.
@@ -174,7 +185,7 @@ fn compile_shard_to_unit(
             if scratch.hot_cold.enabled {
                 obj.align(4096);
             }
-            emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
+            emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile, ctx.cfg.abi_version);
         }
         if let Some(dt) = dispatch_tables {
             emit_dispatch_tables_elf(&mut obj, functions, dt, emit_fast_dispatch);
@@ -194,6 +205,7 @@ pub fn compile_shard_to_elf(
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
 ) -> Result<(Vec<u8>, FxHashSet<u32>), String> {
+    validate_abi_version(ctx.cfg.abi_version)?;
     let est_insns: usize = indices.iter().map(|&i| functions[i].insn_count()).sum();
     let mut obj = A64ObjectBuilder::with_capacity_hint(est_insns, indices.len());
     obj.resolve_hidden_intra_section = true;
@@ -206,14 +218,14 @@ pub fn compile_shard_to_elf(
     }
 
     scratch.flush_cold_chunk(&mut obj);
-    scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
+    scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile, ctx.cfg.abi_version);
 
     if shard_idx == 0 {
         if emit_fast_dispatch {
             if scratch.hot_cold.enabled {
                 obj.align(4096);
             }
-            emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
+            emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile, ctx.cfg.abi_version);
         }
         if let Some(dt) = dispatch_tables {
             emit_dispatch_tables_elf(&mut obj, functions, dt, emit_fast_dispatch);
@@ -232,7 +244,10 @@ fn build_rust_switch_plugin_unit(
     data: &DispatchTableData,
     native_vfp: bool,
     sample_profile: bool,
+    abi_version: u32,
 ) -> Result<CompiledObjectUnit, String> {
+    validate_abi_version(abi_version)?;
+    let is_v4 = abi_version >= 4;
     let mut obj = A64ObjectBuilder::new();
     obj.resolve_hidden_intra_section = true;
 
@@ -263,18 +278,24 @@ fn build_rust_switch_plugin_unit(
         None
     };
 
-    // 2. `.rodata`: sorted entry points, 4 KiB page directory, compact 12-byte dispatch entries.
+    // 2. `.rodata`: sorted entry points (v3 only; omitted in v4 Appendix #1),
+    // 4 KiB page directory, compact 12-byte dispatch entries.
     obj.switch_rodata();
-    obj.align(4);
-    let sym_ep = obj.define_object_sym("gSm3dlRustAotEntryPoints", true);
-    if data.entries.is_empty() {
-        obj.emit_data_u32(0);
-    } else {
-        for &(pc, _owner) in &data.entries {
-            obj.emit_data_u32(pc);
+    let sym_ep = if !is_v4 {
+        obj.align(4);
+        let sym_ep = obj.define_object_sym("gSm3dlRustAotEntryPoints", true);
+        if data.entries.is_empty() {
+            obj.emit_data_u32(0);
+        } else {
+            for &(pc, _owner) in &data.entries {
+                obj.emit_data_u32(pc);
+            }
         }
-    }
-    obj.end_sym_size(sym_ep);
+        obj.end_sym_size(sym_ep);
+        Some(sym_ep)
+    } else {
+        None
+    };
 
     obj.align(4);
     let sym_pages = obj.define_object_sym("gSm3dlRustAotDispatchPageOffsets", true);
@@ -341,17 +362,23 @@ fn build_rust_switch_plugin_unit(
     obj.switch_data_rel_ro();
     obj.align(8);
     let sym_desc = obj.define_object_sym("gSm3dlRustAotPluginDescriptor", true);
-    let flags: u32 = (if native_vfp { 1 } else { 0 }) | (if sample_profile { 2 } else { 0 });
+    let flags: u32 = (if native_vfp { RUST_AOT_FLAG_NATIVE_VFP } else { 0 })
+        | (if sample_profile { RUST_AOT_FLAG_SAMPLE_PROFILE } else { 0 })
+        | (if is_v4 { RUST_AOT_FLAG_NO_ENTRY_POINTS_ARRAY } else { 0 });
     obj.emit_data_u32(1); // AbiVersion = kSm3dlRustAotPluginAbiV1
     obj.emit_data_u32(160); // StructSize = sizeof(Sm3dlRustAotPluginV1)
     obj.emit_data_u32(2); // WholeAotAbiVersion = kSm3dlWholeAotPluginAbiV2
-    obj.emit_data_u32(3); // MemoryWriteObservationVersion = 3
+    obj.emit_data_u32(abi_version); // MemoryWriteObservationVersion (3 or 4)
     obj.emit_data_u32(flags);
     obj.emit_data_u32(data.page_shift);
     obj.emit_data_u32(data.base_page);
     obj.emit_data_u32(data.last_page);
     obj.emit_relative_base(0); // PluginBase
-    obj.emit_abs64_sym(sym_ep, 0); // EntryPoints
+    if let Some(sym_ep) = sym_ep {
+        obj.emit_abs64_sym(sym_ep, 0); // EntryPoints
+    } else {
+        obj.emit_u64(0); // EntryPoints omitted in ABI-v4 (Appendix #1)
+    }
     obj.emit_u64(data.entries.len() as u64); // EntryPointCount
     obj.emit_abs64_sym(sym_entries, 0); // DispatchEntries
     obj.emit_abs64_sym(sym_pages, 0); // DispatchPageOffsets
@@ -405,6 +432,7 @@ pub fn compile_program_to_switch_plugin(
     out_path: &Path,
     opts: &CompileOptions,
 ) -> Result<SwitchPluginOutput, String> {
+    validate_abi_version(opts.emit.abi_version)?;
     if opts.emit.block_entry_hooks || !opts.emit.lean_stats || !opts.emit.fast_indirect {
         return Err(
             "direct Switch plugin emission requires fast-ABI mode (no block-entry hooks, lean stats, fast indirect)".into(),
@@ -460,6 +488,7 @@ pub fn compile_program_to_switch_plugin(
                 &dispatch_data,
                 native_vfp,
                 cfg.sample_profile,
+                cfg.abi_version,
             );
             let buckets = partition_shards_contiguous(functions, shard_count);
             let shard_weights: Vec<usize> = buckets
@@ -494,6 +523,7 @@ pub fn compile_program_to_switch_plugin(
             &dispatch_data,
             native_vfp,
             cfg.sample_profile,
+            cfg.abi_version,
         );
         let buckets = partition_shards_contiguous(functions, shard_count);
         let shard_weights: Vec<usize> = buckets
@@ -689,6 +719,7 @@ pub fn compile_program_to_dir(
     out_dir: &Path,
     opts: &CompileOptions,
 ) -> Result<CompileOutput, String> {
+    validate_abi_version(opts.emit.abi_version)?;
     fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir {}: {e}", out_dir.display()))?;
 
     let mut cfg = opts.emit;
@@ -6806,7 +6837,7 @@ mod tests {
         // `sm3dl_afast_run_loop` uses `and w0, w11, #1` (0x1200_0160), while `sm3dl_afast_indirect` and
         // `sm3dl_afast_tail_indirect` both reject bit-0 resume entries and pass `mov w0, wzr` (0x2A1F_03E0).
         let mut hb = starboard_a64_elf::A64ObjectBuilder::new();
-        crate::helpers::emit_fast_dispatch_helpers(&mut hb, false);
+        crate::helpers::emit_fast_dispatch_helpers(&mut hb, false, 3);
         let elf_ind = hb.finish_elf64().unwrap();
         let w_ind: Vec<u32> = elf_ind.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let csel_cnt = w_ind.iter().filter(|&&w| w == 0x9A8C_016B).count();
@@ -13383,7 +13414,7 @@ mod tests {
 
         // CI1a: Plugin `.bss` `gSm3dlAotFastEntryCache` must be 4096-byte aligned.
         let dt = build_dispatch_table_data(&funcs);
-        let plugin_unit = build_rust_switch_plugin_unit(&funcs, &dt, true, false).unwrap();
+        let plugin_unit = build_rust_switch_plugin_unit(&funcs, &dt, true, false, 3).unwrap();
         let bss_sec = plugin_unit
             .sections
             .iter()
@@ -16613,5 +16644,342 @@ mod tests {
             2,
             "Rank 2A: LDREX between stores must block sinking (both hot stur x3 flushes kept)"
         );
+    }
+
+    #[test]
+    fn test_phase2a_abi_v3_default_byte_identical_and_v4_descriptor_imports_planner_recent_vfp() {
+        use crate::abi::{
+            OFF_GUEST_VFP, OFF_V4_RUNSTATE_CTX, OFF_V4_RUNSTATE_WRITE_TABLE,
+            OFF_V4_STATE_FLAG_N, OFF_V4_STATE_FLAG_V, OFF_V4_STATE_PRESERVED_CPSR,
+            RUST_AOT_FLAG_FLAT_WRITE_1G, RUST_AOT_FLAG_NATIVE_VFP,
+            RUST_AOT_FLAG_NO_ENTRY_POINTS_ARRAY,
+        };
+        use crate::emitter::track_emitted_word_for_abi;
+        use crate::ir::{EdgeKind, IrBlock, IrEdge, IrFunction, IrInsn};
+        use crate::planner::plan_function_resources_ex;
+
+        // Verify exact Sm3dlAotRunState v4 offset constants from spec.
+        assert_eq!(OFF_V4_STATE_FLAG_N, 224);
+        assert_eq!(OFF_V4_STATE_FLAG_V, 227);
+        assert_eq!(OFF_V4_STATE_PRESERVED_CPSR, 232);
+        assert_eq!(OFF_V4_RUNSTATE_CTX, 240);
+        assert_eq!(OFF_V4_RUNSTATE_WRITE_TABLE, 248);
+        assert_eq!(EmitConfig::default().abi_version, 3);
+
+        // Non-leaf function with 8 hot GPRs (r4..r11) + VFP + memory + external call + misc (MRC).
+        let ext_pc = 0x0025_0000u32;
+        let f_pc = 0x0018_0000u32;
+        let callee_pc = 0x0018_0200u32;
+        let bl_off = |from: u32, to: u32| -> u32 {
+            let disp = ((to as i64 - (from as i64 + 8)) >> 2) as u32;
+            0xEB00_0000 | (disp & 0x00FF_FFFF)
+        };
+        let f_main = IrFunction {
+            name: "fn_abi_v4_main".into(),
+            symbol: "ExecuteFunction_00180000".into(),
+            entry: f_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f_pc,
+                    end_pc: f_pc + 0x2C,
+                    insns: vec![
+                        // Touch r4..r11 heavily + VFP + LDR + MRS (exec_misc) + BL callee
+                        IrInsn { pc: f_pc + 0x00, raw: 0xE590_4000 }, // ldr r4, [r0]
+                        IrInsn { pc: f_pc + 0x04, raw: 0xE590_5004 }, // ldr r5, [r0, #4]
+                        IrInsn { pc: f_pc + 0x08, raw: 0xE590_6008 }, // ldr r6, [r0, #8]
+                        IrInsn { pc: f_pc + 0x0C, raw: 0xE590_700C }, // ldr r7, [r0, #12]
+                        IrInsn { pc: f_pc + 0x10, raw: 0xE590_8010 }, // ldr r8, [r0, #16]
+                        IrInsn { pc: f_pc + 0x14, raw: 0xE590_9014 }, // ldr r9, [r0, #20]
+                        IrInsn { pc: f_pc + 0x18, raw: 0xE590_A018 }, // ldr r10, [r0, #24]
+                        IrInsn { pc: f_pc + 0x1C, raw: 0xE590_B01C }, // ldr r11, [r0, #28]
+                        IrInsn { pc: f_pc + 0x20, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s1
+                        IrInsn { pc: f_pc + 0x24, raw: 0xE10F_1000 }, // mrs r1, cpsr (exec_misc)
+                        IrInsn { pc: f_pc + 0x28, raw: bl_off(f_pc + 0x28, callee_pc) },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f_pc + 0x28, target: Some(callee_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f_pc + 0x28, target: Some(f_pc + 0x2C), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_pc + 0x2C,
+                    end_pc: f_pc + 0x30,
+                    insns: vec![IrInsn { pc: f_pc + 0x2C, raw: bl_off(f_pc + 0x2C, ext_pc) }],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f_pc + 0x2C, target: Some(ext_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f_pc + 0x2C, target: Some(f_pc + 0x30), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_pc + 0x30,
+                    end_pc: f_pc + 0x44,
+                    insns: vec![
+                        IrInsn { pc: f_pc + 0x30, raw: 0xE084_4005 }, // add r4, r4, r5
+                        IrInsn { pc: f_pc + 0x34, raw: 0xE086_6007 }, // add r6, r6, r7
+                        IrInsn { pc: f_pc + 0x38, raw: 0xE088_8009 }, // add r8, r8, r9
+                        IrInsn { pc: f_pc + 0x3C, raw: 0xE08A_A00B }, // add r10, r10, r11
+                        IrInsn { pc: f_pc + 0x40, raw: 0xE580_4000 }, // str r4, [r0]
+                    ],
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Fallthrough,
+                        site: f_pc + 0x40,
+                        target: Some(f_pc + 0x44),
+                        has_cond: false,
+                    }],
+                },
+                IrBlock {
+                    pc: f_pc + 0x44,
+                    end_pc: f_pc + 0x6C,
+                    insns: vec![
+                        // Loop body reusing r4..r11 across iterations
+                        IrInsn { pc: f_pc + 0x44, raw: 0xE084_4006 }, // add r4, r4, r6
+                        IrInsn { pc: f_pc + 0x48, raw: 0xE085_5007 }, // add r5, r5, r7
+                        IrInsn { pc: f_pc + 0x4C, raw: 0xE088_800A }, // add r8, r8, r10
+                        IrInsn { pc: f_pc + 0x50, raw: 0xE089_900B }, // add r9, r9, r11
+                        IrInsn { pc: f_pc + 0x54, raw: 0xE084_4008 }, // add r4, r4, r8
+                        IrInsn { pc: f_pc + 0x58, raw: 0xE085_5009 }, // add r5, r5, r9
+                        IrInsn { pc: f_pc + 0x5C, raw: 0xE086_600A }, // add r6, r6, r10
+                        IrInsn { pc: f_pc + 0x60, raw: 0xE087_700B }, // add r7, r7, r11
+                        IrInsn { pc: f_pc + 0x64, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: f_pc + 0x68, raw: 0x1AFF_FFF5 }, // bne f_pc + 0x44
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f_pc + 0x68, target: Some(f_pc + 0x44), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_pc + 0x68, target: Some(f_pc + 0x6C), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: f_pc + 0x6C,
+                    end_pc: f_pc + 0x74,
+                    insns: vec![
+                        IrInsn { pc: f_pc + 0x6C, raw: 0xE084_0005 }, // add r0, r4, r5
+                        IrInsn { pc: f_pc + 0x70, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_pc + 0x70, target: None, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![f_pc],
+            resume_entries: vec![f_pc + 0x2C, f_pc + 0x30],
+            direct_calls: vec![(f_pc + 0x28, callee_pc), (f_pc + 0x2C, ext_pc)],
+            can_be_indirect_target: true,
+        };
+        let f_callee = IrFunction {
+            name: "fn_abi_v4_callee".into(),
+            symbol: "ExecuteFunction_00180200".into(),
+            entry: callee_pc,
+            blocks: vec![IrBlock {
+                pc: callee_pc,
+                end_pc: callee_pc + 8,
+                insns: vec![
+                    IrInsn { pc: callee_pc, raw: 0xE280_0001 }, // add r0, r0, #1
+                    IrInsn { pc: callee_pc + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: callee_pc + 4, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![callee_pc],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // 1. Planner test: non-leaf v4 promotes 6 callee-saved GPRs including x20 & x23 (vs 4 in v3).
+        let fn_entries_plan: HashSet<u32> = [f_pc, callee_pc].into_iter().collect();
+        let ext_acc_plan = HashMap::new();
+        let plan_v3 = plan_function_resources_ex(
+            &f_main,
+            true,
+            2,
+            None,
+            false,
+            &fn_entries_plan,
+            &ext_acc_plan,
+            true,
+            false,
+            3,
+        );
+        let plan_v4 = plan_function_resources_ex(
+            &f_main,
+            true,
+            2,
+            None,
+            false,
+            &fn_entries_plan,
+            &ext_acc_plan,
+            true,
+            false,
+            4,
+        );
+        let v3_cs: Vec<u8> = plan_v3.reg_map.iter().filter_map(|&r| r).filter(|&r| r >= 19).collect();
+        let v4_cs: Vec<u8> = plan_v4.reg_map.iter().filter_map(|&r| r).filter(|&r| r >= 19).collect();
+        assert_eq!(v3_cs.len(), 4, "v3 non-leaf fast-ABI should promote 4 callee-saved GPRs, got {v3_cs:?}");
+        assert!(!v3_cs.contains(&20) && !v3_cs.contains(&23), "v3 must not promote x20/x23");
+        assert_eq!(v4_cs.len(), 6, "v4 non-leaf fast-ABI should promote 6 callee-saved GPRs, got {v4_cs:?}");
+        assert!(v4_cs.contains(&20) && v4_cs.contains(&23), "v4 non-leaf must promote x20 and x23, got {v4_cs:?}");
+
+        // 2. Byte-identical v3 regression check (default vs explicit abi_version = 3).
+        let funcs = vec![f_main, f_callee];
+        let ext_entries = vec![ext_pc];
+        let tmp = std::env::temp_dir().join(format!("starboard_abi_v4_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let opts_def = CompileOptions::default();
+        let mut opts_v3 = CompileOptions::default();
+        opts_v3.emit.abi_version = 3;
+        let mut opts_v4 = CompileOptions::default();
+        opts_v4.emit.abi_version = 4;
+
+        let so_def = tmp.join("def.so");
+        let so_v3 = tmp.join("v3.so");
+        let so_v4 = tmp.join("v4.so");
+        compile_program_to_switch_plugin(&funcs, &ext_entries, &[], &so_def, &opts_def).unwrap();
+        compile_program_to_switch_plugin(&funcs, &ext_entries, &[], &so_v3, &opts_v3).unwrap();
+        compile_program_to_switch_plugin(&funcs, &ext_entries, &[], &so_v4, &opts_v4).unwrap();
+
+        let bytes_def = fs::read(&so_def).unwrap();
+        let bytes_v3 = fs::read(&so_v3).unwrap();
+        let bytes_v4 = fs::read(&so_v4).unwrap();
+        assert_eq!(bytes_def, bytes_v3, "default Switch plugin must be 100% byte-identical to abi_version=3");
+
+        // Invalid ABI versions must be rejected cleanly.
+        for bad_abi in [0u32, 2, 5] {
+            let mut bad_opts = CompileOptions::default();
+            bad_opts.emit.abi_version = bad_abi;
+            assert!(
+                compile_program_to_switch_plugin(&funcs, &ext_entries, &[], &tmp.join("bad.so"), &bad_opts).is_err(),
+                "abi_version={bad_abi} must be rejected"
+            );
+        }
+
+        // 3. Descriptor & Appendix #1 checks on build_rust_switch_plugin_unit (v3 vs v4).
+        let dt = build_dispatch_table_data(&funcs);
+        let u3 = build_rust_switch_plugin_unit(&funcs, &dt, true, false, 3).unwrap();
+        let u4 = build_rust_switch_plugin_unit(&funcs, &dt, true, false, 4).unwrap();
+        assert!(u3.symbols.iter().any(|s| s.name == "gSm3dlRustAotEntryPoints"));
+        assert!(!u4.symbols.iter().any(|s| s.name == "gSm3dlRustAotEntryPoints"));
+        fn desc_bytes(u: &CompiledObjectUnit) -> &[u8] {
+            &u.sections.iter().find(|s| s.name == ".data.rel.ro").unwrap().data
+        }
+        let d3 = desc_bytes(&u3);
+        let d4 = desc_bytes(&u4);
+        assert_eq!(d3.len(), 160);
+        assert_eq!(d4.len(), 160);
+        let r32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let r64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        assert_eq!(r32(d3, 12), 3, "v3 MemoryWriteObservationVersion");
+        assert_eq!(r32(d3, 16), RUST_AOT_FLAG_NATIVE_VFP, "v3 Flags");
+        assert_eq!(r64(d3, 48), dt.entries.len() as u64, "v3 EntryPointCount");
+        assert_eq!(r32(d4, 12), 4, "v4 MemoryWriteObservationVersion");
+        assert_eq!(
+            r32(d4, 16),
+            RUST_AOT_FLAG_NATIVE_VFP | RUST_AOT_FLAG_NO_ENTRY_POINTS_ARRAY,
+            "v4 Flags must set NO_ENTRY_POINTS_ARRAY and keep FLAT_WRITE_1G unset"
+        );
+        assert_eq!(r32(d4, 16) & RUST_AOT_FLAG_FLAT_WRITE_1G, 0);
+        assert_eq!(r64(d4, 40), 0, "v4 EntryPoints must be nullptr (0)");
+        assert_eq!(r64(d4, 48), dt.entries.len() as u64, "v4 EntryPointCount");
+        // Verify u4 has no relocation at offset 40 (EntryPoints slot).
+        let relro4 = u4.sections.iter().find(|s| s.name == ".data.rel.ro").unwrap();
+        assert!(!relro4.relocs.iter().any(|r| r.offset == 40), "v4 must not relocate EntryPoints");
+
+        // 4. Import checks on linked ET_DYN images (v3 vs v4).
+        let dynstr_contains = |img: &[u8], sym: &str| -> bool {
+            let mut pat = Vec::with_capacity(sym.len() + 2);
+            pat.push(0);
+            pat.extend_from_slice(sym.as_bytes());
+            pat.push(0);
+            img.windows(pat.len()).any(|w| w == pat.as_slice())
+        };
+        assert!(dynstr_contains(&bytes_v3, "sm3dl_asm_call_external"));
+        assert!(dynstr_contains(&bytes_v3, "sm3dl_asm_exec_vfp"));
+        assert!(dynstr_contains(&bytes_v3, "sm3dl_asm_exec_misc"));
+        assert!(!dynstr_contains(&bytes_v3, "sm3dl_asm_v4_call_external"));
+        assert!(!dynstr_contains(&bytes_v3, "sm3dl_asm_v4_exec_vfp"));
+        assert!(!dynstr_contains(&bytes_v3, "sm3dl_asm_v4_exec_misc"));
+
+        assert!(dynstr_contains(&bytes_v4, "sm3dl_asm_v4_call_external"));
+        assert!(dynstr_contains(&bytes_v4, "sm3dl_asm_v4_exec_vfp"));
+        assert!(dynstr_contains(&bytes_v4, "sm3dl_asm_v4_exec_misc"));
+        assert!(!dynstr_contains(&bytes_v4, "sm3dl_asm_call_external"));
+        assert!(!dynstr_contains(&bytes_v4, "sm3dl_asm_exec_vfp"));
+        assert!(!dynstr_contains(&bytes_v4, "sm3dl_asm_exec_misc"));
+        // Shared memory helpers stay unchanged on v4.
+        assert!(dynstr_contains(&bytes_v4, "sm3dl_asm_read32"));
+        assert!(dynstr_contains(&bytes_v4, "sm3dl_asm_write32"));
+
+        // Also check block_entry_hooks emits sm3dl_asm_v4_run_block_hook (and not v3).
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set: HashSet<u32> = ext_entries.iter().copied().collect();
+        let ext_access = HashMap::new();
+        let mut cfg_hooks = EmitConfig::default();
+        cfg_hooks.abi_version = 4;
+        cfg_hooks.block_entry_hooks = true;
+        let ctx_hooks = ShardContext {
+            cfg: cfg_hooks,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: None,
+            program_info: None,
+        };
+        let (unit_hooks, _) = compile_shard_to_unit(0, &funcs, &[0], 0, &ctx_hooks, false, None).unwrap();
+        assert!(unit_hooks.symbols.iter().any(|s| s.name == "sm3dl_asm_v4_run_block_hook"));
+        assert!(!unit_hooks.symbols.iter().any(|s| s.name == "sm3dl_asm_run_block_hook"));
+
+        // 5. `track_emitted_word_for_abi` v4 recent_vfp tracking & invalidation via [x21, #76..203].
+        let mut rg = [0xFFu8; 15];
+        let mut rv = [0xFFu8; 32];
+        // ldr w14, [x21, #8] -> tracks r2 in w14
+        let ldr_w14_r2 = 0xB940_0000 | ((8 / 4) << 10) | (21 << 5) | 14;
+        track_emitted_word_for_abi(ldr_w14_r2, &mut rg, &mut rv, true);
+        assert_eq!(rg[2], 14);
+        // ldr s0, [x21, #76] -> tracks s0 lane 0 in s0
+        let ldr_s0_l0 = 0xBD40_0000 | ((OFF_GUEST_VFP / 4) << 10) | (21 << 5) | 0;
+        // ldr s1, [x21, #80] -> tracks s1 lane 1 in s1
+        let ldr_s1_l1 = 0xBD40_0000 | (((OFF_GUEST_VFP + 4) / 4) << 10) | (21 << 5) | 1;
+        // ldr s2, [x21, #84] -> tracks s2 lane 2 in s2
+        let ldr_s2_l2 = 0xBD40_0000 | (((OFF_GUEST_VFP + 8) / 4) << 10) | (21 << 5) | 2;
+        track_emitted_word_for_abi(ldr_s0_l0, &mut rg, &mut rv, true);
+        track_emitted_word_for_abi(ldr_s1_l1, &mut rg, &mut rv, true);
+        track_emitted_word_for_abi(ldr_s2_l2, &mut rg, &mut rv, true);
+        assert_eq!(rv[0], 0);
+        assert_eq!(rv[1], 1);
+        assert_eq!(rv[2], 2);
+        assert_eq!(rg[2], 14, "VFP loads must not disturb recent_gpr");
+
+        // str w9, [x21, #76] (VMOV s0, rT): MUST invalidate rv[0] without touching rv[1], rv[2], or rg[2]!
+        let str_w9_l0 = 0xB900_0000 | ((OFF_GUEST_VFP / 4) << 10) | (21 << 5) | 9;
+        track_emitted_word_for_abi(str_w9_l0, &mut rg, &mut rv, true);
+        assert_eq!(rv[0], 0xFF, "v4 STR W [x21, #76] must invalidate rv[0]");
+        assert_eq!(rv[1], 1, "v4 STR W [x21, #76] must keep rv[1]");
+        assert_eq!(rv[2], 2, "v4 STR W [x21, #76] must keep rv[2]");
+        assert_eq!(rg[2], 14, "v4 STR W [x21, #76] must keep rg[2]");
+
+        // stp w9, w10, [x21, #76] (VMOV d0, rLo, rHi): MUST invalidate rv[0] & rv[1] without touching rv[2]!
+        rv[0] = 0;
+        let stp_w_l01 = 0x2900_0000 | (((OFF_GUEST_VFP / 4) & 0x7F) << 15) | (10 << 10) | (21 << 5) | 9;
+        track_emitted_word_for_abi(stp_w_l01, &mut rg, &mut rv, true);
+        assert_eq!(rv[0], 0xFF, "v4 STP W [x21, #76] must invalidate rv[0]");
+        assert_eq!(rv[1], 0xFF, "v4 STP W [x21, #76] must invalidate rv[1]");
+        assert_eq!(rv[2], 2, "v4 STP W [x21, #76] must keep rv[2]");
+
+        // stur x9, [x21, #84] (VMOV.F64 / VLDR.64 to d1): conservative store invalidation clears rv & rg!
+        let stur_x9_l2 = 0xF800_0000 | (((OFF_GUEST_VFP + 8) & 0x1FF) << 12) | (21 << 5) | 9;
+        track_emitted_word_for_abi(stur_x9_l2, &mut rg, &mut rv, true);
+        assert_eq!(rv[2], 0xFF, "v4 STUR X [x21, #84] must invalidate rv[2]");
+        assert_eq!(rg[2], 0xFF, "v4 STUR X [x21, #84] conservatively invalidates rg");
+
+        // Verify v3 mode ignores [x21, #76] for recent_vfp (only tracks [x23, #76..203]).
+        let mut rv3 = [0xFFu8; 32];
+        track_emitted_word_for_abi(ldr_s0_l0, &mut rg, &mut rv3, false);
+        assert_eq!(rv3[0], 0xFF, "v3 must not track [x21, #76] as recent_vfp");
+        let ldr_s0_l0_x23 = 0xBD40_0000 | ((OFF_GUEST_VFP / 4) << 10) | (23 << 5) | 0;
+        track_emitted_word_for_abi(ldr_s0_l0_x23, &mut rg, &mut rv3, false);
+        assert_eq!(rv3[0], 0, "v3 must track [x23, #76] as recent_vfp");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

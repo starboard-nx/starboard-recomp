@@ -120,25 +120,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.plan.use_fpscr_cache {
             return;
         }
+        let greg = self.guest_base_reg();
         if let Some(reg) = self.plan.fpscr_bad_reg {
             let reg = reg as u32;
             if to_cold {
-                self.scratch.cold.ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.cold.ldr_w(10, greg, OFF_GUEST_FPSCR);
                 self.scratch.cold.ubfx_w(10, 10, 8, 17);
                 self.scratch.cold.sub_w_imm(reg, 10, 0x10000);
             } else {
-                self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.hot().ldr_w(10, greg, OFF_GUEST_FPSCR);
                 self.hot().ubfx_w(10, 10, 8, 17);
                 self.hot().sub_w_imm(reg, 10, 0x10000);
             }
         } else if to_cold {
-            self.scratch.cold.ldr_w(8, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.ldr_w(8, greg, OFF_GUEST_FPSCR);
             self.scratch.cold.ubfx_w(8, 8, 8, 17);
             self.scratch.cold.sub_w_imm(8, 8, 0x10000);
             self.scratch.cold.str_w(8, SP, self.fpscr_spill_off as u32);
         } else {
             let foff = self.fpscr_spill_off as u32;
-            self.hot().ldr_w(8, 23, OFF_GUEST_FPSCR);
+            self.hot().ldr_w(8, greg, OFF_GUEST_FPSCR);
             self.hot().ubfx_w(8, 8, 8, 17);
             self.hot().sub_w_imm(8, 8, 0x10000);
             self.hot().str_w(8, SP, foff);
@@ -183,7 +184,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return;
         }
         // BR1: Uncached guard in 4 insns (require_fz) or 3 insns (!require_fz), zero NZCV clobber!
-        self.hot().ldr_w(13, 23, OFF_GUEST_FPSCR);
+        let greg = self.guest_base_reg();
+        self.hot().ldr_w(13, greg, OFF_GUEST_FPSCR);
         if require_fz {
             self.hot().ubfx_w(10, 13, 8, 17);
             self.hot().sub_w_imm(10, 10, 0x10000);
@@ -253,9 +255,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(slow_lbl);
         self.emit_cold_nzcv_entry(saved_nzcv);
         self.emit_vfp_slow_call(raw, pc);
+        let greg = self.guest_base_reg();
         if let Some((lane, sreg)) = recent_lane {
             if self.in_cond_depth == 0 && self.vfp_recent_useful_pcs.contains(&pc) {
-                self.scratch.cold.ldr_s(sreg, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.scratch.cold.ldr_s(sreg, greg, OFF_GUEST_VFP + (lane as u32) * 4);
                 self.recent_vfp[lane] = sreg as u8;
             }
         }
@@ -284,9 +287,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().bind(done_lbl);
         self.scratch.cold.bind(slow_lbl);
         self.emit_vfp_slow_call(raw, pc);
+        let greg = self.guest_base_reg();
         if let Some((lane, sreg)) = recent_lane {
             if self.in_cond_depth == 0 && self.vfp_recent_useful_pcs.contains(&pc) {
-                self.scratch.cold.ldr_s(sreg, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.scratch.cold.ldr_s(sreg, greg, OFF_GUEST_VFP + (lane as u32) * 4);
                 self.recent_vfp[lane] = sreg as u8;
             }
         }
@@ -294,6 +298,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_vfp(&mut self, raw: u32, pc: u32) {
+        let greg = self.guest_base_reg();
         // 1. Zero-flag VFP register moves
         if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
             let core = ((raw >> 12) & 0xF) as u8;
@@ -312,9 +317,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     0u32
                 };
                 self.hot().fmov_s_w(scratch_s, src_w);
-                self.hot().str_s(scratch_s, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.hot().str_s(scratch_s, greg, OFF_GUEST_VFP + (lane as u32) * 4);
             } else {
-                self.hot().str_w(src_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.hot().str_w(src_w, greg, OFF_GUEST_VFP + (lane as u32) * 4);
             }
             return;
         }
@@ -330,7 +335,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if prev != 0xFF {
                         self.hot().fmov_w_s(dst_w, prev as u32);
                     } else {
-                        self.hot().ldr_w(dst_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                        self.hot().ldr_w(dst_w, greg, OFF_GUEST_VFP + (lane as u32) * 4);
                     }
                 }
                 self.commit_dst(dst_w, core);
@@ -342,8 +347,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if (raw & ((1 << 22) | (1 << 5))) == 0 {
                     let dst = (((raw >> 12) & 0xF) * 2) as u32;
                     let src = ((raw & 0xF) * 2) as u32;
-                    self.hot().ldur_x(9, 23, (OFF_GUEST_VFP + src * 4) as i32);
-                    self.hot().stur_x(9, 23, (OFF_GUEST_VFP + dst * 4) as i32);
+                    self.hot().ldur_x(9, greg, (OFF_GUEST_VFP + src * 4) as i32);
+                    self.hot().stur_x(9, greg, (OFF_GUEST_VFP + dst * 4) as i32);
                     return;
                 }
             } else {
@@ -357,7 +362,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 match (src_s, dst_s) {
                     (Some(ss), Some(ds)) => self.hot().mov_v16b(ds as u32, ss as u32),
                     (Some(ss), None) => {
-                        self.hot().str_s(ss as u32, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                        self.hot().str_s(ss as u32, greg, OFF_GUEST_VFP + (dst as u32) * 4);
                         if self.in_cond_depth == 0 {
                             self.recent_vfp[dst] = ss;
                         }
@@ -367,7 +372,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if prev != 0xFF {
                             self.hot().mov_v16b(ds as u32, prev as u32);
                         } else {
-                            self.hot().ldr_s(ds as u32, 23, OFF_GUEST_VFP + (src as u32) * 4);
+                            self.hot().ldr_s(ds as u32, greg, OFF_GUEST_VFP + (src as u32) * 4);
                         }
                     }
                     (None, None) => {
@@ -375,10 +380,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let sreg = if prev != 0xFF {
                             prev as u32
                         } else {
-                            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (src as u32) * 4);
+                            self.hot().ldr_s(0, greg, OFF_GUEST_VFP + (src as u32) * 4);
                             0
                         };
-                        self.hot().str_s(sreg, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                        self.hot().str_s(sreg, greg, OFF_GUEST_VFP + (dst as u32) * 4);
                         if self.in_cond_depth == 0 {
                             self.recent_vfp[dst] = sreg as u8;
                             self.recent_vfp[src] = sreg as u8;
@@ -397,13 +402,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let first_lane = dbl_reg * 2;
                 let off = (OFF_GUEST_VFP + first_lane * 4) as i32;
                 if to_core {
-                    self.hot().ldp_w(9, 10, 23, off);
+                    self.hot().ldp_w(9, 10, greg, off);
                     self.emit_store_guest_reg(9, first_core);
                     self.emit_store_guest_reg(10, second_core);
                 } else {
                     let lo_w = self.reg_or_load_ro(9, first_core, pc);
                     let hi_w = self.reg_or_load_ro(10, second_core, pc);
-                    self.hot().stp_w(lo_w, hi_w, 23, off);
+                    self.hot().stp_w(lo_w, hi_w, greg, off);
                 }
                 return;
             }
@@ -424,7 +429,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.touched_w24 = true;
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
-                self.hot().ldr_w(24, 23, OFF_GUEST_FPSCR);
+                self.hot().ldr_w(24, greg, OFF_GUEST_FPSCR);
                 self.hot().and_w_imm(24, 24, 0xF000_0000);
                 return;
             }
@@ -433,11 +438,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().mrs_fpsr(9);
                 self.hot().movz_w(11, 0x9F, 0);
                 self.hot().and_w(9, 9, 11);
-                self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.hot().ldr_w(10, greg, OFF_GUEST_FPSCR);
                 self.hot().orr_w(dst_w, 10, 9);
-                self.hot().str_w(dst_w, 23, OFF_GUEST_FPSCR);
+                self.hot().str_w(dst_w, greg, OFF_GUEST_FPSCR);
             } else {
-                self.hot().ldr_w(dst_w, 23, OFF_GUEST_FPSCR);
+                self.hot().ldr_w(dst_w, greg, OFF_GUEST_FPSCR);
             }
             self.commit_dst(dst_w, core);
             return;
@@ -446,7 +451,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let core = ((raw >> 12) & 0xF) as u8;
             if core != 15 {
                 let src_w = self.reg_or_load_ro(9, core, pc);
-                self.hot().str_w(src_w, 23, OFF_GUEST_FPSCR);
+                self.hot().str_w(src_w, greg, OFF_GUEST_FPSCR);
                 if self.ctx.cfg.vfp_mode != 0 {
                     let same_lbl = self.new_label();
                     self.hot().mrs_fpcr(10);
@@ -506,7 +511,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                         self.hot().load_u32(10, hi);
                                         10
                                     };
-                                    self.hot().stp_w(lo_w, hi_w, 23, lane_off as i32);
+                                    self.hot().stp_w(lo_w, hi_w, greg, lane_off as i32);
                                 } else if let Some(ds) = self.plan.vfp_map[lane] {
                                     let lit32 = literal as u32;
                                     if lit32 == 0 {
@@ -531,9 +536,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                                 0u32
                                             };
                                             self.hot().fmov_s_w(scratch_s, WZR);
-                                            self.hot().str_s(scratch_s, 23, lane_off);
+                                            self.hot().str_s(scratch_s, greg, lane_off);
                                         } else {
-                                            self.hot().str_w(WZR, 23, lane_off);
+                                            self.hot().str_w(WZR, greg, lane_off);
                                         }
                                     } else if let Some(imm8) = encode_a64_fmov_s_imm(lit32) {
                                         if keep_hot {
@@ -545,14 +550,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                                 0u32
                                             };
                                             self.hot().fmov_s_imm(scratch_s, imm8);
-                                            self.hot().str_s(scratch_s, 23, lane_off);
+                                            self.hot().str_s(scratch_s, greg, lane_off);
                                         } else {
                                             self.hot().load_u32(9, lit32);
-                                            self.hot().str_w(9, 23, lane_off);
+                                            self.hot().str_w(9, greg, lane_off);
                                         }
                                     } else {
                                         self.hot().load_u32(9, lit32);
-                                        self.hot().str_w(9, 23, lane_off);
+                                        self.hot().str_w(9, greg, lane_off);
                                     }
                                 }
                                 return;
@@ -574,14 +579,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if load {
                             if is_double {
                                 if self.try_emit_cached_read(8, pc, cache_rn, cache_off, 0, None, false) {
-                                    self.hot().stur_x(0, 23, lane_off as i32);
+                                    self.hot().stur_x(0, greg, lane_off as i32);
                                     return;
                                 }
                             } else {
                                 let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
                                 if self.try_emit_cached_read(4, pc, cache_rn, cache_off, 0, Some(dst_s), false) {
                                     if self.plan.vfp_map[lane].is_none() {
-                                        self.hot().str_s(0, 23, lane_off);
+                                        self.hot().str_s(0, greg, lane_off);
                                         if self.in_cond_depth == 0 {
                                             self.recent_vfp[lane] = 0;
                                         }
@@ -591,7 +596,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             }
                         } else if is_double {
                             if self.can_hit_wcache(8, cache_rn, cache_off) {
-                                self.hot().ldur_x(2, 23, lane_off as i32);
+                                self.hot().ldur_x(2, greg, lane_off as i32);
                                 if self.try_emit_cached_write(8, pc, cache_rn, cache_off, 2, None) {
                                     return;
                                 }
@@ -602,7 +607,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             } else if self.recent_vfp[lane] != 0xFF {
                                 self.recent_vfp[lane] as u32
                             } else {
-                                self.hot().ldr_s(0, 23, lane_off);
+                                self.hot().ldr_s(0, greg, lane_off);
                                 0
                             };
                             if self.try_emit_cached_write(4, pc, cache_rn, cache_off, 2, Some(src_s)) {
@@ -650,16 +655,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if is_double {
                     if load {
                         self.emit_fast_read64(pc, addr_w, seed_rcache);
-                        self.hot().stur_x(0, 23, lane_off as i32);
+                        self.hot().stur_x(0, greg, lane_off as i32);
                     } else {
-                        self.hot().ldur_x(2, 23, lane_off as i32);
+                        self.hot().ldur_x(2, greg, lane_off as i32);
                         self.emit_fast_write64(pc, addr_w, seed_wcache);
                     }
                 } else if load {
                     let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
                     self.emit_fast_read(4, pc, addr_w, 0, Some(dst_s), seed_rcache, false);
                     if self.plan.vfp_map[lane].is_none() {
-                        self.hot().str_s(0, 23, lane_off);
+                        self.hot().str_s(0, greg, lane_off);
                         if self.in_cond_depth == 0 {
                             self.recent_vfp[lane] = 0;
                         }
@@ -670,7 +675,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let src_s = if self.recent_vfp[lane] != 0xFF {
                         self.recent_vfp[lane] as u32
                     } else {
-                        self.hot().ldr_s(0, 23, lane_off);
+                        self.hot().ldr_s(0, greg, lane_off);
                         0
                     };
                     self.emit_fast_write(4, pc, addr_w, 2, Some(src_s), seed_wcache);
@@ -834,7 +839,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         (12u32, 0)
                     };
                     if has_q {
-                        self.hot().add_x_imm(10, 23, OFF_GUEST_VFP + (first as u32) * 4);
+                        self.hot().add_x_imm(10, greg, OFF_GUEST_VFP + (first as u32) * 4);
                     }
                     let mut idx = 0usize;
                     while idx + 1 < words {
@@ -867,13 +872,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
                         self.hot().ldp_s(d0, d1, base_ptr, mem_off);
                         if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
-                            self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
+                            self.hot().stp_s(0, 1, greg, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
                         } else {
                             if vfp_map[l0].is_none() {
-                                self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                                self.hot().str_s(0, greg, OFF_GUEST_VFP + (l0 as u32) * 4);
                             }
                             if vfp_map[l1].is_none() {
-                                self.hot().str_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
+                                self.hot().str_s(1, greg, OFF_GUEST_VFP + (l1 as u32) * 4);
                             }
                         }
                         idx += 2;
@@ -883,7 +888,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
                         self.hot().ldr_s(d0, base_ptr, (off_bias + (idx * 4) as i32) as u32);
                         if vfp_map[l0].is_none() {
-                            self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                            self.hot().str_s(0, greg, OFF_GUEST_VFP + (l0 as u32) * 4);
                         }
                     }
                     if writeback {
@@ -1012,7 +1017,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         (fp_r, 12u32, 0)
                     };
                     if has_q {
-                        self.hot().add_x_imm(10, 23, OFF_GUEST_VFP + (first as u32) * 4);
+                        self.hot().add_x_imm(10, greg, OFF_GUEST_VFP + (first as u32) * 4);
                     }
                     let mut idx = 0usize;
                     while idx + 1 < words {
@@ -1042,19 +1047,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let l0 = first + idx;
                         let l1 = l0 + 1;
                         if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
-                            self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
+                            self.hot().ldp_s(0, 1, greg, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
                             self.hot().stp_s(0, 1, base_ptr, mem_off);
                         } else {
                             let s0 = if let Some(s) = vfp_map[l0] {
                                 s as u32
                             } else {
-                                self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                                self.hot().ldr_s(0, greg, OFF_GUEST_VFP + (l0 as u32) * 4);
                                 0
                             };
                             let s1 = if let Some(s) = vfp_map[l1] {
                                 s as u32
                             } else {
-                                self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
+                                self.hot().ldr_s(1, greg, OFF_GUEST_VFP + (l1 as u32) * 4);
                                 1
                             };
                             self.hot().stp_s(s0, s1, base_ptr, mem_off);
@@ -1066,7 +1071,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let s0 = if let Some(s) = vfp_map[l0] {
                             s as u32
                         } else {
-                            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                            self.hot().ldr_s(0, greg, OFF_GUEST_VFP + (l0 as u32) * 4);
                             0
                         };
                         self.hot().str_s(s0, base_ptr, (off_bias + (idx * 4) as i32) as u32);
@@ -1113,11 +1118,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.movz_w(10, OFF_GUEST_VFP + (first as u32) * 4, 0);
                     self.scratch.cold.bl_lbl(vldm_lbl);
                     self.emit_cold_cbnz_to_cold(0, 12, cpp_slow_lbl);
-                    Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_range_r, true);
+                    Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_range_r, true, greg);
                 } else {
                     let vstm_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Vstm);
                     let vfp_range_f = self.flush_promoted_vfp_items(range_mask & self.written_promoted_vfp);
-                    Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_range_f, false);
+                    Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_range_f, false, greg);
                     self.scratch.cold.mov_w(1, addr_w);
                     self.scratch.cold.movz_w(2, words as u32, 0);
                     self.scratch.cold.movz_w(10, OFF_GUEST_VFP + (first as u32) * 4, 0);
@@ -1149,14 +1154,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
                 self.scratch.cold.bind(cpp_slow_lbl);
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
-                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false, greg);
                 self.scratch.cold.load_u32(0, raw);
                 self.scratch.cold.load_u32(1, pc);
                 self.scratch.cold.bl_lbl(sh_lbl);
-                self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if self.is_abi_v4() {
+                    self.scratch.cold.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                    self.scratch.cold.ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+                } else {
+                    self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
                 if load {
-                    Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+                    Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true, greg);
                 } else {
                     self.emit_csvfp_reload_call_to(true);
                 }
@@ -1193,13 +1203,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     None
                 };
-                self.hot().ldur_x(9, 23, right_off);
+                self.hot().ldur_x(9, greg, right_off);
                 if unary == 0x0EB0_0BC0 {
                     self.hot().and_x_imm(9, 9, 0x7FFF_FFFF_FFFF_FFFF);
                 } else {
                     self.hot().eor_x_imm(9, 9, 0x8000_0000_0000_0000);
                 }
-                self.hot().stur_x(9, 23, dst_off);
+                self.hot().stur_x(9, greg, dst_off);
                 if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                     self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
                 }
@@ -1223,14 +1233,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if let Some(sp) = self.plan.vfp_map[right_s] {
                         self.hot().fmov_w_s(9, sp as u32);
                     } else {
-                        self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
+                        self.hot().ldr_w(9, greg, OFF_GUEST_VFP + (right_s as u32) * 4);
                     }
                     if unary == 0x0EB8_0B40 {
                         self.hot().ucvtf_d_w(0, 9);
                     } else {
                         self.hot().scvtf_d_w(0, 9);
                     }
-                    self.hot().stur_d(0, 23, dst_off);
+                    self.hot().stur_d(0, greg, dst_off);
                     if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                         self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
                     }
@@ -1250,7 +1260,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         None
                     };
-                    self.hot().ldur_d(0, 23, right_off);
+                    self.hot().ldur_d(0, greg, right_off);
                     if unary == 0x0EBD_0BC0 {
                         self.hot().fcvtzs_w_d(9, 0);
                     } else {
@@ -1259,7 +1269,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if let Some(dp) = self.plan.vfp_map[dst_s] {
                         self.hot().fmov_s_w(dp as u32, 9);
                     } else {
-                        self.hot().str_w(9, 23, OFF_GUEST_VFP + (dst_s as u32) * 4);
+                        self.hot().str_w(9, greg, OFF_GUEST_VFP + (dst_s as u32) * 4);
                     }
                     if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                         self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
@@ -1278,7 +1288,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if let Some(sp) = src_p {
                         self.hot().fmov_w_s(9, sp as u32);
                     } else {
-                        self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
+                        self.hot().ldr_w(9, greg, OFF_GUEST_VFP + (right_s as u32) * 4);
                     }
                     // AS4b + CJ1: Branch-free ccmn guard — normal and ±0.0f fall straight through (0 taken branches, -1 insn).
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
@@ -1292,7 +1302,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         0
                     };
                     self.hot().fcvt_d_s(0, s_src);
-                    self.hot().stur_d(0, 23, dst_off);
+                    self.hot().stur_d(0, greg, dst_off);
                     self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                     return;
                 }
@@ -1306,7 +1316,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let slow_lbl = self.new_label();
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, true);
-                    self.hot().ldur_x(11, 23, right_off);
+                    self.hot().ldur_x(11, greg, right_off);
                     // AS4b + CJ1: Branch-free ccmn guard — normal in-range double and ±0.0 fall straight through (-1 insn).
                     self.hot().ubfx_x(10, 11, 52, 11);
                     self.hot().sub_w_imm(10, 10, 897);
@@ -1317,7 +1327,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let dst_reg = self.plan.vfp_map[dst_s].map_or(1u32, |dp| dp as u32);
                     self.hot().fcvt_s_d(dst_reg, 0);
                     if self.plan.vfp_map[dst_s].is_none() {
-                        self.hot().str_s(1, 23, OFF_GUEST_VFP + (dst_s as u32) * 4);
+                        self.hot().str_s(1, greg, OFF_GUEST_VFP + (dst_s as u32) * 4);
                     }
                     self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                     return;
@@ -1330,9 +1340,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let slow_lbl = self.new_label();
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                    self.hot().ldur_x(9, 23, dst_off);
+                    self.hot().ldur_x(9, greg, dst_off);
                     if d_right != d_dst {
-                        self.hot().ldur_x(10, 23, right_off);
+                        self.hot().ldur_x(10, greg, right_off);
                     }
                     self.hot().orr_x_imm(11, XZR, 0x000F_FFFF_FFFF_FFFF);
                     self.hot().and_x_imm(12, 9, 0x7FFF_FFFF_FFFF_FFFF);
@@ -1358,14 +1368,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.hot().mrs_nzcv(12);
                     if self.plan.use_fpscr_cache {
-                        self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
+                        self.hot().ldr_w(10, greg, OFF_GUEST_FPSCR);
                         self.hot().and_w_imm(10, 10, 0x0FFF_FFFF);
                         self.hot().orr_w(10, 10, 12);
-                        self.hot().str_w(10, 23, OFF_GUEST_FPSCR);
+                        self.hot().str_w(10, greg, OFF_GUEST_FPSCR);
                     } else {
                         self.hot().and_w_imm(13, 13, 0x0FFF_FFFF);
                         self.hot().orr_w(13, 13, 12);
-                        self.hot().str_w(13, 23, OFF_GUEST_FPSCR);
+                        self.hot().str_w(13, greg, OFF_GUEST_FPSCR);
                     }
                     self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                     return;
@@ -1393,15 +1403,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, true);
                     if unary == 0x0EB1_0BC0 {
-                        self.hot().ldur_d(0, 23, right_off);
+                        self.hot().ldur_d(0, greg, right_off);
                         self.hot().fsqrt_d(2, 0);
                     } else {
                         debug_assert!(self.plan.vfp_map[d_left * 2].is_none() && self.plan.vfp_map[d_left * 2 + 1].is_none());
-                        self.hot().ldur_d(0, 23, left_off);
+                        self.hot().ldur_d(0, greg, left_off);
                         let rhs_d = if d_right == d_left {
                             0
                         } else {
-                            self.hot().ldur_d(1, 23, right_off);
+                            self.hot().ldur_d(1, greg, right_off);
                             1
                         };
                         match ternary {
@@ -1412,26 +1422,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             0x0E80_0B00 => self.hot().fdiv_d(2, 0, rhs_d),
                             0x0E00_0B00 => {
                                 self.hot().fmul_d(3, 0, rhs_d);
-                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().ldur_d(2, greg, dst_off);
                                 self.hot().fadd_d(2, 2, 3);
                             }
                             0x0E00_0B40 => {
                                 // VMLS.F64: Dd = Dd - Dn * Dm
                                 self.hot().fmul_d(3, 0, rhs_d);
-                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().ldur_d(2, greg, dst_off);
                                 self.hot().fsub_d(2, 2, 3);
                             }
                             0x0E10_0B40 => {
                                 // VNMLA.F64: Dd = -Dd - Dn * Dm
                                 self.hot().fmul_d(3, 0, rhs_d);
-                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().ldur_d(2, greg, dst_off);
                                 self.hot().fneg_d(2, 2);
                                 self.hot().fsub_d(2, 2, 3);
                             }
                             _ => {
                                 // 0x0E10_0B00 VNMLS.F64: Dd = -Dd + Dn * Dm
                                 self.hot().fmul_d(3, 0, rhs_d);
-                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().ldur_d(2, greg, dst_off);
                                 self.hot().fsub_d(2, 3, 2);
                             }
                         }
@@ -1452,7 +1462,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.emit_cold_b(CC_EQ, slow_lbl);
                     }
-                    self.hot().stur_d(2, 23, dst_off);
+                    self.hot().stur_d(2, greg, dst_off);
                     self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                     return;
                 }
@@ -1477,7 +1487,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().fneg_s(dst_s, src_s);
                     }
                     if self.plan.vfp_map[dst as usize].is_none() {
-                        self.hot().str_s(0, 23, dst_off);
+                        self.hot().str_s(0, greg, dst_off);
                         if self.in_cond_depth == 0 {
                             self.recent_vfp[dst as usize] = 0;
                         }
@@ -1493,7 +1503,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().fneg_s(dst_s, src_s);
                     }
                     let recent_dst = if self.plan.vfp_map[dst as usize].is_none() {
-                        self.hot().str_s(0, 23, dst_off);
+                        self.hot().str_s(0, greg, dst_off);
                         Some((dst as usize, 0u32))
                     } else {
                         None
@@ -1530,7 +1540,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         _ => self.hot().fcvtzs_s_s(dst_s, src_s),
                     }
                     let recent_dst = if self.plan.vfp_map[dst as usize].is_none() {
-                        self.hot().str_s(0, 23, dst_off);
+                        self.hot().str_s(0, greg, dst_off);
                         Some((dst as usize, 0u32))
                     } else {
                         None
@@ -1560,14 +1570,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_vcmp32_exact(dst as usize, right as usize, unary == 0x0EB4_0AC0, slow_lbl);
                     self.hot().mrs_nzcv(12);
                     if self.plan.use_fpscr_cache {
-                        self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
+                        self.hot().ldr_w(10, greg, OFF_GUEST_FPSCR);
                         self.hot().and_w_imm(10, 10, 0x0FFF_FFFF);
                         self.hot().orr_w(10, 10, 12);
-                        self.hot().str_w(10, 23, OFF_GUEST_FPSCR);
+                        self.hot().str_w(10, greg, OFF_GUEST_FPSCR);
                     } else {
                         self.hot().and_w_imm(13, 13, 0x0FFF_FFFF);
                         self.hot().orr_w(13, 13, 12);
-                        self.hot().str_w(13, 23, OFF_GUEST_FPSCR);
+                        self.hot().str_w(13, greg, OFF_GUEST_FPSCR);
                     }
                     self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                     return;
@@ -1771,7 +1781,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().mov_v16b(dp as u32, res_s);
                                 }
                             } else {
-                                self.hot().str_s(res_s, 23, dst_off);
+                                self.hot().str_s(res_s, greg, dst_off);
                             }
                         } else {
                             let za_lbl = self.new_label();
@@ -1787,7 +1797,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().mov_v16b(dp as u32, res_s);
                                 }
                             } else {
-                                self.hot().str_s(res_s, 23, dst_off);
+                                self.hot().str_s(res_s, greg, dst_off);
                             }
                             self.scratch.cold.bind(za_lbl);
                             // BI3: Always inline the zero-aware check directly in `.cold` (keeping `.hot`
@@ -1890,7 +1900,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         None
                     } else {
-                        self.hot().str_s(res_s, 23, dst_off);
+                        self.hot().str_s(res_s, greg, dst_off);
                         Some((dst as usize, res_s))
                     };
                     self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
@@ -1910,6 +1920,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     /// `slow_lbl`. The checks run in `.cold`, which redoes the compare and comes back.
     /// Leaves the host NZCV of the compare; uses s0, s1 and w9-w12 as scratch.
     fn emit_vcmp32_exact(&mut self, dst: usize, right: usize, is_vcmpe: bool, slow_lbl: LabelId) {
+        let greg = self.guest_base_reg();
         let dst_off = OFF_GUEST_VFP + (dst as u32) * 4;
         let right_off = OFF_GUEST_VFP + (right as u32) * 4;
         let dst_p = self.plan.vfp_map[dst].map(u32::from);
@@ -1929,33 +1940,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let (s_dst, s_rhs) = match (dst_ready, rhs_ready) {
             _ if right == dst => {
                 let s = dst_ready.unwrap_or_else(|| {
-                    self.hot().ldr_s(0, 23, dst_off);
+                    self.hot().ldr_s(0, greg, dst_off);
                     0
                 });
                 (s, s)
             }
             (None, None) if right == dst + 1 => {
-                self.hot().ldp_s(0, 1, 23, dst_off as i32);
+                self.hot().ldp_s(0, 1, greg, dst_off as i32);
                 (0, 1)
             }
             (None, None) if dst == right + 1 => {
-                self.hot().ldp_s(1, 0, 23, right_off as i32);
+                self.hot().ldp_s(1, 0, greg, right_off as i32);
                 (0, 1)
             }
             (Some(sd), Some(sr)) => (sd, sr),
             (Some(sd), None) => {
                 let sr = if sd == 1 { 0 } else { 1 };
-                self.hot().ldr_s(sr, 23, right_off);
+                self.hot().ldr_s(sr, greg, right_off);
                 (sd, sr)
             }
             (None, Some(sr)) => {
                 let sd = if sr == 0 { 1 } else { 0 };
-                self.hot().ldr_s(sd, 23, dst_off);
+                self.hot().ldr_s(sd, greg, dst_off);
                 (sd, sr)
             }
             (None, None) => {
-                self.hot().ldr_s(0, 23, dst_off);
-                self.hot().ldr_s(1, 23, right_off);
+                self.hot().ldr_s(0, greg, dst_off);
+                self.hot().ldr_s(1, greg, right_off);
                 (0, 1)
             }
         };
@@ -1997,6 +2008,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_fused_vcmp_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32, fpscr_nzcv_dead: bool) {
+        let greg = self.guest_base_reg();
         let dst = ((((vcmp_raw >> 12) & 0xF) * 2) + ((vcmp_raw >> 22) & 1)) as usize;
         let right = (((vcmp_raw & 0xF) * 2) + ((vcmp_raw >> 5) & 1)) as usize;
         let is_vcmpe = (vcmp_raw & 0x0FBF_0FD0) == 0x0EB4_0AC0;
@@ -2025,14 +2037,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 12
             };
             if self.plan.use_fpscr_cache {
-                self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.ldr_w(10, greg, OFF_GUEST_FPSCR);
                 self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
                 self.scratch.body.orr_w(10, 10, nzcv_w);
-                self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.str_w(10, greg, OFF_GUEST_FPSCR);
             } else {
                 self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
                 self.scratch.body.orr_w(13, 13, nzcv_w);
-                self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.str_w(13, greg, OFF_GUEST_FPSCR);
             }
         }
         self.scratch.body.bind(done_lbl);
@@ -2041,14 +2053,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(slow_lbl);
         self.emit_vfp_slow_call(vcmp_raw, vcmp_pc);
         if elide_fpscr || !self.uses_flags {
-            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.ldr_w(12, greg, OFF_GUEST_FPSCR);
             self.scratch.cold.msr_nzcv(12);
             self.scratch.cold.b_lbl(done_lbl);
             self.hw_nzcv_valid = true;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = true;
         } else {
-            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.ldr_w(12, greg, OFF_GUEST_FPSCR);
             self.scratch.cold.and_w_imm(24, 12, 0xF000_0000);
             self.scratch.cold.msr_nzcv(24);
             self.scratch.cold.b_lbl(done_lbl);
@@ -2060,6 +2072,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     /// AO3: Fused `VCMP(E).F64 Dd, Dm` + `VMRS APSR_nzcv, FPSCR`.
     pub fn emit_fused_vcmp64_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32, fpscr_nzcv_dead: bool) {
+        let greg = self.guest_base_reg();
         let d_dst = ((vcmp_raw >> 12) & 0xF) as usize;
         let d_right = (vcmp_raw & 0xF) as usize;
         let dst_off = (OFF_GUEST_VFP + (d_dst as u32) * 8) as i32;
@@ -2079,9 +2092,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_materialize_nzcv();
         }
         self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-        self.hot().ldur_x(9, 23, dst_off);
+        self.hot().ldur_x(9, greg, dst_off);
         if d_right != d_dst {
-            self.hot().ldur_x(10, 23, right_off);
+            self.hot().ldur_x(10, greg, right_off);
         }
         self.hot().orr_x_imm(11, XZR, 0x000F_FFFF_FFFF_FFFF);
         self.hot().and_x_imm(12, 9, 0x7FFF_FFFF_FFFF_FFFF);
@@ -2115,14 +2128,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 12
             };
             if self.plan.use_fpscr_cache {
-                self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.ldr_w(10, greg, OFF_GUEST_FPSCR);
                 self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
                 self.scratch.body.orr_w(10, 10, nzcv_w);
-                self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.str_w(10, greg, OFF_GUEST_FPSCR);
             } else {
                 self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
                 self.scratch.body.orr_w(13, 13, nzcv_w);
-                self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.str_w(13, greg, OFF_GUEST_FPSCR);
             }
         }
         self.scratch.body.bind(done_lbl);
@@ -2131,14 +2144,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(slow_lbl);
         self.emit_vfp_slow_call(vcmp_raw, vcmp_pc);
         if elide_fpscr || !self.uses_flags {
-            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.ldr_w(12, greg, OFF_GUEST_FPSCR);
             self.scratch.cold.msr_nzcv(12);
             self.scratch.cold.b_lbl(done_lbl);
             self.hw_nzcv_valid = true;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = true;
         } else {
-            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.ldr_w(12, greg, OFF_GUEST_FPSCR);
             self.scratch.cold.and_w_imm(24, 12, 0xF000_0000);
             self.scratch.cold.msr_nzcv(24);
             self.scratch.cold.b_lbl(done_lbl);
@@ -2151,6 +2164,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     /// AO4: Emit a zero-flag bridging `VMOV` natively into the cold stream so coalesced VFP
     /// slow paths preserve promoted callee-saved GPRs and avoid redundant C++ `vfp_slow` calls.
     fn emit_vfp_vmov_cold(&mut self, raw: u32) {
+        let greg = self.guest_base_reg();
         if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
             let core = ((raw >> 12) & 0xF) as usize;
             let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
@@ -2163,7 +2177,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(s) = self.plan.vfp_map[lane] {
                 self.scratch.cold.fmov_s_w(s as u32, src_w);
             } else {
-                self.scratch.cold.str_w(src_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.scratch.cold.str_w(src_w, greg, OFF_GUEST_VFP + (lane as u32) * 4);
             }
             return;
         }
@@ -2174,7 +2188,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(s) = self.plan.vfp_map[lane] {
                 self.scratch.cold.fmov_w_s(dst_w, s as u32);
             } else {
-                self.scratch.cold.ldr_w(dst_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.scratch.cold.ldr_w(dst_w, greg, OFF_GUEST_VFP + (lane as u32) * 4);
             }
             if self.plan.reg_map[core].is_none() {
                 self.scratch.cold.str_w(9, 21, (core as u32) * 4);
@@ -2186,8 +2200,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let d_dst = ((raw >> 12) & 0xF) as u32;
                 let d_src = (raw & 0xF) as u32;
                 if d_dst != d_src {
-                    self.scratch.cold.ldur_x(9, 23, (OFF_GUEST_VFP + d_src * 8) as i32);
-                    self.scratch.cold.stur_x(9, 23, (OFF_GUEST_VFP + d_dst * 8) as i32);
+                    self.scratch.cold.ldur_x(9, greg, (OFF_GUEST_VFP + d_src * 8) as i32);
+                    self.scratch.cold.stur_x(9, greg, (OFF_GUEST_VFP + d_dst * 8) as i32);
                 }
             } else {
                 let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
@@ -2196,14 +2210,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     match (self.plan.vfp_map[src], self.plan.vfp_map[dst]) {
                         (Some(ss), Some(ds)) => self.scratch.cold.mov_v16b(ds as u32, ss as u32),
                         (Some(ss), None) => {
-                            self.scratch.cold.str_s(ss as u32, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                            self.scratch.cold.str_s(ss as u32, greg, OFF_GUEST_VFP + (dst as u32) * 4);
                         }
                         (None, Some(ds)) => {
-                            self.scratch.cold.ldr_s(ds as u32, 23, OFF_GUEST_VFP + (src as u32) * 4);
+                            self.scratch.cold.ldr_s(ds as u32, greg, OFF_GUEST_VFP + (src as u32) * 4);
                         }
                         (None, None) => {
-                            self.scratch.cold.ldr_w(9, 23, OFF_GUEST_VFP + (src as u32) * 4);
-                            self.scratch.cold.str_w(9, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                            self.scratch.cold.ldr_w(9, greg, OFF_GUEST_VFP + (src as u32) * 4);
+                            self.scratch.cold.str_w(9, greg, OFF_GUEST_VFP + (dst as u32) * 4);
                         }
                     }
                 }
@@ -2217,7 +2231,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
             let off = (OFF_GUEST_VFP + dbl_reg * 8) as i32;
             if to_core {
-                self.scratch.cold.ldp_w(9, 10, 23, off);
+                self.scratch.cold.ldp_w(9, 10, greg, off);
                 if let Some(r) = self.plan.reg_map[first_core] {
                     self.scratch.cold.mov_w(r as u32, 9);
                 } else {
@@ -2241,7 +2255,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.ldr_w(10, 21, (second_core as u32) * 4);
                     10
                 };
-                self.scratch.cold.stp_w(lo_w, hi_w, 23, off);
+                self.scratch.cold.stp_w(lo_w, hi_w, greg, off);
             }
         }
     }
@@ -2314,6 +2328,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.ctx.cfg.vfp_mode == 0 || self.in_cond_depth != 0 || start + 1 >= limit {
             return 0;
         }
+        let greg = self.guest_base_reg();
         let raw0 = insns[start].raw;
         let pc0 = insns[start].pc;
         let raw1 = insns[start + 1].raw;
@@ -2336,7 +2351,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if let Some(ls) = self.plan.vfp_map[lane] {
                         self.hot().fmov_s_w(ls as u32, src_w);
                     } else {
-                        self.hot().str_w(src_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                        self.hot().str_w(src_w, greg, OFF_GUEST_VFP + (lane as u32) * 4);
                     }
                 }
             }
@@ -2347,7 +2362,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ucvtf_s_w(dst_s, src_w);
             }
             if self.plan.vfp_map[dst1].is_none() {
-                self.hot().str_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
+                self.hot().str_s(0, greg, OFF_GUEST_VFP + (dst1 as u32) * 4);
             }
             if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                 let keep_recent = self.in_cond_depth == 0
@@ -2364,7 +2379,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_vfp_vmov_cold(raw0);
                 self.emit_vfp_slow_call(raw1, pc1);
                 if keep_recent {
-                    self.scratch.cold.ldr_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
+                    self.scratch.cold.ldr_s(0, greg, OFF_GUEST_VFP + (dst1 as u32) * 4);
                     self.recent_vfp[dst1] = 0;
                 }
                 self.emit_cold_nzcv_exit(sn);
@@ -2397,7 +2412,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some(ds) = self.plan.vfp_map[dst0] {
                     self.hot().fmov_s_w(ds as u32, dst_w);
                 } else {
-                    self.hot().str_w(dst_w, 23, OFF_GUEST_VFP + (dst0 as u32) * 4);
+                    self.hot().str_w(dst_w, greg, OFF_GUEST_VFP + (dst0 as u32) * 4);
                 }
             }
             self.commit_dst(dst_w, core);

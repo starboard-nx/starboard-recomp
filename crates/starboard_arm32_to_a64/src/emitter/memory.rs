@@ -28,6 +28,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         off_reg: u32,
         preserve_nzcv: bool,
     ) {
+        if self.is_abi_v4() {
+            // ABI-v4 Rank 3: Bit-0 tagged mFlatRead (`bit 0 == 0` proves interior page with
+            // `r1 == r0 + 4096`, covering all spans <= 4096 with ZERO page-bounds compare and
+            // ZERO HW NZCV clobbers!).
+            let keep_nzcv = preserve_nzcv;
+            if !keep_nzcv {
+                self.emit_materialize_nzcv();
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+            }
+            let rtab = self.plan.rtab_reg;
+            let need_off = off_reg == 16 || off_reg == 17;
+            if let Some(rt) = rtab {
+                self.hot().lsr_w_imm(10, addr_w, 12);
+                if need_off {
+                    self.hot().and_w_imm(off_reg, addr_w, 0xFFF);
+                }
+                self.hot().ldr_x_reg_lsl3(11, rt as u32, 10);
+            } else {
+                self.hot().ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+                self.hot().lsr_w_imm(10, addr_w, 12);
+                if need_off {
+                    self.hot().and_w_imm(off_reg, addr_w, 0xFFF);
+                }
+                self.hot().ldr_x_reg_lsl3(11, 9, 10);
+            }
+            if !self.scratch.hot_cold.enabled && self.tiny_function {
+                if keep_nzcv {
+                    self.scratch.body.tbnz_lbl(11, 0, slow_lbl);
+                } else {
+                    self.hw_cond_test = None;
+                    self.scratch.body.tbnz_lbl(11, 0, slow_lbl);
+                }
+            } else {
+                self.hot().and_x_imm(10, 11, 1);
+                if keep_nzcv {
+                    self.emit_cold_cbnz_preserve_nzcv(1, 10, slow_lbl);
+                } else {
+                    self.emit_cold_cbnz(1, 10, slow_lbl);
+                }
+            }
+            return;
+        }
         let keep_nzcv = preserve_nzcv && (span == 1 || (self.nzcv_in_hw_only && span <= 4096));
         if !keep_nzcv {
             self.emit_materialize_nzcv();
@@ -113,7 +156,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 9u32
             };
             self.hot().ldr_x(11, base_x, page * 8);
-            if preserve_nzcv {
+            if self.is_abi_v4() {
+                if !self.scratch.hot_cold.enabled && self.tiny_function {
+                    if !preserve_nzcv {
+                        self.hw_cond_test = None;
+                    }
+                    self.scratch.body.tbnz_lbl(11, 0, slow_lbl);
+                } else {
+                    self.hot().and_x_imm(10, 11, 1);
+                    if preserve_nzcv {
+                        self.emit_cold_cbnz_preserve_nzcv(1, 10, slow_lbl);
+                    } else {
+                        self.emit_cold_cbnz(1, 10, slow_lbl);
+                    }
+                }
+            } else if preserve_nzcv {
                 self.emit_cold_cbz_preserve_nzcv(1, 11, slow_lbl);
             } else {
                 self.emit_cold_cbz(1, 11, slow_lbl);
@@ -164,7 +221,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let keep_nzcv = preserve_nzcv && (span == 1 || (self.nzcv_in_hw_only && span <= 4096));
+        let keep_nzcv = if self.is_abi_v4() {
+            preserve_nzcv
+        } else {
+            preserve_nzcv && (span == 1 || (self.nzcv_in_hw_only && span <= 4096))
+        };
         self.emit_fast_read_check_ex(addr_w, span, slow_lbl, off_reg, keep_nzcv);
         (false, keep_nzcv)
     }
@@ -462,8 +523,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.touched_w24 = true;
         }
         self.scratch.cold.mov_w(1, addr_w);
-        self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+        if self.is_abi_v4() {
+            self.scratch.cold.ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+            self.scratch.cold.str_w(4, 9, OFF_CTX_BLOCKS_REM);
+            self.scratch.cold.ldr_x(9, 9, OFF_CTX_STATS);
+        } else {
+            self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+        }
         self.scratch.cold.ldr_x(10, 9, OFF_STATS_MEMORY_FAULTS);
         self.scratch.cold.add_x_imm(10, 10, 1);
         self.scratch.cold.str_x(10, 9, OFF_STATS_MEMORY_FAULTS);
@@ -891,7 +958,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let slow_lbl = self.new_label();
             self.scratch.cold.lsr_w_imm(10, 1, 12);
             self.scratch.cold.ldr_x_reg_lsl3(11, rt as u32, 10);
-            if size == 1 {
+            if self.is_abi_v4() {
+                if size == 1 {
+                    self.scratch.cold.cmp_x_imm(11, 1);
+                    self.scratch.cold.b_cond_lbl(CC_LS, slow_lbl);
+                    self.scratch.cold.bic_x_imm(11, 11, 1);
+                    self.scratch.cold.ldrb_uxtw(dst_w, 11, 1);
+                } else {
+                    self.scratch.cold.and_w_imm(12, 1, 0xFFF);
+                    self.scratch.cold.cmp_w_imm(12, 4096 - size);
+                    self.scratch.cold.ccmp_x_imm(11, 1, 4, CC_LS);
+                    self.scratch.cold.b_cond_lbl(CC_LS, slow_lbl);
+                    self.scratch.cold.bic_x_imm(11, 11, 1);
+                    self.scratch.cold.ldr_w_uxtw(dst_w, 11, 1);
+                }
+            } else if size == 1 {
                 self.scratch.cold.cbz_lbl(1, 11, slow_lbl);
                 self.scratch.cold.ldrb_uxtw(dst_w, 11, 1);
             } else {
@@ -1341,11 +1422,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         signed: bool,
     ) {
         debug_assert!(self.plan.needs_mem_reads);
-        let sh = match size {
-            1 => ShardHelper::Rd8,
-            2 => ShardHelper::Rd16,
-            4 => ShardHelper::Rd32,
-            _ => unreachable!(),
+        let sh = if self.is_abi_v4() {
+            self.try_rd_helper(size)
+        } else {
+            match size {
+                1 => ShardHelper::Rd8,
+                2 => ShardHelper::Rd16,
+                4 => ShardHelper::Rd32,
+                _ => unreachable!(),
+            }
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
         let had_w8 = self.w8_has_fpscr_bad;
@@ -1378,7 +1463,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         );
         let saved_nzcv = if nzcv_kept { nzcv_cand } else { None };
         if let Some(s) = seed {
-            if !const_ok && size == 1 {
+            if !self.is_abi_v4() && !const_ok && size == 1 {
                 self.hot().and_w_imm(16, addr_w, 0xFFF);
             }
             self.hot().add_x_uxtw(15, 11, addr_w, 0);
@@ -1473,11 +1558,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         signed: bool,
     ) {
         debug_assert!(self.plan.needs_mem_reads && self.plan.wcache_fp_reg.is_some());
-        let sh = match size {
-            1 => ShardHelper::Rd8,
-            2 => ShardHelper::Rd16,
-            4 => ShardHelper::Rd32,
-            _ => unreachable!(),
+        let sh = if self.is_abi_v4() {
+            self.try_rd_helper(size)
+        } else {
+            match size {
+                1 => ShardHelper::Rd8,
+                2 => ShardHelper::Rd16,
+                4 => ShardHelper::Rd32,
+                _ => unreachable!(),
+            }
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
         let had_w8 = self.w8_has_fpscr_bad;
@@ -2279,7 +2368,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if do_entry_seed {
             self.stream_seeded[slot] = true;
             self.emit_fast_read_check(h, size, slow_lbl, off_reg);
-            if size == 1 {
+            if !self.is_abi_v4() && size == 1 {
                 self.hot().and_w_imm(off_reg, h, 0xFFF);
             }
             self.hot().add_x_uxtw(ptr_reg, 11, h, 0);
@@ -2335,7 +2424,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.lsr_w_imm(10, h, 12);
                 self.scratch.cold.ldr_x_reg_lsl3(11, 9, 10);
             }
-            if size == 1 {
+            if self.is_abi_v4() {
+                if size == 1 {
+                    self.scratch.cold.cmp_x_imm(11, 1);
+                    self.scratch.cold.b_cond_lbl(CC_LS, slow_lbl);
+                    self.scratch.cold.bic_x_imm(11, 11, 1);
+                    self.scratch.cold.and_w_imm(off_reg, h, 0xFFF);
+                    self.scratch.cold.sub_w_imm(off_reg, off_reg, 4096 - imm);
+                } else {
+                    self.scratch.cold.and_w_imm(12, h, 0xFFF);
+                    self.scratch.cold.cmp_w_imm(12, 4096 - size);
+                    self.scratch.cold.ccmp_x_imm(11, 1, 4, CC_LS);
+                    self.scratch.cold.b_cond_lbl(CC_LS, slow_lbl);
+                    self.scratch.cold.bic_x_imm(11, 11, 1);
+                    self.scratch.cold.sub_w_imm(off_reg, 12, 4096 - imm);
+                }
+            } else if size == 1 {
                 self.scratch.cold.cbz_lbl(1, 11, slow_lbl);
                 self.scratch.cold.and_w_imm(off_reg, h, 0xFFF);
                 self.scratch.cold.sub_w_imm(off_reg, off_reg, 4096 - imm);
@@ -4504,8 +4608,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if writeback {
             self.hot().str_w(14, SP, spill0_off);
         }
-        self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        self.hot().ldr_x(0, 20, OFF_CTX_MEMORY);
+        if self.is_abi_v4() {
+            // Use x0 to load Context* so addr_w (possibly w9) is preserved untouched.
+            self.hot().ldr_x(0, 21, OFF_V4_RUNSTATE_CTX);
+            self.hot().str_w(4, 0, OFF_CTX_BLOCKS_REM);
+            self.hot().ldr_x(0, 0, OFF_CTX_MEMORY);
+        } else {
+            self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            self.hot().ldr_x(0, 20, OFF_CTX_MEMORY);
+        }
         self.hot().mov_w(1, addr_w);
         self.hot().load_u32(2, reg_mask);
         let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
@@ -4519,7 +4630,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().bl_sym(sym);
             self.emit_csvfp_reload_call_to(false);
             self.emit_sample_helper_leave();
-            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            if self.is_abi_v4() {
+                self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+            } else {
+                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
             let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
             self.clear_recent();
@@ -4547,7 +4663,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().bl_sym(sym);
             self.emit_cs_reload_call_to(false);
             self.emit_sample_helper_leave();
-            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            if self.is_abi_v4() {
+                self.hot().ldr_x(9, 21, OFF_V4_RUNSTATE_CTX);
+                self.hot().ldr_w(4, 9, OFF_CTX_BLOCKS_REM);
+            } else {
+                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
             let ok_lbl = self.new_label();
             self.hot().tbnz_lbl(0, 32, ok_lbl);
             self.emit_memory_fault(pc, 0);
