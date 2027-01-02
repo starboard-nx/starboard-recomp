@@ -262,6 +262,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let mut shader_pack_tool: Option<PathBuf> = None;
     let mut extra_fragment_states_path: Option<PathBuf> = None;
     let mut skip_shaders = false;
+    let mut compress_plugin = true;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -289,6 +290,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
                 extra_fragment_states_path = Some(PathBuf::from(next(&mut i, a)?))
             }
             "--skip-shaders" => skip_shaders = true,
+            "--no-compress-plugin" => compress_plugin = false,
             "--version" => version_override = Some(next(&mut i, a)?),
             "--jobs" | "-j" => {
                 jobs = next(&mut i, a)?
@@ -398,7 +400,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
             nro_path = switch_setup::find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
         }
-        if !skip_shaders && shader_pack_tool.is_none() {
+        if (!skip_shaders || compress_plugin) && shader_pack_tool.is_none() {
             shader_pack_tool =
                 starboard_kit_tools::shader_pack::find_shader_pack_tool(exe_dir.as_deref(), &cwd);
         }
@@ -426,6 +428,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             shader_pack_tool,
             extra_fragment_states_path,
             skip_shaders,
+            compress_plugin,
         })?
     } else {
         let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
@@ -451,6 +454,10 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
                     .to_string(),
             );
         };
+        if compress_plugin && shader_pack_tool.is_none() {
+            shader_pack_tool =
+                starboard_kit_tools::shader_pack::find_shader_pack_tool(exe_dir.as_deref(), &cwd);
+        }
         switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
             install_dir: existing_install_dir,
             out_sd_root: existing_sd_root,
@@ -459,6 +466,8 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             extra_patch_search_dirs,
             jobs,
             sample_profile,
+            shader_pack_tool,
+            compress_plugin,
         })?
     };
     if summary.patch_only_fast_path {

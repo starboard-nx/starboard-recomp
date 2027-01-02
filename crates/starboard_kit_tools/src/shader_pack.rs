@@ -25,6 +25,23 @@ pub const DKP1_VERSION: u32 = 1;
 pub const DKSH_MAGIC: u32 = 0x4853_4B44; // "DKSH"
 pub const PER_WARP_SCRATCH_LIMIT: u32 = 16 * 1024;
 pub const EXTRA_FRAGMENT_STATES_FILE: &str = "extra_fragment_states.txt";
+pub const DEFAULT_ZSTD_ELF_LEVEL: u32 = 6;
+pub const DEFAULT_ZSTD_ELF_FRAME_BYTES: u32 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderPackToolInfo {
+    pub uam_identity: String,
+    pub recipe_version: u32,
+    pub zstd_elf: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressedElfResult {
+    pub original_bytes: u64,
+    pub compressed_bytes: u64,
+    pub frames: u32,
+    pub already_compressed: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct ShaderJob {
@@ -321,9 +338,9 @@ pub fn existing_pack_entry_count(
     Some((pack_path, stamp_path, count, meta.len()))
 }
 
-/// Queries `starboard-shader-pack --info` to obtain `(uam_identity, recipe_version)`
-/// cheaply before running extraction so existing up-to-date packs are reused in < 5 ms.
-pub fn query_tool_info(tool_path: &Path) -> Result<(String, u32), String> {
+/// Queries `starboard-shader-pack --info` for compiler identity, recipe version,
+/// and optional seekable ZSTD ELF compression support (`zstd_elf=1`).
+pub fn query_tool_info_detailed(tool_path: &Path) -> Result<ShaderPackToolInfo, String> {
     let output = Command::new(tool_path)
         .arg("--info")
         .stdout(Stdio::piped())
@@ -336,16 +353,107 @@ pub fn query_tool_info(tool_path: &Path) -> Result<(String, u32), String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut uam_id = None;
     let mut recipe = None;
+    let mut zstd_elf = false;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("uam_identity=") {
             uam_id = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("recipe_version=") {
             recipe = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("zstd_elf=") {
+            zstd_elf = v.trim() == "1";
         }
     }
     match (uam_id, recipe) {
-        (Some(id), Some(r)) if !id.is_empty() => Ok((id, r)),
+        (Some(uam_identity), Some(recipe_version)) if !uam_identity.is_empty() => {
+            Ok(ShaderPackToolInfo {
+                uam_identity,
+                recipe_version,
+                zstd_elf,
+            })
+        }
         _ => Err("invalid output from starboard-shader-pack --info".into()),
+    }
+}
+
+/// Queries `starboard-shader-pack --info` to obtain `(uam_identity, recipe_version)`
+/// cheaply before running extraction so existing up-to-date packs are reused in < 5 ms.
+pub fn query_tool_info(tool_path: &Path) -> Result<(String, u32), String> {
+    query_tool_info_detailed(tool_path).map(|info| (info.uam_identity, info.recipe_version))
+}
+
+/// Returns `true` iff `tool_path --info` advertises `zstd_elf=1`.
+pub fn tool_supports_zstd_elf(tool_path: &Path) -> bool {
+    query_tool_info_detailed(tool_path).is_ok_and(|info| info.zstd_elf)
+}
+
+/// Compresses an AArch64 Switch `.so` plugin in place into RFC 8878 seekable ZSTD
+/// via `starboard-shader-pack --compress-elf`.
+///
+/// Returns `Ok(None)` when the tool is absent, when a legacy binary does not recognize
+/// `--compress-elf`, or when the ELF is skipped (`SkippedTooSmall` / `SkippedLowGain`),
+/// leaving the uncompressed `.so` intact.
+pub fn compress_elf_plugin_seekable(
+    tool_path: &Path,
+    plugin_path: &Path,
+    level: u32,
+    frame_bytes: u32,
+    jobs: usize,
+) -> Result<Option<CompressedElfResult>, String> {
+    let out = match Command::new(tool_path)
+        .args(["--compress-elf", "--in"])
+        .arg(plugin_path)
+        .args([
+            "--level",
+            &level.to_string(),
+            "--frame-bytes",
+            &frame_bytes.to_string(),
+            "--jobs",
+            &jobs.max(1).to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("spawn {} --compress-elf: {e}", tool_path.display())),
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("unknown") || lower.contains("usage:") {
+            return Ok(None);
+        }
+        return Err(format!("compress-elf failed ({}): {}", out.status, err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut status, mut orig, mut comp, mut frames) = (None::<u32>, 0u64, 0u64, 0u32);
+    for tok in text.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("status=") {
+            status = v.parse().ok();
+        } else if let Some(v) = tok.strip_prefix("orig=") {
+            orig = v.parse().unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("comp=") {
+            comp = v.parse().unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("frames=") {
+            frames = v.parse().unwrap_or(0);
+        }
+    }
+    match status {
+        Some(0) if comp > 0 => Ok(Some(CompressedElfResult {
+            original_bytes: orig,
+            compressed_bytes: comp,
+            frames,
+            already_compressed: false,
+        })),
+        Some(1) if comp > 0 => Ok(Some(CompressedElfResult {
+            original_bytes: orig,
+            compressed_bytes: comp,
+            frames,
+            already_compressed: true,
+        })),
+        Some(2) | Some(5) => Ok(None),
+        _ => Err(format!("unexpected --compress-elf output: {}", text.trim())),
     }
 }
 
@@ -1142,6 +1250,172 @@ mod tests {
         assert_eq!(b_legacy.extra_states_fingerprint, 0);
         let logged_legacy = fs::read_to_string(&args_log).unwrap();
         assert!(!logged_legacy.contains("--extra-fragment-states"), "{logged_legacy}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zstd_elf_capability_and_compress_roundtrip_with_legacy_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starboard_zstd_elf_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let plugin = dir.join("demo_title_aot.so");
+        let args_log = dir.join("compress_args.log");
+        fs::write(&plugin, vec![0x7Fu8; 8192]).unwrap();
+
+        // 1. Modern mock tool advertising zstd_elf=1.
+        let modern = dir.join("mock-zstd-tool.sh");
+        fs::write(
+            &modern,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   --info)\n\
+                     printf 'uam_identity=abc123\\nrecipe_version=13\\nper_warp_scratch=16384\\nzstd_elf=1\\n'\n\
+                     ;;\n\
+                   --compress-elf)\n\
+                     printf '%s\\n' \"$@\" > \"{}\"\n\
+                     printf 'status=0 orig=8192 comp=2048 frames=1\\n'\n\
+                     ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&modern, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let info = query_tool_info_detailed(&modern).unwrap();
+        assert_eq!(info.uam_identity, "abc123");
+        assert_eq!(info.recipe_version, 13);
+        assert!(info.zstd_elf);
+        assert_eq!(query_tool_info(&modern).unwrap(), ("abc123".to_string(), 13));
+        assert!(tool_supports_zstd_elf(&modern));
+
+        let res = compress_elf_plugin_seekable(
+            &modern,
+            &plugin,
+            DEFAULT_ZSTD_ELF_LEVEL,
+            DEFAULT_ZSTD_ELF_FRAME_BYTES,
+            4,
+        )
+        .unwrap()
+        .expect("expected compressed result");
+        assert_eq!(res.original_bytes, 8192);
+        assert_eq!(res.compressed_bytes, 2048);
+        assert_eq!(res.frames, 1);
+        assert!(!res.already_compressed);
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            logged.contains("--compress-elf")
+                && logged.contains(&format!("--in\n{}", plugin.display()))
+                && logged.contains("--level\n6"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("--frame-bytes\n2097152") && logged.contains("--jobs\n4"),
+            "{logged}"
+        );
+
+        // 2. Idempotent already-compressed (status=1) and skipped (status=2/5) responses.
+        let already = dir.join("mock-already-tool.sh");
+        fs::write(
+            &already,
+            "#!/bin/sh\nprintf 'status=1 orig=8192 comp=2048 frames=1\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&already, fs::Permissions::from_mode(0o755)).unwrap();
+        let res_already = compress_elf_plugin_seekable(
+            &already,
+            &plugin,
+            DEFAULT_ZSTD_ELF_LEVEL,
+            DEFAULT_ZSTD_ELF_FRAME_BYTES,
+            2,
+        )
+        .unwrap()
+        .expect("expected already-compressed result");
+        assert!(res_already.already_compressed);
+        assert_eq!(res_already.compressed_bytes, 2048);
+
+        for skip_code in [2u32, 5u32] {
+            let skipped = dir.join(format!("mock-skip-{skip_code}.sh"));
+            fs::write(
+                &skipped,
+                format!("#!/bin/sh\nprintf 'status={skip_code} orig=8192 comp=0 frames=0\\n'\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&skipped, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                compress_elf_plugin_seekable(
+                    &skipped,
+                    &plugin,
+                    DEFAULT_ZSTD_ELF_LEVEL,
+                    DEFAULT_ZSTD_ELF_FRAME_BYTES,
+                    2,
+                )
+                .unwrap(),
+                None
+            );
+        }
+
+        // 3. Absent tool path -> graceful false / Ok(None).
+        let missing = dir.join("no-such-shader-pack");
+        assert!(!tool_supports_zstd_elf(&missing));
+        assert_eq!(
+            compress_elf_plugin_seekable(
+                &missing,
+                &plugin,
+                DEFAULT_ZSTD_ELF_LEVEL,
+                DEFAULT_ZSTD_ELF_FRAME_BYTES,
+                2,
+            )
+            .unwrap(),
+            None
+        );
+
+        // 4. Legacy tool without zstd_elf=1 rejects --compress-elf -> graceful Ok(None).
+        let legacy = dir.join("mock-legacy-tool.sh");
+        fs::write(
+            &legacy,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --info) printf 'uam_identity=abc123\\nrecipe_version=13\\n' ;;\n\
+               *) echo 'unknown argument: --in' >&2; exit 2 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!tool_supports_zstd_elf(&legacy));
+        assert_eq!(
+            compress_elf_plugin_seekable(&legacy, &plugin, 6, DEFAULT_ZSTD_ELF_FRAME_BYTES, 2)
+                .unwrap(),
+            None
+        );
+
+        // 5. Hard failure returns Err so setup logs a warning and keeps uncompressed .so.
+        let failing = dir.join("mock-failing-tool.sh");
+        fs::write(
+            &failing,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --info) printf 'uam_identity=abc123\\nrecipe_version=13\\nzstd_elf=1\\n' ;;\n\
+               *) echo 'starboard-shader-pack: compress-elf failed (status=7): verify mismatch' >&2; exit 1 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            compress_elf_plugin_seekable(&failing, &plugin, 6, DEFAULT_ZSTD_ELF_FRAME_BYTES, 1)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -85,6 +85,7 @@ fn print_usage(game_config_path: Option<&PathBuf>) {
          \x20 --extra-fragment-states P\n\
          \x20                      Optional extra_fragment_states.txt for shader precompilation\n\
          \x20 --skip-shaders       Skip PC-side Switch shader precompilation\n\
+         \x20 --no-compress-plugin Keep uncompressed ELF plugin instead of seekable ZSTD-6\n\
          \x20 --version STR        Override version.txt string\n\
          \x20 --aot-sample-profile Emit sampling profiler instrumentation in title AOT plugin\n\
          \x20 -h, --help           Show this help"
@@ -118,6 +119,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     let mut shader_pack_tool: Option<PathBuf> = None;
     let mut extra_fragment_states_path: Option<PathBuf> = None;
     let mut skip_shaders = false;
+    let mut compress_plugin = true;
     let mut jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -151,6 +153,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             "--shader-pack-tool" => shader_pack_tool = Some(next_path(&mut i, a)?),
             "--extra-fragment-states" => extra_fragment_states_path = Some(next_path(&mut i, a)?),
             "--skip-shaders" => skip_shaders = true,
+            "--no-compress-plugin" => compress_plugin = false,
             "--version" => version_override = Some(next_str(&mut i, a)?),
             "--jobs" | "-j" => {
                 jobs = next_str(&mut i, a)?
@@ -272,7 +275,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             nro_path = find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
         }
 
-        if !skip_shaders && shader_pack_tool.is_none() {
+        if (!skip_shaders || compress_plugin) && shader_pack_tool.is_none() {
             shader_pack_tool = find_shader_pack_tool(exe_dir.as_deref(), &cwd);
         }
         if extra_fragment_states_path.is_none() && game_config_path.is_none() {
@@ -304,6 +307,7 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             shader_pack_tool,
             extra_fragment_states_path,
             skip_shaders,
+            compress_plugin,
         })?;
         (summary, out_sd_root)
     } else {
@@ -325,6 +329,9 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
                     .as_deref()
                     .is_some_and(|ed| existing_install_dir.starts_with(ed));
             let extra_patch_search_dirs = build_search_dirs(prefer_exe);
+            if compress_plugin && shader_pack_tool.is_none() {
+                shader_pack_tool = find_shader_pack_tool(exe_dir.as_deref(), &cwd);
+            }
             let summary = run_switch_patch_install(&SwitchPatchInstallOptions {
                 install_dir: existing_install_dir,
                 out_sd_root: existing_sd_root.clone(),
@@ -333,6 +340,8 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
                 extra_patch_search_dirs,
                 jobs,
                 sample_profile,
+                shader_pack_tool,
+                compress_plugin,
             })?;
             (summary, existing_sd_root)
         } else if let Some(ref patch) = ips_patch_path {
@@ -376,9 +385,14 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
             theme.print_kv(
                 "Patch AOT",
                 &format!(
-                    "{} ({:.1} MB, {} {})",
+                    "{} ({:.1} MB{}, {} {})",
                     slot_plugin.display(),
                     summary.code_patch_plugin_bytes as f64 / (1024.0 * 1024.0),
+                    if summary.code_patch_plugin_compressed {
+                        ", seekable ZSTD-6"
+                    } else {
+                        ""
+                    },
                     format_count(summary.code_patch_functions),
                     if summary.code_patch_functions == 1 {
                         "function"
@@ -479,18 +493,28 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     theme.print_kv(
         "Plugin",
         &format!(
-            "{} ({:.1} MB)",
+            "{} ({:.1} MB{})",
             summary.plugin_path.display(),
             summary.plugin_bytes as f64 / (1024.0 * 1024.0),
+            if summary.plugin_compressed {
+                ", seekable ZSTD-6"
+            } else {
+                ""
+            },
         ),
     );
     if let Some(ref slot_plugin) = summary.code_patch_plugin_path {
         theme.print_kv(
             "Patch AOT",
             &format!(
-                "{} ({:.1} MB, {} {})",
+                "{} ({:.1} MB{}, {} {})",
                 slot_plugin.display(),
                 summary.code_patch_plugin_bytes as f64 / (1024.0 * 1024.0),
+                if summary.code_patch_plugin_compressed {
+                    ", seekable ZSTD-6"
+                } else {
+                    ""
+                },
                 format_count(summary.code_patch_functions),
                 if summary.code_patch_functions == 1 {
                     "function"

@@ -252,6 +252,7 @@ mod tests {
                 shader_pack_tool: None,
                 extra_fragment_states_path: None,
                 skip_shaders: true,
+                compress_plugin: true,
             })
         };
 
@@ -430,6 +431,7 @@ mod tests {
                 shader_pack_tool: None,
                 extra_fragment_states_path: None,
                 skip_shaders: true,
+                compress_plugin: true,
             })
         };
 
@@ -529,6 +531,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("initial vanilla install");
 
@@ -573,6 +576,8 @@ mod tests {
             extra_patch_search_dirs: Vec::new(),
             jobs: 1,
             sample_profile: false,
+            shader_pack_tool: None,
+            compress_plugin: true,
         })
         .expect("fast patch-add from existing install");
 
@@ -608,6 +613,8 @@ mod tests {
             extra_patch_search_dirs: vec![dir.clone()],
             jobs: 1,
             sample_profile: false,
+            shader_pack_tool: None,
+            compress_plugin: true,
         })
         .expect("fast patch-add replacing with base variant");
 
@@ -661,6 +668,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("vanilla setup succeeds when auto-discovered patch is for another region");
         assert_eq!(summary.ips_patch_applied, None);
@@ -681,6 +689,8 @@ mod tests {
                 extra_patch_search_dirs: vec![tool_dir.clone()],
                 jobs: 1,
                 sample_profile: false,
+                shader_pack_tool: None,
+                compress_plugin: true,
             },
         ) {
             Ok(_) => panic!("incompatible patch zip must fail fast patch install"),
@@ -734,6 +744,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("dual-payload setup");
         assert!(slot_dir.is_dir());
@@ -755,6 +766,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("in-place setup");
         assert!(!slot_dir.exists(), "stale dual-payload slot must be cleared in --in-place-patch mode");
@@ -771,6 +783,8 @@ mod tests {
                 extra_patch_search_dirs: Vec::new(),
                 jobs: 1,
                 sample_profile: false,
+                shader_pack_tool: None,
+                compress_plugin: true,
             },
         ) {
             Ok(_) => panic!("bps targeting vanilla code must fail against already-patched code.bin"),
@@ -839,6 +853,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("vanilla build succeeds when hd_hud .7z lacks companion layout");
 
@@ -866,6 +881,8 @@ mod tests {
                 extra_patch_search_dirs: vec![tool_dir.clone()],
                 jobs: 1,
                 sample_profile: false,
+                shader_pack_tool: None,
+                compress_plugin: true,
             },
         ) {
             Ok(_) => panic!("incomplete hd_hud .7z must fail fast patch install"),
@@ -892,6 +909,8 @@ mod tests {
                 extra_patch_search_dirs: vec![tool_dir.clone()],
                 jobs: 1,
                 sample_profile: false,
+                shader_pack_tool: None,
+                compress_plugin: true,
             },
         )
         .expect("fast patch install with auto-paired companion layout .7z");
@@ -990,6 +1009,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("dual-variant setup");
 
@@ -1039,6 +1059,8 @@ mod tests {
                 extra_patch_search_dirs: vec![tool_dir.clone()],
                 jobs: 1,
                 sample_profile: false,
+                shader_pack_tool: None,
+                compress_plugin: true,
             },
         )
         .expect("fast dual-variant patch install");
@@ -1059,6 +1081,8 @@ mod tests {
                 extra_patch_search_dirs: vec![tool_dir.clone()],
                 jobs: 1,
                 sample_profile: false,
+                shader_pack_tool: None,
+                compress_plugin: true,
             },
         )
         .expect("fast base-only patch install");
@@ -1174,6 +1198,7 @@ mod tests {
                 shader_pack_tool: tool,
                 extra_fragment_states_path: None,
                 skip_shaders,
+                compress_plugin: true,
             })
         };
 
@@ -1267,6 +1292,7 @@ mod tests {
             shader_pack_tool: None,
             extra_fragment_states_path: None,
             skip_shaders: true,
+            compress_plugin: true,
         })
         .expect("setup with skip_shaders");
         assert_eq!(
@@ -1330,6 +1356,7 @@ mod tests {
             shader_pack_tool: Some(legacy_tool),
             extra_fragment_states_path: None,
             skip_shaders: false,
+            compress_plugin: true,
         })
         .expect("legacy shader pack tool fallback");
         assert_eq!(s_legacy.shaders_compiled, 1);
@@ -1346,6 +1373,345 @@ mod tests {
             fs::read_to_string(sd_legacy.join("switch/demo/shadercache/precompile-fast.stamp"))
                 .unwrap(),
             stamp_none
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switch_setup_compresses_plugins_and_handles_opt_out_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("switch_zstd_elf_e2e");
+        let (code, exheader, romfs) = make_demo_code_and_exheader();
+        let cxi_path = dir.join("game.cxi");
+        fs::write(&cxi_path, make_synthetic_cxi(&code, &exheader, &romfs, 0x07E0)).unwrap();
+        let game_cfg_path = dir.join("starboard-game.json");
+        write_demo_game_config(&game_cfg_path, &code, &exheader);
+
+        // Dual-variant patches (base + HD HUD) so we exercise vanilla, code_patch/,
+        // and code_patch_hdhud/ .so outputs in both full setup and patch-only fast-path.
+        let mut base_code = code.clone();
+        base_code[0..4].copy_from_slice(&0xE3A0_0011u32.to_le_bytes());
+        let bps_base = build_bps1_patch(&code, &base_code);
+
+        let mut hd_code = code.clone();
+        hd_code[0..4].copy_from_slice(&0xE3A0_0022u32.to_le_bytes());
+        let bps_hd = build_bps1_patch(&code, &hd_code);
+
+        let patch_dir = dir.join("patches");
+        fs::create_dir_all(&patch_dir).unwrap();
+        let base_zip = zip_store::build_store_zip(&[("v110/3ds/code.bps", &bps_base)]);
+        fs::write(patch_dir.join("example_mod_v1.5.zip"), &base_zip).unwrap();
+        let hd_zip = zip_store::build_store_zip(&[("v110/3ds/code.bps", &bps_hd)]);
+        fs::write(patch_dir.join("example_mod_v1.5_plus_hd_hud.zip"), &hd_zip).unwrap();
+        let layout_zip = zip_store::build_store_zip(&[(
+            "romfs/layout/hud_overlay.gar",
+            b"HD_HUD_LAYOUT_DATA",
+        )]);
+        fs::write(patch_dir.join("example_big_screen_layout.zip"), &layout_zip).unwrap();
+
+        let args_log = dir.join("compress_invocations.log");
+        let zstd_magic = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8];
+        let elf_magic = [0x7Fu8, b'E', b'L', b'F'];
+
+        // Mock modern starboard-shader-pack advertising zstd_elf=1.
+        // Replaces --in file with a synthetic ZSTD-magic payload and prints status=0.
+        let modern_tool = dir.join("mock-modern-zstd-pack.sh");
+        fs::write(
+            &modern_tool,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   --info)\n\
+                     printf 'uam_identity=deadbeef01234567\\nrecipe_version=13\\nper_warp_scratch=16384\\nzstd_elf=1\\n'\n\
+                     ;;\n\
+                   --compress-elf)\n\
+                     printf 'CALL:%s\\n' \"$*\" >> \"{}\"\n\
+                     in_path=\"\"\n\
+                     prev=\"\"\n\
+                     for a in \"$@\"; do\n\
+                       if [ \"$prev\" = \"--in\" ]; then in_path=\"$a\"; fi\n\
+                       prev=\"$a\"\n\
+                     done\n\
+                     orig=$(wc -c < \"$in_path\" | tr -d ' ')\n\
+                     printf '\\050\\265\\057\\375SEEKABLE_ZSTD_MOCK' > \"$in_path\"\n\
+                     comp=$(wc -c < \"$in_path\" | tr -d ' ')\n\
+                     printf 'status=0 orig=%s comp=%s frames=1\\n' \"$orig\" \"$comp\"\n\
+                     ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&modern_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Full setup with skip_shaders=true, compress_plugin=true, dual_payload=true:
+        //    vanilla, code_patch/, AND code_patch_hdhud/ plugins are all compressed.
+        let sd_modern = dir.join("sd_modern");
+        let s_modern = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_modern.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![patch_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 2,
+            sample_profile: false,
+            version_override: Some("0.6.0".to_string()),
+            shader_pack_tool: Some(modern_tool.clone()),
+            extra_fragment_states_path: None,
+            skip_shaders: true,
+            compress_plugin: true,
+        })
+        .expect("modern compressed setup");
+
+        assert!(s_modern.plugin_compressed);
+        assert!(s_modern.code_patch_plugin_compressed);
+        let install_modern = sd_modern.join("switch/demo");
+        let game_modern = install_modern.join("game");
+        let vanilla_bytes = fs::read(game_modern.join("demo_title_aot.so")).unwrap();
+        let patch_bytes = fs::read(game_modern.join("patches/code_patch/demo_title_aot.so")).unwrap();
+        let hdhud_bytes =
+            fs::read(game_modern.join("patches/code_patch_hdhud/demo_title_aot.so")).unwrap();
+        assert_eq!(&vanilla_bytes[0..4], &zstd_magic);
+        assert_eq!(&patch_bytes[0..4], &zstd_magic);
+        assert_eq!(&hdhud_bytes[0..4], &zstd_magic);
+        assert_eq!(s_modern.plugin_bytes, vanilla_bytes.len());
+        assert_eq!(s_modern.code_patch_plugin_bytes, patch_bytes.len());
+        assert_eq!(s_modern.code_patch_hdhud_plugin_bytes, hdhud_bytes.len());
+
+        let build_info = fs::read_to_string(install_modern.join("logs/build-info.txt")).unwrap();
+        assert!(build_info.contains("ET_DYN, seekable ZSTD-6"), "{build_info}");
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert_eq!(logged.lines().count(), 3, "expected 3 plugin compressions:\n{logged}");
+        for line in logged.lines() {
+            assert!(
+                line.contains("--compress-elf --in ")
+                    && line.contains("--level 6 --frame-bytes 2097152 --jobs 2"),
+                "unexpected compress flags: {line}"
+            );
+        }
+
+        // 2. Patch-only fast-path with modern tool compresses code_patch/ + code_patch_hdhud/.
+        let _ = fs::remove_file(&args_log);
+        let s_fast = switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
+            install_dir: install_modern.clone(),
+            out_sd_root: sd_modern.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![patch_dir.clone()],
+            jobs: 3,
+            sample_profile: false,
+            shader_pack_tool: Some(modern_tool.clone()),
+            compress_plugin: true,
+        })
+        .expect("modern compressed fast patch install");
+        assert!(s_fast.patch_only_fast_path);
+        assert!(!s_fast.plugin_compressed, "vanilla plugin untouched in patch-only fast-path");
+        assert!(s_fast.code_patch_plugin_compressed);
+        assert_eq!(
+            &fs::read(game_modern.join("patches/code_patch/demo_title_aot.so")).unwrap()[0..4],
+            &zstd_magic
+        );
+        assert_eq!(
+            &fs::read(game_modern.join("patches/code_patch_hdhud/demo_title_aot.so")).unwrap()[0..4],
+            &zstd_magic
+        );
+        let fast_logged = fs::read_to_string(&args_log).unwrap();
+        assert_eq!(fast_logged.lines().count(), 2, "{fast_logged}");
+        for line in fast_logged.lines() {
+            assert!(
+                line.contains("--level 6 --frame-bytes 2097152 --jobs 3"),
+                "unexpected fast-path flags: {line}"
+            );
+        }
+
+        // 3. --no-compress-plugin (compress_plugin: false) skips compression even with modern tool.
+        let _ = fs::remove_file(&args_log);
+        let sd_opt_out = dir.join("sd_opt_out");
+        let s_opt_out = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_opt_out.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![patch_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.6.0".to_string()),
+            shader_pack_tool: Some(modern_tool.clone()),
+            extra_fragment_states_path: None,
+            skip_shaders: true,
+            compress_plugin: false,
+        })
+        .expect("opt-out uncompressed setup");
+        assert!(!s_opt_out.plugin_compressed);
+        assert!(!s_opt_out.code_patch_plugin_compressed);
+        assert!(!args_log.exists(), "opt-out must never invoke --compress-elf");
+        let game_opt_out = sd_opt_out.join("switch/demo/game");
+        assert_eq!(&fs::read(game_opt_out.join("demo_title_aot.so")).unwrap()[0..4], &elf_magic);
+        assert_eq!(
+            &fs::read(game_opt_out.join("patches/code_patch/demo_title_aot.so")).unwrap()[0..4],
+            &elf_magic
+        );
+        let opt_out_info =
+            fs::read_to_string(sd_opt_out.join("switch/demo/logs/build-info.txt")).unwrap();
+        assert!(!opt_out_info.contains("seekable ZSTD-6"), "{opt_out_info}");
+
+        let s_fast_opt_out =
+            switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
+                install_dir: sd_opt_out.join("switch/demo"),
+                out_sd_root: sd_opt_out.clone(),
+                game_config_path: Some(game_cfg_path.clone()),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![patch_dir.clone()],
+                jobs: 1,
+                sample_profile: false,
+                shader_pack_tool: Some(modern_tool.clone()),
+                compress_plugin: false,
+            })
+            .expect("opt-out fast patch install");
+        assert!(!s_fast_opt_out.code_patch_plugin_compressed);
+        assert!(!args_log.exists(), "fast-path opt-out must never invoke --compress-elf");
+        assert_eq!(
+            &fs::read(game_opt_out.join("patches/code_patch/demo_title_aot.so")).unwrap()[0..4],
+            &elf_magic
+        );
+
+        // 4. Legacy tool (no zstd_elf=1 in --info): clean skip, uncompressed .so preserved.
+        let legacy_called = dir.join("legacy_called.log");
+        let legacy_tool = dir.join("mock-legacy-zstd-pack.sh");
+        fs::write(
+            &legacy_tool,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   --info)\n\
+                     printf 'uam_identity=deadbeef01234567\\nrecipe_version=13\\nper_warp_scratch=16384\\n'\n\
+                     ;;\n\
+                   *)\n\
+                     echo \"unexpected:$*\" >> \"{}\"\n\
+                     echo 'unknown argument: --compress-elf' >&2\n\
+                     exit 2\n\
+                     ;;\n\
+                 esac\n",
+                legacy_called.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&legacy_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sd_legacy = dir.join("sd_legacy_zstd");
+        let s_legacy = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_legacy.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![patch_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.6.0".to_string()),
+            shader_pack_tool: Some(legacy_tool),
+            extra_fragment_states_path: None,
+            skip_shaders: true,
+            compress_plugin: true,
+        })
+        .expect("legacy tool clean skip");
+        assert!(!s_legacy.plugin_compressed);
+        assert!(!s_legacy.code_patch_plugin_compressed);
+        assert!(
+            !legacy_called.exists(),
+            "legacy tool without zstd_elf=1 must not be invoked with --compress-elf"
+        );
+        let game_legacy = sd_legacy.join("switch/demo/game");
+        assert_eq!(&fs::read(game_legacy.join("demo_title_aot.so")).unwrap()[0..4], &elf_magic);
+        assert_eq!(
+            &fs::read(game_legacy.join("patches/code_patch/demo_title_aot.so")).unwrap()[0..4],
+            &elf_magic
+        );
+
+        // 5. Failing --compress-elf tool (non-zero exit, leaves file untouched):
+        //    non-fatal warning, uncompressed .so preserved!
+        let failing_tool = dir.join("mock-failing-zstd-pack.sh");
+        fs::write(
+            &failing_tool,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --info)\n\
+                 printf 'uam_identity=deadbeef01234567\\nrecipe_version=13\\nper_warp_scratch=16384\\nzstd_elf=1\\n'\n\
+                 ;;\n\
+               --compress-elf)\n\
+                 echo 'starboard-shader-pack: compress-elf failed (status=7): verify mismatch' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *) exit 2 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&failing_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sd_fail = dir.join("sd_fail");
+        let s_fail = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+            dump_path: cxi_path.clone(),
+            nro_path: None,
+            out_sd_root: sd_fail.clone(),
+            game_config_path: Some(game_cfg_path.clone()),
+            supported_path: None,
+            ips_patch_path: None,
+            extra_patch_search_dirs: vec![patch_dir.clone()],
+            dual_payload: true,
+            allow_any: false,
+            jobs: 1,
+            sample_profile: false,
+            version_override: Some("0.6.0".to_string()),
+            shader_pack_tool: Some(failing_tool.clone()),
+            extra_fragment_states_path: None,
+            skip_shaders: true,
+            compress_plugin: true,
+        })
+        .expect("failing compress-elf must remain non-fatal");
+        assert!(!s_fail.plugin_compressed);
+        assert!(!s_fail.code_patch_plugin_compressed);
+        let game_fail = sd_fail.join("switch/demo/game");
+        assert_eq!(&fs::read(game_fail.join("demo_title_aot.so")).unwrap()[0..4], &elf_magic);
+        assert_eq!(
+            &fs::read(game_fail.join("patches/code_patch/demo_title_aot.so")).unwrap()[0..4],
+            &elf_magic
+        );
+        let fail_info = fs::read_to_string(sd_fail.join("switch/demo/logs/build-info.txt")).unwrap();
+        assert!(!fail_info.contains("seekable ZSTD-6"), "{fail_info}");
+
+        let s_fast_fail =
+            switch_setup::run_switch_patch_install(&switch_setup::SwitchPatchInstallOptions {
+                install_dir: sd_fail.join("switch/demo"),
+                out_sd_root: sd_fail.clone(),
+                game_config_path: Some(game_cfg_path),
+                ips_patch_path: None,
+                extra_patch_search_dirs: vec![patch_dir],
+                jobs: 1,
+                sample_profile: false,
+                shader_pack_tool: Some(failing_tool),
+                compress_plugin: true,
+            })
+            .expect("failing compress-elf in patch-only fast-path must remain non-fatal");
+        assert!(!s_fast_fail.code_patch_plugin_compressed);
+        assert_eq!(
+            &fs::read(game_fail.join("patches/code_patch/demo_title_aot.so")).unwrap()[0..4],
+            &elf_magic
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -44,9 +44,10 @@ use crate::ips::{
 };
 use crate::manifest::{build_process_manifest, build_process_manifest_with_source_paths};
 use crate::shader_pack::{
-    build_precompile_stamp, compile_shader_bundle_coordinated,
+    build_precompile_stamp, compile_shader_bundle_coordinated, compress_elf_plugin_seekable,
     compute_extra_fragment_states_fingerprint_from_bytes, existing_pack_entry_count,
-    extract_shader_jobs_with_extra, query_tool_info, ShaderPackResult, WorkerReleaseGate,
+    extract_shader_jobs_with_extra, query_tool_info, tool_supports_zstd_elf, ShaderPackResult,
+    WorkerReleaseGate, DEFAULT_ZSTD_ELF_FRAME_BYTES, DEFAULT_ZSTD_ELF_LEVEL,
     EXTRA_FRAGMENT_STATES_FILE,
 };
 use crate::ui::Theme;
@@ -108,6 +109,7 @@ pub struct SwitchSetupOptions {
     pub shader_pack_tool: Option<PathBuf>,
     pub extra_fragment_states_path: Option<PathBuf>,
     pub skip_shaders: bool,
+    pub compress_plugin: bool,
 }
 
 pub struct SwitchPatchInstallOptions {
@@ -118,6 +120,8 @@ pub struct SwitchPatchInstallOptions {
     pub extra_patch_search_dirs: Vec<PathBuf>,
     pub jobs: usize,
     pub sample_profile: bool,
+    pub shader_pack_tool: Option<PathBuf>,
+    pub compress_plugin: bool,
 }
 
 pub struct SwitchSetupSummary {
@@ -127,12 +131,14 @@ pub struct SwitchSetupSummary {
     pub sm3dl_dir: PathBuf,
     pub plugin_path: PathBuf,
     pub plugin_bytes: usize,
+    pub plugin_compressed: bool,
     pub nro_copied: bool,
     pub icon_patched: bool,
     pub ips_patch_applied: Option<(String, usize)>,
     pub code_patch_slot_dir: Option<PathBuf>,
     pub code_patch_plugin_path: Option<PathBuf>,
     pub code_patch_plugin_bytes: usize,
+    pub code_patch_plugin_compressed: bool,
     pub code_patch_functions: usize,
     pub code_patch_name: Option<String>,
     pub code_patch_variant: Option<String>,
@@ -946,9 +952,15 @@ struct AotCompileRequest<'a> {
     plugin_path: &'a Path,
     jobs: usize,
     sample_profile: bool,
+    compress_tool: Option<&'a Path>,
 }
 
-fn compile_switch_aot_plugin(req: &AotCompileRequest<'_>) -> Result<SwitchPluginOutput, String> {
+struct CompiledSwitchPlugin {
+    output: SwitchPluginOutput,
+    compressed: bool,
+}
+
+fn compile_switch_aot_plugin(req: &AotCompileRequest<'_>) -> Result<CompiledSwitchPlugin, String> {
     let segs = parse_exheader_segments(req.ex_bytes)?;
     let mut disc_opts = DiscoverOptions::for_aot();
     disc_opts.extended_code_range = req.extended_code_range;
@@ -990,13 +1002,36 @@ fn compile_switch_aot_plugin(req: &AotCompileRequest<'_>) -> Result<SwitchPlugin
     } else {
         &[]
     };
-    compile_program_to_switch_plugin(
+    let mut output = compile_program_to_switch_plugin(
         &ir_funcs,
         &ext_entries,
         literal_bytes,
         req.plugin_path,
         &compile_opts,
-    )
+    )?;
+    let mut compressed = false;
+    if let Some(tool) = req.compress_tool {
+        match compress_elf_plugin_seekable(
+            tool,
+            req.plugin_path,
+            DEFAULT_ZSTD_ELF_LEVEL,
+            DEFAULT_ZSTD_ELF_FRAME_BYTES,
+            req.jobs,
+        ) {
+            Ok(Some(res)) => {
+                output.elf_stats.total_bytes = res.compressed_bytes as usize;
+                compressed = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "warning: keeping uncompressed {} ({err})",
+                    req.plugin_path.display()
+                );
+            }
+        }
+    }
+    Ok(CompiledSwitchPlugin { output, compressed })
 }
 
 fn code_patch_slot_dir(game_dir: &Path) -> PathBuf {
@@ -1309,8 +1344,15 @@ pub fn run_switch_patch_install(
 
     let s2 = Instant::now();
     theme.print_step_progress(2, 2, "Compiling patched AOT plugin...", 60);
+    let compress_tool = if opts.compress_plugin {
+        opts.shader_pack_tool
+            .as_deref()
+            .filter(|p| p.is_file() && tool_supports_zstd_elf(p))
+    } else {
+        None
+    };
     struct StagedSlotArtifacts {
-        plugin: SwitchPluginOutput,
+        plugin: CompiledSwitchPlugin,
         romfs_files: usize,
         texture_files: usize,
     }
@@ -1325,6 +1367,7 @@ pub fn run_switch_patch_install(
                 plugin_path: &staging_plugin_path,
                 jobs: opts.jobs,
                 sample_profile: opts.sample_profile,
+                compress_tool,
             })?;
             let (romfs_files, texture_files) = finalize_code_patch_slot(
                 &game_dir,
@@ -1347,6 +1390,7 @@ pub fn run_switch_patch_install(
                     plugin_path: &hdhud_staging_plugin_path,
                     jobs: opts.jobs,
                     sample_profile: opts.sample_profile,
+                    compress_tool,
                 })?;
                 let (hd_romfs, hd_tex) = finalize_code_patch_slot(
                     &game_dir,
@@ -1401,8 +1445,8 @@ pub fn run_switch_patch_install(
         2,
         &format!(
             "Installed side-by-side code patch ({} {})",
-            crate::ui::format_count(patch_plugin_out.total_functions),
-            if patch_plugin_out.total_functions == 1 {
+            crate::ui::format_count(patch_plugin_out.output.total_functions),
+            if patch_plugin_out.output.total_functions == 1 {
                 "function"
             } else {
                 "functions"
@@ -1437,13 +1481,13 @@ pub fn run_switch_patch_install(
     ) = if let Some((ref hd_out, hd_romfs, hd_tex)) = hd_hud_staged {
         theme.print_detail(&format!(
             "Staged companion HD HUD slot in game/{CODE_PATCH_HDHUD_SUBDIR} ({} functions, {hd_romfs} RomFS files)",
-            crate::ui::format_count(hd_out.total_functions),
+            crate::ui::format_count(hd_out.output.total_functions),
         ));
         (
             Some(hdhud_slot_dir),
             Some(hdhud_slot_plugin_path),
-            hd_out.elf_stats.total_bytes,
-            hd_out.total_functions,
+            hd_out.output.elf_stats.total_bytes,
+            hd_out.output.total_functions,
             hd_romfs,
             hd_tex,
         )
@@ -1464,13 +1508,15 @@ pub fn run_switch_patch_install(
         sm3dl_dir: opts.install_dir.clone(),
         plugin_path: vanilla_plugin_path,
         plugin_bytes: vanilla_plugin_bytes,
+        plugin_compressed: false,
         nro_copied,
         icon_patched: false,
         ips_patch_applied: Some((resolved.patch_filename.clone(), prepared_patch.stats.records)),
         code_patch_slot_dir: Some(slot_dir),
         code_patch_plugin_path: Some(slot_plugin_path),
-        code_patch_plugin_bytes: patch_plugin_out.elf_stats.total_bytes,
-        code_patch_functions: patch_plugin_out.total_functions,
+        code_patch_plugin_bytes: patch_plugin_out.output.elf_stats.total_bytes,
+        code_patch_plugin_compressed: patch_plugin_out.compressed,
+        code_patch_functions: patch_plugin_out.output.total_functions,
         code_patch_name: Some(resolved.name),
         code_patch_variant: Some(resolved.variant),
         code_patch_romfs_files: romfs_files,
@@ -1485,7 +1531,7 @@ pub fn run_switch_patch_install(
         skipped_code_patches: Vec::new(),
         skipped_missing_romfs_patches: Vec::new(),
         patch_only_fast_path: true,
-        total_functions: patch_plugin_out.total_functions,
+        total_functions: patch_plugin_out.output.total_functions,
         shaders_compiled: 0,
         shaders_reused: false,
         shader_pack_bytes: 0,
@@ -1527,6 +1573,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         None
     } else {
         opts.shader_pack_tool.as_deref().filter(|p| p.is_file())
+    };
+    let compress_tool = if opts.compress_plugin {
+        opts.shader_pack_tool
+            .as_deref()
+            .filter(|p| p.is_file() && tool_supports_zstd_elf(p))
+    } else {
+        None
     };
     let total_steps: usize = if active_shader_tool.is_some() { 4 } else { 3 };
     let fast_shaders = match fs::read(config_dir.join("shader_fast")) {
@@ -1847,9 +1900,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         let t_aot = Instant::now();
         let aot_out: Result<
             (
-                SwitchPluginOutput,
-                Option<SwitchPluginOutput>,
-                Option<SwitchPluginOutput>,
+                CompiledSwitchPlugin,
+                Option<CompiledSwitchPlugin>,
+                Option<CompiledSwitchPlugin>,
             ),
             String,
         > = (|| {
@@ -1862,6 +1915,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                 plugin_path: &plugin_path,
                 jobs: aot_jobs,
                 sample_profile: opts.sample_profile,
+                compress_tool,
             })?;
             let patched_out = if let Some(ref dp) = dual_patch_prepared {
                 Some(compile_switch_aot_plugin(&AotCompileRequest {
@@ -1873,6 +1927,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     plugin_path: &slot_plugin_path,
                     jobs: aot_jobs,
                     sample_profile: opts.sample_profile,
+                    compress_tool,
                 })?)
             } else {
                 None
@@ -1887,6 +1942,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                     plugin_path: &hdhud_slot_plugin_path,
                     jobs: aot_jobs,
                     sample_profile: opts.sample_profile,
+                    compress_tool,
                 })?)
             } else {
                 None
@@ -1969,14 +2025,14 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                 format!(
                     "Compiled {} ({} vanilla + {} patched functions)",
                     game_cfg.plugin_name,
-                    crate::ui::format_count(plugin_out.total_functions),
-                    crate::ui::format_count(po.total_functions),
+                    crate::ui::format_count(plugin_out.output.total_functions),
+                    crate::ui::format_count(po.output.total_functions),
                 )
             } else {
                 format!(
                     "Compiled {} ({} functions)",
                     game_cfg.plugin_name,
-                    crate::ui::format_count(plugin_out.total_functions),
+                    crate::ui::format_count(plugin_out.output.total_functions),
                 )
             };
             theme.print_step_done(2, total_steps, &step2_msg, aot_sec);
@@ -2095,8 +2151,8 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_texture_files = tex_cnt;
         code_patch_slot_out = Some(slot_dir.clone());
         code_patch_plugin_out_path = Some(slot_plugin_path.clone());
-        code_patch_plugin_bytes = po.elf_stats.total_bytes;
-        code_patch_functions = po.total_functions;
+        code_patch_plugin_bytes = po.output.elf_stats.total_bytes;
+        code_patch_functions = po.output.total_functions;
         code_patch_name = Some(resolved.name.clone());
         code_patch_variant = Some(resolved.variant.clone());
         code_patch_companion_romfs = resolved.companion_romfs_source.clone();
@@ -2117,8 +2173,8 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         code_patch_hdhud_texture_files = hd_tex;
         code_patch_hdhud_slot_out = Some(hdhud_slot_dir.clone());
         code_patch_hdhud_plugin_out_path = Some(hdhud_slot_plugin_path.clone());
-        code_patch_hdhud_plugin_bytes = hpo.elf_stats.total_bytes;
-        code_patch_hdhud_functions = hpo.total_functions;
+        code_patch_hdhud_plugin_bytes = hpo.output.elf_stats.total_bytes;
+        code_patch_hdhud_functions = hpo.output.total_functions;
     }
 
     let o2r_bytes = build_store_zip(&[
@@ -2198,18 +2254,23 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     fs::write(sm3dl_dir.join("version.txt"), format!("{version_str}\n").as_bytes())
         .map_err(|e| format!("write version.txt: {e}"))?;
 
+    let plugin_fmt = if plugin_out.compressed {
+        "ET_DYN, seekable ZSTD-6"
+    } else {
+        "ET_DYN"
+    };
     let mut build_info = format!(
         "version: {version_str}\n\
          game: {} ({})\n\
          game code: AOT Switch plugin ({})\n\
          functions: {}\n\
-         plugin mode: 1 (ET_DYN, {} bytes, {} imports)\n",
+         plugin mode: 1 ({plugin_fmt}, {} bytes, {} imports)\n",
         game_cfg.display_name,
         game_cfg.slug,
         game_cfg.plugin_name,
-        plugin_out.total_functions,
-        plugin_out.elf_stats.total_bytes,
-        plugin_out.elf_stats.import_count,
+        plugin_out.output.total_functions,
+        plugin_out.output.elf_stats.total_bytes,
+        plugin_out.output.elf_stats.import_count,
     );
     if let Some((ref ips_name, ref ips_stats, ref ips_sha)) = applied_ips {
         build_info.push_str(&format!(
@@ -2250,13 +2311,15 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         nro_name: game_cfg.nro_name,
         sm3dl_dir,
         plugin_path,
-        plugin_bytes: plugin_out.elf_stats.total_bytes,
+        plugin_bytes: plugin_out.output.elf_stats.total_bytes,
+        plugin_compressed: plugin_out.compressed,
         nro_copied,
         icon_patched,
         ips_patch_applied: applied_ips.map(|(name, stats, _)| (name, stats.records)),
         code_patch_slot_dir: code_patch_slot_out,
         code_patch_plugin_path: code_patch_plugin_out_path,
         code_patch_plugin_bytes,
+        code_patch_plugin_compressed: patched_plugin_out.as_ref().is_some_and(|p| p.compressed),
         code_patch_functions,
         code_patch_name,
         code_patch_variant,
@@ -2272,7 +2335,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         skipped_code_patches,
         skipped_missing_romfs_patches,
         patch_only_fast_path: false,
-        total_functions: plugin_out.total_functions,
+        total_functions: plugin_out.output.total_functions,
         shaders_compiled,
         shaders_reused,
         shader_pack_bytes,
@@ -2734,6 +2797,7 @@ mod tests {
                 shader_pack_tool: None,
                 extra_fragment_states_path: explicit,
                 skip_shaders: true,
+                compress_plugin: false,
             }
         };
 
